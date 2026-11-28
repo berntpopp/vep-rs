@@ -27,10 +27,12 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use indexmap::IndexMap;
+use rayon::prelude::*;
 use tracing::debug;
 
 use crate::annotation_store::{open_best_store_with, AnnotationStore};
 use crate::params::PluginParams;
+use crate::pool_pass::map_in_order;
 use crate::tabix::allele_match::{self, KeyPosition};
 use crate::tabix::{
     split_field_count, table_contig, BatchQueryResult, TabixAnnotator, TabixConfig, TabixRecord,
@@ -762,25 +764,26 @@ impl BuiltinPlugin for OpenTargetsPlugin {
         if batch.is_empty() {
             return Ok(());
         }
-        let mut failure = None;
-        for variant in variants.iter_mut().filter(|v| self.annotates_variant(v)) {
+        // A variant reads the batch's records alone, so the variants run side
+        // by side; the first failure is the first in variant order.
+        map_in_order(variants.par_iter_mut(), |variant| {
+            if !self.annotates_variant(variant) {
+                return Ok(());
+            }
             let (chr, start, end) = query_region(variant, self.assembly);
             let candidates = batch.lookup(chr, start, end);
             if candidates.is_empty() {
-                continue;
+                return Ok(());
             }
-            match self.matched(variant, candidates) {
-                Ok(matched) if !matched.is_empty() => self.write(variant, &matched),
-                Ok(_) => {}
-                Err(error) => {
-                    failure.get_or_insert(error);
-                }
+            let matched = self.matched(variant, candidates)?;
+            if !matched.is_empty() {
+                self.write(variant, &matched);
             }
-        }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+            Ok(())
+        })
+        .into_iter()
+        .find(Result::is_err)
+        .unwrap_or(Ok(()))
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
@@ -1436,6 +1439,47 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// A batch annotated side by side on a pool writes the fields, and reports
+    /// the failure, that the same batch run on one thread does.
+    #[test]
+    fn a_batch_side_by_side_matches_the_batch_on_one_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = export_with(dir.path(), "before.tsv.gz", 0, &["21\t5030000\tA"]);
+        let plugin = loaded(&file, &["lead_variants_only=0"]);
+        let batch = || -> Vec<InputVariant> {
+            (0..300)
+                .map(|i| match i {
+                    150 => snv("21", 5030000, "A", "G"),
+                    299 => snv("21", 5030001, "C", "T"),
+                    _ => InputVariant::new(
+                        "21".into(),
+                        5030011,
+                        5030011,
+                        b"T".to_vec(),
+                        b"-".to_vec(),
+                    ),
+                })
+                .collect()
+        };
+        let run = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let mut variants = batch();
+            let result = pool.install(|| plugin.run_batch(&mut variants));
+            (result.unwrap_err().to_string(), variants)
+        };
+        let (serial_error, serial) = run(1);
+        let (parallel_error, parallel) = run(4);
+        assert_eq!(parallel_error, serial_error);
+        for (i, (p, s)) in parallel.iter().zip(&serial).enumerate() {
+            assert_eq!(p.plugin_data, s.plugin_data, "variant {i}");
+            assert_eq!(p.plugin_records, s.plugin_records, "variant {i}");
+        }
+        assert!(parallel[150].plugin_data.is_empty() && !parallel[0].plugin_data.is_empty());
     }
 
     /// A record the filters drop never reaches the match: under the default
