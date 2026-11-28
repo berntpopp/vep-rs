@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Runtime and threads
+  - A batch's pool tasks hold about 9 records on 16 threads, not 52 or 64: 13 percent less wall time for `--pipeline_mode batched` on genome-wide ClinVar, 7 percent with a plugin.
 - Dependencies and tooling
   - The Bioconda recipe `bioconda/vep-rs` names 1.0.0 and the digest of its source archive, `vep-rs-1.0.0.tar.gz`. (#126)
 
