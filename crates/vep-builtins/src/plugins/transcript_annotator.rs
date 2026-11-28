@@ -26,10 +26,12 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use indexmap::IndexMap;
+use rayon::prelude::*;
 use tracing::{debug, warn};
 
 use crate::annotation_store::{open_best_store_with, AnnotationStore};
 use crate::params::PluginParams;
+use crate::pool_pass::map_in_order;
 use crate::tabix::{
     allele_match, split_field_count, table_contig, BatchQueryResult, TabixAnnotator, TabixConfig,
     TabixRecord,
@@ -406,13 +408,18 @@ impl BuiltinPlugin for TranscriptAnnotatorPlugin {
         if batch.is_empty() {
             return Ok(());
         }
-        let mut failure = None;
-        for variant in variants.iter_mut().filter(|v| self.annotates_variant(v)) {
+        // A variant reads the batch's records alone, so the variants run side
+        // by side; the first failure is the first in variant order.
+        map_in_order(variants.par_iter_mut(), |variant| {
+            if !self.annotates_variant(variant) {
+                return Ok(());
+            }
             let (low, high) = Self::window(variant);
             let records = batch.lookup(table_contig(variant, self.assembly), low, high);
             if records.is_empty() {
-                continue;
+                return Ok(());
             }
+            let mut failure = None;
             let mut matched: Vec<(usize, RowValues)> = Vec::new();
             for (i, consequence) in variant.transcript_consequences.iter().enumerate() {
                 if !self.annotates_row(consequence) {
@@ -437,11 +444,11 @@ impl BuiltinPlugin for TranscriptAnnotatorPlugin {
                 consequence.plugin_data.extend(row.values);
                 consequence.plugin_empty_strings.extend(row.empty_strings);
             }
-        }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+            failure.map_or(Ok(()), Err)
+        })
+        .into_iter()
+        .find(Result::is_err)
+        .unwrap_or(Ok(()))
     }
 
     /// Ensembl VEP runs the module once per output line and catches each
@@ -761,6 +768,64 @@ mod tests {
             message.starts_with("TranscriptAnnotator: no valid columns selected."),
             "{message}"
         );
+    }
+
+    /// A batch annotated side by side on a pool writes the rows that the same
+    /// batch annotated on one thread writes.
+    #[test]
+    fn a_batch_side_by_side_matches_the_batch_on_one_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = init_with(dir.path(), &[]).unwrap();
+        let batch = || -> Vec<InputVariant> {
+            (0..300)
+                .map(|i| {
+                    let (pos, reference, alt, row) = if i % 2 == 0 {
+                        (
+                            436154,
+                            "A",
+                            "G",
+                            transcript_row("ENST00000300305", Some("NM_001347882.2")),
+                        )
+                    } else {
+                        (1887471, "C", "T", transcript_row("ENST00000421485", None))
+                    };
+                    let mut v = InputVariant::new(
+                        "21".into(),
+                        pos,
+                        pos,
+                        reference.as_bytes().to_vec(),
+                        alt.as_bytes().to_vec(),
+                    );
+                    v.transcript_consequences.push(row);
+                    v
+                })
+                .collect()
+        };
+        let on = |threads: usize, mut variants: Vec<InputVariant>| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| plugin.run_batch(&mut variants))
+                .unwrap();
+            variants
+        };
+        let (serial, parallel) = (on(1, batch()), on(4, batch()));
+        for (i, (s, p)) in serial.iter().zip(&parallel).enumerate() {
+            let rows = |v: &InputVariant| -> Vec<_> {
+                v.transcript_consequences
+                    .iter()
+                    .map(|tc| (tc.plugin_data.clone(), tc.plugin_empty_strings.clone()))
+                    .collect()
+            };
+            assert_eq!(rows(p), rows(s), "variant {i}");
+        }
+        assert!(!parallel[0].transcript_consequences[0]
+            .plugin_data
+            .is_empty());
+        assert!(!parallel[1].transcript_consequences[0]
+            .plugin_data
+            .is_empty());
     }
 
     /// A row keyed on a RefSeq accession annotates the Ensembl transcript that
