@@ -456,10 +456,23 @@ impl TabixConfig {
 /// `None` when no digit leads the cell or the digits overflow.
 #[doc(hidden)]
 pub fn leading_integer(cell: &str) -> Option<u64> {
-    let cell = cell.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
-    let digits = cell.strip_prefix('+').unwrap_or(cell);
-    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
-    digits[..len].parse().ok()
+    // One pass over the bytes: every table line's start cell is read here.
+    let bytes = cell.as_bytes();
+    let mut at = bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
+        .unwrap_or(bytes.len());
+    if bytes.get(at) == Some(&b'+') {
+        at += 1;
+    }
+    let digits = &bytes[at..];
+    let len = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+    if len == 0 {
+        return None;
+    }
+    digits[..len].iter().try_fold(0u64, |value, digit| {
+        value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+    })
 }
 
 /// Whether a minus sign leads a number in `cell`: the blanks
@@ -1458,7 +1471,10 @@ impl TabixAnnotator {
         // A line that crosses a block boundary keeps its line end, which the
         // leading-integer read leaves unread with anything else after the
         // digits, a byte that is not UTF-8 among them.
-        self.cell_start(&String::from_utf8_lossy(field))
+        match std::str::from_utf8(field) {
+            Ok(cell) => self.cell_start(cell),
+            Err(_) => self.cell_start(&String::from_utf8_lossy(field)),
+        }
     }
 
     /// The 1-based start of a line, read from its start column alone
@@ -3922,6 +3938,42 @@ mod tests {
         assert_eq!(ann.line_start("21\t+100\tF"), Some(100));
         assert_eq!(ann.line_start("21\t\tF"), None);
         assert_eq!(leading_integer("99999999999999999999"), None);
+    }
+
+    /// The one-pass read gives what trimming, stripping one `+` and parsing
+    /// the leading digits give, at the integer range's edge too.
+    #[test]
+    fn the_leading_integer_matches_the_trim_strip_parse_reading() {
+        let reference = |cell: &str| -> Option<u64> {
+            let cell = cell.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+            let digits = cell.strip_prefix('+').unwrap_or(cell);
+            let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+            digits[..len].parse().ok()
+        };
+        for cell in [
+            "",
+            "0",
+            "007",
+            "100",
+            "100x",
+            "100.5",
+            " \t\n\x0b\x0c\r42",
+            "+5",
+            "++5",
+            "+",
+            "-5",
+            " +7 8",
+            "x1",
+            "1é",
+            "é1",
+            "\u{a0}9",
+            "18446744073709551615",
+            "18446744073709551616",
+            "99999999999999999999",
+            "000000000000000000000001",
+        ] {
+            assert_eq!(leading_integer(cell), reference(cell), "{cell:?}");
+        }
     }
 
     /// A row whose start cell a minus sign leads is no record by default, the
