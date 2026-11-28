@@ -33,7 +33,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Plugins without their own batch route (`NearestExonJB`, `HGVSIntronOffset`, `pLI`, `LoFtool`, `Blosum62`, `TSSDistance`, `NMD`) annotate a batch's variants side by side: 7 to 39 percent less wall time on genome-wide ClinVar.
   - `Conservation` reads a batch's bigWig regions side by side on the run's threads: 41 percent less wall time on a whole exome, 4 on genome-wide ClinVar.
   - `LOEUF` annotates a batch's variants side by side on the run's threads: 31 percent less wall time on genome-wide ClinVar, 16 threads.
-  - A batch's pool tasks hold 9 records on 16 threads, not 52 or 64: 13 percent less wall time for `--pipeline_mode batched` on genome-wide ClinVar, 7 percent with a plugin.
   - `AlphaMissense` and `REVEL` annotate a batch's variants side by side on the run's threads: 16 and 11 percent less wall time on genome-wide ClinVar, 16 threads.
   - `DosageSensitivity` annotates a batch's variants side by side on the run's threads: 26 percent less wall time on genome-wide ClinVar, 16 threads.
   - `LOEUF` reads each chromosome of its constraint table once and matches variants in memory: 65 percent less wall time on ClinVar chr21 against a 509,650-row table, 16 threads. (#154)
@@ -55,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Builds and CPU floors
   - On Linux, a build from a checkout, `tools/` included, compiles for the target's generic CPU, as `cargo install` does, and runs on any machine; release archives keep their floors. (#181)
   - On x86_64 Linux, `vep`, `vep-cache-builder` and `vep-cache-converter` built above the machine's CPU floor stop with one `ERROR:` line naming the floor, not an illegal-instruction fault. (#181)
+- Runtime and threads
+  - A batch's pool tasks hold 9 records on 16 threads, not 52 or 64: 13 percent less wall time for `--pipeline_mode batched` on genome-wide ClinVar, 7 percent with a plugin.
 - Dependencies and tooling
   - The Bioconda recipe `bioconda/vep-rs` names 1.0.0 and the digest of its source archive, `vep-rs-1.0.0.tar.gz`. (#126)
 - Documentation, test corpora and comparison tools
