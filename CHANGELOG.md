@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The plugin ABI states that `vep_plugin_run` may be called on one instance from several threads at once, and that `vep_plugin_init` gets a non-null pointer at a count of 0. (#162)
   - `LoFTEE` and `Downstream` annotate a batch's variants side by side on the run's threads: 68 and 38 percent less wall time on ClinVar chr21, 16 threads. (#141)
   - Plugins without their own batch route (`NearestExonJB`, `HGVSIntronOffset`, `pLI`, `LoFtool`, `Blosum62`, `TSSDistance`, `NMD`) annotate a batch's variants side by side: 7 to 39 percent less wall time on genome-wide ClinVar.
+  - `Conservation` reads a batch's bigWig regions side by side on the run's threads: 41 percent less wall time on a whole exome, 4 on genome-wide ClinVar.
   - `LOEUF` annotates a batch's variants side by side on the run's threads: 31 percent less wall time on genome-wide ClinVar, 16 threads.
   - A batch's pool tasks hold 9 records on 16 threads, not 52 or 64: 13 percent less wall time for `--pipeline_mode batched` on genome-wide ClinVar, 7 percent with a plugin.
   - `AlphaMissense` and `REVEL` annotate a batch's variants side by side on the run's threads: 16 and 11 percent less wall time on genome-wide ClinVar, 16 threads.
