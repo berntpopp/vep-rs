@@ -18,6 +18,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use bstr::ByteSlice;
 use noodles::bgzf;
 use noodles::core::Position;
 use noodles::csi::binning_index::index::header::format::CoordinateSystem;
@@ -384,7 +385,12 @@ impl TabixConfig {
     /// reads as decimal digits. `None` for a cell no integer leads, which htslib
     /// refuses to index, and for a zero-based start with no one-based form.
     pub fn record_start(&self, cell: &str) -> Option<u64> {
-        let start = leading_integer(cell)?;
+        self.record_start_bytes(cell.as_bytes())
+    }
+
+    /// [`Self::record_start`] on the cell's bytes.
+    fn record_start_bytes(&self, cell: &[u8]) -> Option<u64> {
+        let start = leading_integer_bytes(cell)?;
         if self.zero_based {
             start.checked_add(1)
         } else {
@@ -462,32 +468,43 @@ impl TabixConfig {
 /// `None` when no digit leads the cell or the digits overflow.
 #[doc(hidden)]
 pub fn leading_integer(cell: &str) -> Option<u64> {
-    // One pass over the bytes: every table line's start cell is read here.
-    let bytes = cell.as_bytes();
-    let mut at = bytes
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
-        .unwrap_or(bytes.len());
-    if bytes.get(at) == Some(&b'+') {
-        at += 1;
-    }
-    let digits = &bytes[at..];
+    leading_integer_bytes(cell.as_bytes())
+}
+
+/// [`leading_integer`] on the cell's bytes: the read ends at the first byte
+/// that is no digit, so a cell that is not UTF-8 reads as its lossy text does.
+fn leading_integer_bytes(bytes: &[u8]) -> Option<u64> {
+    let digits = match without_leading_blanks(bytes) {
+        [b'+', digits @ ..] => digits,
+        digits => digits,
+    };
     let len = digits.iter().take_while(|b| b.is_ascii_digit()).count();
-    if len == 0 {
-        return None;
+    let digits = &digits[..len];
+    let read = |value: u64, digit: &u8| value * 10 + u64::from(digit - b'0');
+    match len {
+        0 => None,
+        // Nineteen digits are below 10^19, which a `u64` holds.
+        1..=19 => Some(digits.iter().fold(0, read)),
+        _ => digits.iter().try_fold(0u64, |value, digit| {
+            value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+        }),
     }
-    digits[..len].iter().try_fold(0u64, |value, digit| {
-        value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
-    })
+}
+
+/// `cell` after the blanks of C's `isspace` that lead it.
+fn without_leading_blanks(cell: &[u8]) -> &[u8] {
+    let blanks = cell
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
+        .count();
+    &cell[blanks..]
 }
 
 /// Whether a minus sign leads a number in `cell`: the blanks
 /// [`leading_integer`] skips, a `-`, then a digit, which C's `strtol` reads
 /// as a number below zero however many digits follow.
-pub(crate) fn minus_leads_a_number(cell: &str) -> bool {
-    cell.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
-        .strip_prefix('-')
-        .is_some_and(|digits| digits.starts_with(|digit: char| digit.is_ascii_digit()))
+pub(crate) fn minus_leads_a_number(cell: &[u8]) -> bool {
+    matches!(without_leading_blanks(cell), [b'-', digit, ..] if digit.is_ascii_digit())
 }
 
 /// Batch-oriented tabix query engine.
@@ -729,7 +746,12 @@ impl TabixAnnotator {
     /// from. The characters cut from the end are whitespace, which the lossy
     /// read copies byte for byte, so the text's cut is the bytes' cut.
     fn line_parts<'a>(&self, line: &'a [u8]) -> (Cow<'a, str>, &'a [u8]) {
-        let text = String::from_utf8_lossy(line);
+        // A line that is UTF-8, as nearly every line is, is checked a word at
+        // a time; the lossy read walks it a byte at a time.
+        let text = match std::str::from_utf8(line) {
+            Ok(text) => Cow::Borrowed(text),
+            Err(_) => String::from_utf8_lossy(line),
+        };
         let kept = self.line_text(&text).len();
         let cut = text.len() - kept;
         let bytes = &line[..line.len() - cut];
@@ -1201,44 +1223,7 @@ impl TabixAnnotator {
         let last_held = self.last_held();
         let per_run: Vec<Vec<TabixRecord>> = runs
             .par_iter()
-            .map(|run| {
-                let mut found = Vec::new();
-                // The lines of a run come sorted by start, so one cursor over
-                // the sorted windows, set by a binary search for the first line,
-                // places every line.
-                let mut window = None;
-                let lines = run
-                    .body
-                    .split(|&b| b == b'\n')
-                    .chain(run.straddle.as_deref());
-                for line in lines {
-                    // Most lines lie between the windows, so a line is placed
-                    // from its start column alone before its text is decoded
-                    // and its record built.
-                    if line.is_empty() || line.starts_with(b"#") {
-                        continue;
-                    }
-                    let Some(line_start) = self
-                        .line_start_bytes(line)
-                        .filter(|&line_start| line_start <= last_held)
-                    else {
-                        continue;
-                    };
-                    let at = window.get_or_insert_with(|| {
-                        windows.partition_point(|&(_, end)| end < line_start)
-                    });
-                    while *at < windows.len() && windows[*at].1 < line_start {
-                        *at += 1;
-                    }
-                    if *at < windows.len() && windows[*at].0 <= line_start {
-                        let (text, bytes) = self.line_parts(line);
-                        if let Some(record) = self.record_on(&text, bytes, file_chr) {
-                            found.push(record);
-                        }
-                    }
-                }
-                found
-            })
+            .map(|run| self.run_records(run, windows, last_held, file_chr))
             .collect();
         if last_is_tail && slice.blocks.len() > 1 {
             // The tail opens the next slice; the next slice's first line starts
@@ -1248,6 +1233,60 @@ impl TabixAnnotator {
             slice.blocks.drain(..slice.blocks.len() - 1);
         }
         Ok(Some(per_run.into_iter().flatten().collect()))
+    }
+
+    /// The records of one run whose start lies in a window. The lines of a run
+    /// come sorted by start, so one cursor over the sorted windows, set by a
+    /// binary search for the first line, places every line.
+    fn run_records(
+        &self,
+        run: &LineRun<'_>,
+        windows: &[(u64, u64)],
+        last_held: u64,
+        file_chr: &bstr::BString,
+    ) -> Vec<TabixRecord> {
+        let mut found = Vec::new();
+        let mut window = None;
+        let mut body = run.body;
+        let mut straddle = run.straddle.as_deref();
+        loop {
+            let line = if !body.is_empty() {
+                take_line(&mut body)
+            } else if let Some(line) = straddle.take() {
+                line
+            } else {
+                break;
+            };
+            // Most lines lie between the windows, so a line is placed from its
+            // start column alone before its text is decoded and its record
+            // built.
+            if line.is_empty() || line.starts_with(b"#") {
+                continue;
+            }
+            let Some(line_start) = self
+                .line_start_bytes(line)
+                .filter(|&line_start| line_start <= last_held)
+            else {
+                continue;
+            };
+            let at =
+                window.get_or_insert_with(|| windows.partition_point(|&(_, end)| end < line_start));
+            while *at < windows.len() && windows[*at].1 < line_start {
+                *at += 1;
+            }
+            // The cursor never moves back, so past the last window no line of
+            // the run is kept.
+            let Some(&(window_start, _)) = windows.get(*at) else {
+                break;
+            };
+            if window_start <= line_start {
+                let (text, bytes) = self.line_parts(line);
+                if let Some(record) = self.record_on(&text, bytes, file_chr) {
+                    found.push(record);
+                }
+            }
+        }
+        found
     }
 
     /// The text of one bgzf block, its buffer sized from the block's `ISIZE`
@@ -1517,10 +1556,7 @@ impl TabixAnnotator {
         // A line that crosses a block boundary keeps its line end, which the
         // leading-integer read leaves unread with anything else after the
         // digits, a byte that is not UTF-8 among them.
-        match std::str::from_utf8(field) {
-            Ok(cell) => self.cell_start(cell),
-            Err(_) => self.cell_start(&String::from_utf8_lossy(field)),
-        }
+        self.cell_start_bytes(field)
     }
 
     /// The 1-based start of a line, read from its start column alone
@@ -1538,7 +1574,12 @@ impl TabixAnnotator {
     /// read only once no integer leads it, so a row an integer leads costs
     /// what it costs without the option.
     fn cell_start(&self, cell: &str) -> Option<u64> {
-        self.config.record_start(cell).or_else(|| {
+        self.cell_start_bytes(cell.as_bytes())
+    }
+
+    /// [`Self::cell_start`] on the cell's bytes, which no line is decoded for.
+    fn cell_start_bytes(&self, cell: &[u8]) -> Option<u64> {
+        self.config.record_start_bytes(cell).or_else(|| {
             (self.rows_as_tabix_indexes_them && minus_leads_a_number(cell))
                 .then_some(u64::from(self.config.zero_based))
         })
@@ -1574,7 +1615,10 @@ impl TabixAnnotator {
 
         let cells = line.split('\t').map(|s| s.trim_end_matches('\r'));
         let mut columns: Vec<String> = if self.byte_columns.is_empty() {
-            cells.map(str::to_string).collect()
+            // A row has its header's cells, so the vector is allocated once.
+            let mut columns = Vec::with_capacity(self.header.as_ref().map_or(0, |h| h.len()));
+            columns.extend(cells.map(str::to_string));
+            columns
         } else {
             // A tab is ASCII, so the bytes split into the text's cells.
             cells
@@ -1820,6 +1864,15 @@ struct Slice {
 struct LineRun<'a> {
     body: &'a [u8],
     straddle: Option<Vec<u8>>,
+}
+
+/// The first line of `body`, without its line end, `body` left at the line
+/// after it.
+fn take_line<'a>(body: &mut &'a [u8]) -> &'a [u8] {
+    let end = body.find_byte(b'\n').unwrap_or(body.len());
+    let line = &body[..end];
+    *body = body.get(end + 1..).unwrap_or_default();
+    line
 }
 
 /// One [`LineRun`] per block of consecutive block texts that starts a line,
@@ -4209,12 +4262,12 @@ mod tests {
             "-0x1A",
             "-9223372036854775809",
         ] {
-            assert!(minus_leads_a_number(cell), "{cell:?}");
+            assert!(minus_leads_a_number(cell.as_bytes()), "{cell:?}");
         }
         for cell in [
             "", "5", "+5", "-", "-x", "-.5", "- 5", "--5", "+-5", "-+5", "x-5",
         ] {
-            assert!(!minus_leads_a_number(cell), "{cell:?}");
+            assert!(!minus_leads_a_number(cell.as_bytes()), "{cell:?}");
         }
     }
 
@@ -5026,6 +5079,314 @@ mod tests {
             ann.line_start_bytes(latin1)
         );
         assert_eq!(ann.line_start_bytes(b"21\t\xE95031749\tA\n"), None);
+    }
+
+    /// The readers of a line's bytes agree with the readers of its text, which
+    /// they replace on the block-parallel read: the leading integer and the
+    /// minus sign of a start cell, the start of a line, a line cut and decoded,
+    /// and its record, over cells and lines of every shape a table can hold.
+    #[test]
+    fn the_byte_readers_read_a_line_as_the_text_readers_do() {
+        fn text_integer(cell: &str) -> Option<u64> {
+            let bytes = cell.as_bytes();
+            let mut at = bytes
+                .iter()
+                .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
+                .unwrap_or(bytes.len());
+            if bytes.get(at) == Some(&b'+') {
+                at += 1;
+            }
+            let digits = &bytes[at..];
+            let len = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+            if len == 0 {
+                return None;
+            }
+            digits[..len].iter().try_fold(0u64, |value, digit| {
+                value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+            })
+        }
+        fn text_minus(cell: &str) -> bool {
+            cell.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+                .strip_prefix('-')
+                .is_some_and(|digits| digits.starts_with(|digit: char| digit.is_ascii_digit()))
+        }
+        let cells: &[&[u8]] = &[
+            b"",
+            b" ",
+            b"0",
+            b"007",
+            b"100",
+            b"100x",
+            b"100.5",
+            b"+100",
+            b"++100",
+            b"+ 100",
+            b"+-100",
+            b"-100",
+            b"--100",
+            b"-",
+            b"- 5",
+            b"-x",
+            b" \t\n\x0b\x0c\r42",
+            b" \x0b\x0c\r42",
+            b" -100",
+            b"\x0b\x0c\r-100",
+            b" +100",
+            b"-0",
+            b"10000000000000000000",
+            b"18446744073709551614",
+            b"18446744073709551620",
+            b"+18446744073709551615",
+            b"\x1c42",
+            b"\xc2\xa042",
+            b"42\r",
+            b"42\r\n",
+            b"42 ",
+            b"x42",
+            b"0x1A",
+            b"1e3",
+            b"\xe9100",
+            b"100\xe9",
+            b"-5\xe9",
+            b"\xff",
+            b"-\xff5",
+            b"9999999999999999999",
+            b"18446744073709551615",
+            b"18446744073709551616",
+            b"00000000000000000000000000000000000042",
+            b"99999999999999999999999999",
+            b"-99999999999999999999999999",
+            "\u{ff11}00".as_bytes(),
+            "1\u{0660}".as_bytes(),
+        ];
+        let data = fixture("blocks.tsv.gz");
+        let zero_based = TabixConfig {
+            file_path: data.clone(),
+            zero_based: true,
+            ..TabixConfig::default()
+        };
+        let readers = [
+            open(data.clone(), None),
+            open(data.clone(), None).keeping_trailing_whitespace(),
+            open(data.clone(), Some(2)).reading_rows_as_tabix_indexes_them(),
+            open(data.clone(), None)
+                .decoding_column_from_bytes(2, |cell| format!("{cell:x?}").into()),
+            TabixAnnotator::open(zero_based.clone()).unwrap(),
+            TabixAnnotator::open(zero_based)
+                .unwrap()
+                .reading_rows_as_tabix_indexes_them(),
+        ];
+        let tails: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\r\n",
+            b"\r\r\n",
+            b" \n",
+            b"\t\n",
+            b"\t\t",
+            b"\tA\tC\t0.5\n",
+            b"\tA\r\tC\t0.5\r\n",
+            b"\t\xe9\tC\xff\t0.5\n",
+            b"\t\xf0\x9f\tC\n",
+            b"\t\xc3\xa9\t\xe2\x80\xa8\n",
+            b"\t5\xc2\xa0\n",
+            b"\t5\xc2\x85\n",
+            b"\t5\xc2\n",
+            b"\t\x0b\x0c\n",
+            b"\t\x1c\n",
+            b"\t7\t\t\t\n",
+            b"\t18446744073709551616\tx",
+        ];
+        for cell in cells {
+            let text = String::from_utf8_lossy(cell);
+            assert_eq!(leading_integer_bytes(cell), text_integer(&text), "{text:?}");
+            assert_eq!(leading_integer(&text), text_integer(&text), "{text:?}");
+            assert_eq!(minus_leads_a_number(cell), text_minus(&text), "{text:?}");
+            for (chr, tail) in [&b"21"[..], b"", b"#21", b"\xe9"]
+                .into_iter()
+                .flat_map(|chr| tails.iter().map(move |tail| (chr, *tail)))
+            {
+                let line = [chr, b"\t", cell, tail].concat();
+                for ann in &readers {
+                    let lossy = String::from_utf8_lossy(&line);
+                    let text_start = lossy.split('\t').nth(1).and_then(|cell| {
+                        let shift = u64::from(ann.config.zero_based);
+                        text_integer(cell)
+                            .map(|start| start.checked_add(shift))
+                            .unwrap_or_else(|| {
+                                (ann.rows_as_tabix_indexes_them && text_minus(cell))
+                                    .then_some(shift)
+                            })
+                    });
+                    assert_eq!(ann.line_start_bytes(&line), text_start, "{lossy:?}");
+                    assert_eq!(ann.line_start(&lossy), text_start, "{lossy:?}");
+                    let cut = ann.line_text(&lossy);
+                    let (text, bytes) = ann.line_parts(&line);
+                    assert_eq!(text, cut, "{lossy:?}");
+                    assert!(line.starts_with(bytes), "{lossy:?}");
+                    assert_eq!(String::from_utf8_lossy(bytes), cut, "{lossy:?}");
+                    assert_eq!(
+                        matches!(text, Cow::Borrowed(_)),
+                        std::str::from_utf8(&line).is_ok(),
+                        "{lossy:?}"
+                    );
+                    // The record the text reader builds: every cell a text
+                    // cell cut at the tabs, or the decoded bytes of its column.
+                    let found = ann.parse_line(&text, bytes);
+                    let cells: Vec<&str> =
+                        cut.split('\t').map(|c| c.trim_end_matches('\r')).collect();
+                    let expected = (!cut.starts_with('#') && cells.len() > 1)
+                        .then_some(text_start)
+                        .flatten()
+                        .and_then(|start| {
+                            let end = ann
+                                .config
+                                .end_or(start, &cells, |cell| ann.unread_end(start, cell))?;
+                            Some((start, end))
+                        });
+                    assert_eq!(
+                        found.as_ref().map(|record| (record.start, record.end)),
+                        expected,
+                        "{lossy:?}"
+                    );
+                    if let Some(record) = found {
+                        let mut cells: Vec<String> = cells.iter().map(|c| c.to_string()).collect();
+                        if let Some((at, decode)) = ann.byte_columns.first() {
+                            if let Some(raw) = bytes.split(|&b| b == b'\t').nth(*at) {
+                                cells[*at] = decode(without_carriage_returns(raw)).into_owned();
+                            }
+                        }
+                        assert_eq!(record.chr, cells[0], "{lossy:?}");
+                        assert_eq!(record.columns[0], "", "{lossy:?}");
+                        assert_eq!(record.columns[1..], cells[1..], "{lossy:?}");
+                    }
+                }
+            }
+        }
+        for body in [
+            &b""[..],
+            b"\n",
+            b"\n\n",
+            b"a",
+            b"a\n",
+            b"a\nb",
+            b"a\n\nb\n",
+            b"\na\r\n\n",
+        ] {
+            let mut split: Vec<&[u8]> = body.split(|&b| b == b'\n').collect();
+            split.pop_if(|last| last.is_empty());
+            let mut rest = body;
+            let taken: Vec<&[u8]> =
+                std::iter::from_fn(|| (!rest.is_empty()).then(|| take_line(&mut rest))).collect();
+            assert_eq!(taken, split, "{body:?}");
+        }
+    }
+
+    /// A run's records are the ones the read that decodes every line's start
+    /// cell as text keeps, and that reads on past the last window: in a run of
+    /// two chromosomes with comment, empty and unreadable lines among its
+    /// rows, rows out of order, zero-padded or sharing a start, and a last
+    /// line cut from the next block, under each way a reader takes a start.
+    #[test]
+    fn a_run_holds_the_records_of_a_run_read_line_by_line_as_text() {
+        for ann in [
+            open(fixture("blocks.tsv.gz"), None),
+            open(fixture("blocks.tsv.gz"), None).reading_rows_as_tabix_indexes_them(),
+        ] {
+            a_run_read_as_text_holds_the_same_records(&ann);
+        }
+    }
+
+    fn a_run_read_as_text_holds_the_same_records(ann: &TabixAnnotator) {
+        let last_held = ann.last_held();
+        let every_line = |run: &LineRun<'_>, windows: &[(u64, u64)], chr: &bstr::BString| {
+            let mut found = Vec::new();
+            let mut window = None;
+            let lines = run
+                .body
+                .split(|&b| b == b'\n')
+                .chain(run.straddle.as_deref());
+            for line in lines {
+                if line.is_empty() || line.starts_with(b"#") {
+                    continue;
+                }
+                let lossy = String::from_utf8_lossy(line);
+                let Some(line_start) = ann.line_start(&lossy).filter(|&s| s <= last_held) else {
+                    continue;
+                };
+                let at = window
+                    .get_or_insert_with(|| windows.partition_point(|&(_, end)| end < line_start));
+                while *at < windows.len() && windows[*at].1 < line_start {
+                    *at += 1;
+                }
+                if *at < windows.len() && windows[*at].0 <= line_start {
+                    let (text, bytes) = ann.line_parts(line);
+                    found.extend(ann.record_on(&text, bytes, chr));
+                }
+            }
+            found
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below
+        };
+        let mut kept = 0;
+        for round in 0..200 {
+            // Narrow rows in one round and rows wider than a stride in the next.
+            let pad = "x".repeat(if round % 2 == 0 { 3 } else { 700 });
+            let mut body = Vec::new();
+            for chr in ["1", "2"] {
+                let mut start = random(50);
+                for _ in 0..random(900) {
+                    start += random(4) * random(4);
+                    let line = match random(40) {
+                        6 => format!("{chr}\t0{start}\t{pad}\n"),
+                        7 => format!("{chr}\t{}\t{pad}\n", random(60)),
+                        8 => format!("{chr}\t{start}\u{1}\t\u{1}{pad}\n"),
+                        0 => format!("#{chr}\t{start}\tcomment\n"),
+                        1 => "\n".to_string(),
+                        2 => format!("{chr}\tx{start}\t{pad}\n"),
+                        3 => format!("{chr}\t{start}\t{pad}\r\n"),
+                        4 => format!("{chr}\n"),
+                        5 => format!("{chr}\t-{start}\t{pad}\n"),
+                        _ => format!("{chr}\t{start}\t{pad}\n"),
+                    };
+                    // A byte that is not UTF-8 stands where the row spells U+0001.
+                    body.extend(line.bytes().map(|b| if b == 1 { 0xe9 } else { b }));
+                }
+            }
+            let straddle = (round % 3 == 0).then(|| b"2\t999999\tlast\n".to_vec());
+            let run = LineRun {
+                body: &body,
+                straddle,
+            };
+            let mut windows = Vec::new();
+            let mut at = random(30);
+            let gap = [3, 40, 600][round % 3];
+            for _ in 0..random(400) {
+                let end = at + random(3);
+                windows.push((at, end));
+                at = end + 1 + random(gap);
+            }
+            if round % 5 == 0 {
+                windows.push((999_999, 999_999));
+            }
+            for chr in ["1", "2", "3"] {
+                let chr = bstr::BString::from(chr);
+                let expected = every_line(&run, &windows, &chr);
+                let found = ann.run_records(&run, &windows, last_held, &chr);
+                kept += found.len();
+                assert_eq!(
+                    format!("{found:?}"),
+                    format!("{expected:?}"),
+                    "round {round}, {chr}, {windows:?}"
+                );
+            }
+        }
+        assert!(kept > 10_000, "{kept} records kept");
     }
 
     /// An index that does not describe the data file is refused by the
