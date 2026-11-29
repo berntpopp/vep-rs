@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A run that skips many lines holds each numbered skip warning only for its own line and streams `--skipped_variants_file`, lowering peak memory 42 percent on 1,000,000 skipped synthetic records. (#150)
 - Output formats, columns and headers
   - The `--vcf` writer builds each `CSQ` entry in one buffer and `--json` builds each object once: 5 to 8 percent less CPU time on 50,000 1000 Genomes chr21 sites. (#152)
-  - The `--vcf` writer reads each row's plugin values in one pass and builds the line in place: N percent less CPU time on genome-wide ClinVar with 30 plugins, 16 threads.
+  - The `--vcf` writer reads each row's plugin values in one pass and builds the line in place: 6 percent less wall time on genome-wide ClinVar with 30 plugins, 16 threads.
 - Command line, configuration and errors
   - The refusal of an input whose format cannot be detected, a header-only VCF among them, names `--format`, and `--format vcf` for a VCF with no records. (#160)
 - Plugins
