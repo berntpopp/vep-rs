@@ -2583,13 +2583,13 @@ mod tests {
     }
 
     /// The plugin empty-string mark is a three-word list on the row and on the
-    /// record, so a row measures its fields' 704 bytes plus the list and a
-    /// record its 1288 plus the list on a 64-bit target.
+    /// record, so a row measures its fields' 688 bytes plus the list and a
+    /// record its 1272 plus the list on a 64-bit target.
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn plugin_empty_mark_costs_a_row_and_a_record_a_list() {
         assert_eq!(size_of::<Vec<String>>(), 3 * size_of::<usize>());
-        assert_eq!(size_of::<TranscriptConsequence>(), 728);
-        assert_eq!(size_of::<crate::variant::InputVariant>(), 1312);
+        assert_eq!(size_of::<TranscriptConsequence>(), 712);
+        assert_eq!(size_of::<crate::variant::InputVariant>(), 1296);
     }
 }
