@@ -47,10 +47,12 @@
 use std::path::Path;
 
 use indexmap::IndexMap;
+use rayon::prelude::*;
 use tracing::{debug, info};
 
 use crate::annotation_store::{check_table_or_store, open_best_store_with, AnnotationStore};
 use crate::params::PluginParams;
+use crate::pool_pass::map_in_order;
 use crate::tabix::{
     allele_match, header_lines, split_field_count, table_contig, BatchQueryResult, TabixAnnotator,
     TabixConfig, TabixRecord,
@@ -335,10 +337,14 @@ impl BuiltinPlugin for PrimateAiPlugin {
         if batch.is_empty() {
             return Ok(());
         }
-        let mut failure = None;
-        for variant in variants.iter_mut().filter(|v| self.annotates_variant(v)) {
+        // A variant reads the batch's records alone, so the variants run side
+        // by side; the first failure is the first in variant order.
+        map_in_order(variants.par_iter_mut(), |variant| {
+            if !self.annotates_variant(variant) {
+                return Ok(());
+            }
             let Some(alt) = Self::scorable_alt(variant) else {
-                continue;
+                return Ok(());
             };
             let (start, end) = Self::span(variant);
             match self.first_score(
@@ -358,15 +364,13 @@ impl BuiltinPlugin for PrimateAiPlugin {
                     );
                 }
                 Ok(None) => {}
-                Err(error) => {
-                    failure.get_or_insert(error);
-                }
+                Err(error) => return Err(error),
             }
-        }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+            Ok(())
+        })
+        .into_iter()
+        .find(Result::is_err)
+        .unwrap_or(Ok(()))
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
@@ -563,6 +567,42 @@ mod tests {
             Some("0.3333".to_string())
         );
         assert_eq!(score(&plugin, snv(5030001, b"A", b"G")), None);
+    }
+
+    /// A batch scored side by side on a pool gives each variant the score a
+    /// batch of that variant alone gives it.
+    #[test]
+    fn a_batch_side_by_side_scores_each_variant_as_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = "#chr\tpos\tprimateDL_score\tUCSC_gene\talt\tref";
+        let rows = [
+            "chr21\t5030000\t0.1111\tNM_1.1\tC\tA",
+            "chr21\t5030000\t0.2222\tNM_1.1\tG\tA",
+            "chr21\t5030000\t0.3333\tNM_1.1\tT\tA",
+        ];
+        let plugin = loaded(&fixture(
+            dir.path(),
+            "pool_synthetic.tsv.bgz",
+            header,
+            &rows,
+        ));
+        let alts: [&[u8]; 4] = [b"C", b"G", b"T", b"A"];
+        let one = |i: usize| snv(5030000, b"A", alts[i % 4]);
+        let mut variants: Vec<InputVariant> = (0..300).map(one).collect();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| plugin.run_batch(&mut variants))
+            .unwrap();
+        for (i, written) in variants.iter().enumerate() {
+            assert_eq!(
+                written.plugin_data.get(FIELD).cloned(),
+                score(&plugin, one(i)),
+                "variant {i}"
+            );
+        }
+        assert_eq!(variants[1].plugin_data[FIELD], "0.2222");
     }
 
     /// `PrimateAI.pm:134-138`: no `#chr` line, or a required name missing from
