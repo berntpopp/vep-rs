@@ -77,9 +77,10 @@ index, so a data file with no index is converted with `--no-verify`.
 A tabix lookup reads the bgzf blocks of the 16 kb index tile its variant falls
 in, so a run reads far more of a large table than the rows it writes. A whole
 exome with 30 plugins at 16 threads reads 54 GB, 13 GB of it from CADD. With
-the tables on a local NVMe disk the run takes 28 s; read from an SMB share, it
-takes 623 s. Copy the plugin tables to a local disk before a run when they
-live on network storage.
+the tables on a local NVMe disk and in the page cache, one such run took 28 s
+on a 16-core machine; read from an SMB share on the same machine, it took
+623 s. Copy the plugin tables to a local disk before a run when they live on
+network storage.
 
 ### The layout flags of a store
 
