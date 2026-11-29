@@ -16,6 +16,8 @@ vep-core = { workspace = true }
 vep-fasta = { workspace = true }
 flate2 = { workspace = true }
 noodles = { workspace = true }
+# Turns on noodles-bgzf's `libdeflate` feature, which `noodles` alone leaves off.
+noodles-bgzf = { workspace = true }
 bigtools = { workspace = true }
 rusqlite = { workspace = true }
 bstr = { workspace = true }
