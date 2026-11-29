@@ -98,6 +98,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `bnd_own_chromosome_rows_lost` in `vep-formats-compare` and `vep-sv-compare` sets aside the mate rows of a breakend whose `CHR`-spelled mate Ensembl VEP leaves without CSQ. (#178)
   - `vep-formats-compare` takes `shifted_allele_rotation_by_strand` HGVSp pairs from the rows alone, and `hgvs_shift_shared_across_alleles` a later allele's `Consequence` and `HGVSp` read at the first allele's shifted pair. (#186)
 
+### Fixed
+
+- Input formats and records
+  - A region line whose span no allocation can hold, under `--max_sv_size -1`, ends the run with one `ERROR: [input]` line instead of aborting the process. (#193)
+
 ## [1.0.0] - 2026-11-24
 
 ### Added
