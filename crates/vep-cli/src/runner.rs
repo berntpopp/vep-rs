@@ -949,7 +949,12 @@ pub fn write_resolved_config(config: &Config, out: &mut dyn Write) -> anyhow::Re
     let inflaters = inflaters_for(indexed, workers);
     let lines = [
         ("fork", config.fork.resolve(&shape, inflaters).to_string()),
-        ("buffer_size", config.buffer_size.to_string()),
+        (
+            "buffer_size",
+            config
+                .batch_size(config.fork.resolve(&shape, inflaters).max(1))
+                .to_string(),
+        ),
         ("decompression_threads", workers.to_string()),
         (
             "compression_threads",
@@ -3026,7 +3031,7 @@ impl Runner {
         let accumulators =
             (!self.config.no_stats).then(|| stats::RunAccumulators::new(num_threads));
 
-        let batch_size = self.config.buffer_size;
+        let batch_size = self.config.batch_size(num_threads);
         let use_parallel = num_threads > 1;
         let stats_enabled = !(self.config.quiet && self.config.no_stats);
         // `--quiet` silences every line on standard error (BaseVEP.pm:782);

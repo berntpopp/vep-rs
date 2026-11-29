@@ -147,7 +147,7 @@ auto traits	vep_cli::config::Config	!RefUnwindSafe, Send, Sync, Unpin, !UnwindSa
 implementation	vep_cli::config::Config	impl core::clone::Clone for vep_cli::config::Config
 implementation	vep_cli::config::Config	impl core::default::Default for vep_cli::config::Config
 implementation	vep_cli::config::Config	impl core::fmt::Debug for vep_cli::config::Config
-struct	vep_cli::config::Config	struct; named fields; #[non_exhaustive]
+struct	vep_cli::config::Config	struct; named fields, some private; #[non_exhaustive]
 field	vep_cli::config::Config::af	bool
 field	vep_cli::config::Config::af_1kg	bool
 field	vep_cli::config::Config::af_gnomad	bool

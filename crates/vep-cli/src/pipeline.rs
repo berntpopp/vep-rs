@@ -1240,14 +1240,16 @@ impl Coordinator<'_> {
         }
     }
 
-    /// The batched coordinator's progress line, when `progress` is on, each
-    /// time `variant_count`, which grows by whole batches, has passed another
-    /// 10,000 since `reported`, the count at the last line. An input under
-    /// 10,000 variants prints none.
+    /// The batched coordinator's progress lines, when `progress` is on: one for
+    /// each multiple of 10,000 that `variant_count`, which grows by whole
+    /// batches, has passed since `reported`, the multiple of the last line. An
+    /// input under 10,000 variants prints none.
     fn report_progress(&self, variant_count: u64, reported: &mut u64) {
-        if self.progress && progress_due(variant_count, *reported) {
-            crate::stderr::progress(format_args!("Processed {} variants...", variant_count));
-            *reported = variant_count;
+        // One line per multiple of 10,000 passed, as the streaming coordinator
+        // prints, whatever the batch size.
+        while self.progress && progress_due(variant_count, *reported) {
+            *reported = (*reported / 10000 + 1) * 10000;
+            crate::stderr::progress(format_args!("Processed {} variants...", *reported));
         }
     }
 
