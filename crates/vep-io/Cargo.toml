@@ -15,6 +15,7 @@ vep-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }
+rustc-hash = { workspace = true }
 thiserror = { workspace = true }
 parquet = { workspace = true, optional = true }
 arrow-array = { workspace = true, optional = true }
