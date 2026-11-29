@@ -5909,6 +5909,52 @@ mod tests {
         assert!(inflated(&[(1, 999)]) <= 8);
     }
 
+    /// A block whose deflate body is damaged is not read when it lies between
+    /// the queried rows, so the read answers as it does on the intact file;
+    /// with a queried row in it the read fails, as the line-by-line read does.
+    #[test]
+    fn query_windows_parallel_passes_over_a_damaged_block_between_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("damaged-between.tsv.gz");
+        let blocks: Vec<Vec<u8>> = (1..=6u64)
+            .map(|block| {
+                (0..3)
+                    .map(|row| format!("21\t{}\tX\n", 100 * block + row))
+                    .collect::<String>()
+                    .into_bytes()
+            })
+            .collect();
+        let offsets = write_blocks(&data, &blocks.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let position = |block: usize| bgzf::VirtualPosition::try_from((offsets[block], 0)).unwrap();
+        write_tbi(&data, vec![Chunk::new(position(0), position(6))]);
+        let ann = open(data.clone(), None);
+        let between = [(100, 100), (501, 501)];
+        let intact = lines(&ann.query_windows_parallel("21", &between).unwrap());
+        assert_eq!(intact, ["21\t100\tX", "21\t501\tX"]);
+
+        let mut bytes = std::fs::read(&data).unwrap();
+        let body = usize::try_from(offsets[2]).unwrap() + BGZF_HEADER_BYTES + 6 + 3;
+        bytes[body] ^= 0xff;
+        bytes[body + 1] ^= 0xff;
+        std::fs::write(&data, &bytes).unwrap();
+        let damaged =
+            &bytes[usize::try_from(offsets[2]).unwrap()..usize::try_from(offsets[3]).unwrap()];
+        assert!(ann.inflate_block(damaged).is_err());
+
+        assert_eq!(
+            lines(&ann.query_windows_parallel("21", &between).unwrap()),
+            intact
+        );
+        let inside = [(100, 100), (301, 301), (501, 501)];
+        let by_sweep = ann.query_windows("21", &inside).unwrap_err().to_string();
+        assert_eq!(
+            ann.query_windows_parallel("21", &inside)
+                .unwrap_err()
+                .to_string(),
+            by_sweep
+        );
+    }
+
     /// Rows out of order, which no `tabix` index is built on, are read as the
     /// line-by-line read reads them: a block whose rows start before those of
     /// the block before it bounds no stretch of blocks to pass over.
