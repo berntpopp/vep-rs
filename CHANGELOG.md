@@ -48,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `AncestralAllele` reads a batch's ancestral bases side by side on the run's threads: 7 percent less wall time on genome-wide ClinVar, 16 threads.
   - `MaxEntScan` scores a batch's variants side by side on the run's threads: 92 percent less annotate time on genome-wide ClinVar, 16 threads.
   - `LoFTEE` reads each GERP interval's sum once per batch: 73 percent less wall time on genome-wide ClinVar, 16 threads.
+  - A start-column tabix table's read inflates only the blocks a queried row can start in: N percent less CPU time on genome-wide ClinVar with 30 plugins, 16 threads.
 - HGVS, SPDI and identifiers
   - An allele's alternate coding sequence is translated once for its protein notation and stop-codon tests: 11 percent less wall time on whole-genome ClinVar with `--hgvs`, 16 threads.
 - Caches, reference FASTA and the cache tools

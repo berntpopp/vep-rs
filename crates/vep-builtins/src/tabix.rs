@@ -1154,7 +1154,8 @@ impl TabixAnnotator {
     }
 
     /// The records of one slice whose start lies in a window, or `None` when a
-    /// line is left open or a block does not inflate. The blocks are inflated
+    /// line is left open or a block does not inflate. The blocks a window's
+    /// line can start in (`inflate_blocks_near_windows`) are inflated
     /// side by side, cut into the lines that start in each
     /// ([`block_line_runs`]), and each block's lines are placed and parsed side
     /// by side. A slice that is not the span's last keeps its last block, read
@@ -1167,11 +1168,7 @@ impl TabixAnnotator {
         windows: &[(u64, u64)],
         file_chr: &bstr::BString,
     ) -> Result<Option<Vec<TabixRecord>>, PluginError> {
-        let Ok(inflated) = slice
-            .blocks
-            .par_iter()
-            .map(|block| self.inflate_block(block))
-            .collect::<Result<Vec<Vec<u8>>, PluginError>>()
+        let Ok((inflated, read)) = self.inflate_blocks_near_windows(slice, windows, file_chr)
         else {
             return Ok(None);
         };
@@ -1188,13 +1185,32 @@ impl TabixAnnotator {
                 slice.first_offset
             )));
         }
-        let (runs, incomplete, open_line_before_tail) = block_line_runs(
-            &inflated,
-            slice.first_offset,
-            slice.open_line_before,
-            last_is_tail,
-            file_ended,
-        );
+        // Each run of inflated blocks is cut into lines alone. A block passed
+        // over starts no line of a window, so the run after it starts past its
+        // first line end and the run before it drops the line it leaves open.
+        let mut runs = Vec::new();
+        let (mut incomplete, mut open_line_before_tail) = (false, slice.open_line_before);
+        let mut at = 0;
+        while at < inflated.len() {
+            let past = at + read[at..].iter().take_while(|&&read| read).count();
+            if past == at {
+                at += 1;
+                continue;
+            }
+            let last = past == inflated.len();
+            let (found, left_open, open_line) = block_line_runs(
+                &inflated[at..past],
+                if at == 0 { slice.first_offset } else { 0 },
+                at > 0 || slice.open_line_before,
+                last && last_is_tail,
+                last && file_ended,
+            );
+            runs.extend(found);
+            if last {
+                (incomplete, open_line_before_tail) = (left_open, open_line);
+            }
+            at = past;
+        }
         if incomplete {
             return Ok(None);
         }
@@ -1263,6 +1279,80 @@ impl TabixAnnotator {
             .read_to_end(&mut text)
             .map_err(|e| self.read_error(e))?;
         Ok(text)
+    }
+
+    /// The text of each block of `slice` a line in a window can start in, and
+    /// which blocks those are; a block passed over is left empty and is not
+    /// inflated, so damage to its body goes unseen.
+    ///
+    /// The rows of a chromosome come sorted by start (`tabix` refuses to index
+    /// a file whose rows do not), so every row of `file_chr` between a whole
+    /// row of one inflated block and a whole row of a later one starts between
+    /// their starts: when no window reaches into that range, the blocks between
+    /// the two start no line of a window. The slice's first and last blocks
+    /// are always inflated; the middle block of each stretch between two
+    /// inflated blocks is inflated while a window reaches into the stretch's
+    /// range, or the range's ends are out of order.
+    fn inflate_blocks_near_windows(
+        &self,
+        slice: &Slice,
+        windows: &[(u64, u64)],
+        file_chr: &bstr::BString,
+    ) -> Result<(Vec<Vec<u8>>, Vec<bool>), PluginError> {
+        let count = slice.blocks.len();
+        let last_held = self.last_held();
+        let start_of = |line: &[u8]| {
+            let chr = line.split(|&b| b == b'\t').nth(self.config.chr_col)?;
+            if chr != file_chr.as_slice() || line.starts_with(b"#") {
+                return None;
+            }
+            self.line_start_bytes(line)
+                .filter(|&start| start <= last_held)
+        };
+        // A block's text and the starts of its first and last whole rows.
+        let inflate = |&i: &usize| -> Result<(Vec<u8>, (u64, u64)), PluginError> {
+            let text = self.inflate_block(&slice.blocks[i])?;
+            // A block's first line may be the end of one that starts before
+            // it, so its rows are read from its first line end.
+            let begin = if i == 0 && !slice.open_line_before {
+                slice.first_offset.min(text.len())
+            } else {
+                text.iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(text.len(), |at| at + 1)
+            };
+            let whole = text[begin..].iter().rposition(|&b| b == b'\n').unwrap_or(0);
+            let mut lines = text[begin..begin + whole].split(|&b| b == b'\n');
+            let bounds = match lines.by_ref().find_map(start_of) {
+                Some(first) => (first, lines.rev().find_map(start_of).unwrap_or(first)),
+                None => (u64::MAX, 0),
+            };
+            Ok((text, bounds))
+        };
+        let mut texts = vec![Vec::new(); count];
+        let mut read = vec![false; count];
+        let mut bounds = vec![(u64::MAX, 0); count];
+        let mut probes: Vec<usize> = (0..count).filter(|&i| i == 0 || i + 1 == count).collect();
+        while !probes.is_empty() {
+            let inflated = probes
+                .par_iter()
+                .map(inflate)
+                .collect::<Result<Vec<_>, PluginError>>()?;
+            for (&i, (text, block_bounds)) in probes.iter().zip(inflated) {
+                (texts[i], bounds[i], read[i]) = (text, block_bounds, true);
+            }
+            probes.clear();
+            let mut before = 0;
+            for after in (1..count).filter(|&i| read[i]) {
+                let (from, to) = (bounds[before].1, bounds[after].0);
+                let at = windows.partition_point(|&(_, end)| end < from);
+                if after - before > 1 && (to < from || windows.get(at).is_some_and(|w| w.0 <= to)) {
+                    probes.push(before + (after - before) / 2);
+                }
+                before = after;
+            }
+        }
+        Ok((texts, read))
     }
 
     /// Query a region using the tabix index and bgzf reader.
@@ -5708,6 +5798,138 @@ mod tests {
                 "21\t81923\tX"
             ]
         );
+        assert_eq!(
+            lines(&ann.query_windows_parallel("21", &windows).unwrap()),
+            by_sweep
+        );
+    }
+
+    /// A span of a hundred blocks answers as the line-by-line read does for
+    /// windows anywhere in it, though the blocks no window's line can start in
+    /// are not inflated: rows repeat a start, cross block boundaries, lie among
+    /// comment lines and a row past the index's last position, and another
+    /// chromosome's rows, at starts the windows hold, follow in the end block.
+    #[test]
+    fn query_windows_parallel_passes_over_the_blocks_between_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("dense.tsv.gz");
+        let mut text = Vec::new();
+        for position in 1000..4000u64 {
+            for alt in ["C", "G", "T"] {
+                text.extend(format!("21\t{position}\tA\t{alt}\t0.{position}\n").bytes());
+            }
+            if position % 500 == 0 {
+                text.extend(b"#a comment\n21\t999999999999\tA\tC\tpast\n\n");
+            }
+        }
+        let chromosome_end = text.len();
+        for position in 1000..1200u64 {
+            text.extend(format!("22\t{position}\tA\tC\tother\n").bytes());
+        }
+        let block_len = 997;
+        let offsets = write_blocks(&data, &text.chunks(block_len).collect::<Vec<_>>());
+        let position = |at: usize| {
+            let within = u16::try_from(at % block_len).unwrap();
+            bgzf::VirtualPosition::try_from((offsets[at / block_len], within)).unwrap()
+        };
+        // A chunk a hand-made index runs on through the next chromosome's rows
+        // is read as the chromosome's own.
+        write_tbi(&data, vec![Chunk::new(position(0), position(text.len()))]);
+        let through_next_chromosome = open(data.clone(), None);
+        write_tbi(
+            &data,
+            vec![Chunk::new(position(0), position(chromosome_end))],
+        );
+        let ann = open(data.clone(), None);
+
+        let mut seed = 7u64;
+        let mut random = |below: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let mut window_sets: Vec<Vec<(u64, u64)>> = vec![
+            vec![(2500, 2500)],
+            vec![(1, 999)],
+            vec![(1000, 1000), (3999, 3999)],
+            vec![(4000, 9000)],
+            vec![(1, 9000)],
+        ];
+        for _ in 0..40 {
+            let mut windows = Vec::new();
+            let mut start = 900 + random(400);
+            while start < 4100 && windows.len() < 6 {
+                let end = start + random(3) * random(40);
+                windows.push((start, end));
+                start = end + 2 + random(1500);
+            }
+            window_sets.push(windows);
+        }
+        for windows in &window_sets {
+            let by_sweep = lines(&ann.query_windows("21", windows).unwrap());
+            for (ann, slice_bytes) in [
+                (&ann, 1),
+                (&ann, 5000),
+                (&ann, SLICE_BYTES),
+                (&through_next_chromosome, SLICE_BYTES),
+            ] {
+                assert_eq!(
+                    lines(
+                        &ann.query_windows_in_slices("21", windows, slice_bytes)
+                            .unwrap()
+                    ),
+                    by_sweep,
+                    "{windows:?} in slices of {slice_bytes}"
+                );
+            }
+        }
+
+        let mut blocks = BlockReader::new(std::fs::File::open(&data).unwrap(), 0, 1 << 20).unwrap();
+        let mut slice = Slice {
+            blocks: Vec::new(),
+            start_block: 0,
+            first_offset: 0,
+            open_line_before: false,
+        };
+        while slice.blocks.len() < chromosome_end / block_len + 2 {
+            slice.blocks.push(blocks.next_block().unwrap().unwrap());
+        }
+        let chr = bstr::BString::from("21");
+        let inflated = |windows: &[(u64, u64)]| {
+            let (_, read) = ann
+                .inflate_blocks_near_windows(&slice, windows, &chr)
+                .unwrap();
+            read.iter().filter(|&&read| read).count()
+        };
+        let all = slice.blocks.len();
+        assert!(all > 100, "{all}");
+        assert_eq!(inflated(&[(1, 9000)]), all);
+        assert!(inflated(&[(2500, 2500)]) <= 12);
+        assert!(inflated(&[(1, 999)]) <= 8);
+    }
+
+    /// Rows out of order, which no `tabix` index is built on, are read as the
+    /// line-by-line read reads them: a block whose rows start before those of
+    /// the block before it bounds no stretch of blocks to pass over.
+    #[test]
+    fn query_windows_parallel_passes_over_no_block_among_rows_out_of_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("unsorted.tsv.gz");
+        let blocks: [&[u8]; 5] = [
+            b"21\t50\tX\n21\t51\tX\n",
+            b"21\t100\tX\n",
+            b"\n21\t7\tX\n21\t8\tX\n",
+            b"\n21\t300\tX\n",
+            b"21\t400\tX\n",
+        ];
+        let offsets = write_blocks(&data, &blocks);
+        let position = |block: usize| bgzf::VirtualPosition::try_from((offsets[block], 0)).unwrap();
+        write_tbi(&data, vec![Chunk::new(position(0), position(5))]);
+        let ann = open(data, None);
+        let windows = [(100, 100)];
+        let by_sweep = lines(&ann.query_windows("21", &windows).unwrap());
+        assert_eq!(by_sweep, ["21\t100\tX"]);
         assert_eq!(
             lines(&ann.query_windows_parallel("21", &windows).unwrap()),
             by_sweep
