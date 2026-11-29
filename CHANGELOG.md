@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A run that skips many lines holds each numbered skip warning only for its own line and streams `--skipped_variants_file`, lowering peak memory 42 percent on 1,000,000 skipped synthetic records. (#150)
 - Output formats, columns and headers
   - The `--vcf` writer builds each `CSQ` entry in one buffer and `--json` builds each object once: 5 to 8 percent less CPU time on 50,000 1000 Genomes chr21 sites. (#152)
-  - The `--vcf` writer reads each row's plugin values in one pass and builds the line in place: N percent less CPU time on genome-wide ClinVar with 30 plugins, 16 threads.
+  - The `--vcf` writer reads each row's plugin values in one pass and builds the line in place: 6 percent less wall time on genome-wide ClinVar with 30 plugins, 16 threads.
 - Command line, configuration and errors
   - The refusal of an input whose format cannot be detected, a header-only VCF among them, names `--format`, and `--format vcf` for a VCF with no records. (#160)
 - Plugins
@@ -41,7 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `LOEUF` reads each chromosome of its constraint table once and matches variants in memory: 65 percent less wall time on ClinVar chr21 against a 509,650-row table, 16 threads. (#154)
   - `gnomADc` writes a batch's coverage means for its variants side by side on the run's threads: with the windowed tabix reads of #140, 8 percent less wall time on whole-genome ClinVar, 16 threads; no change without them.
   - Tabix tables indexed on their start column alone (`gnomADc`, `CADD`, `SpliceAI` and others) read only each batch's own windows, side by side: 56 percent less wall time for `gnomADc` on ClinVar chr21, 16 threads. (#140)
-  - The windowed tabix read places a line from its start cell's bytes, undecoded: N percent less CPU time on genome-wide ClinVar with 30 plugins, 16 threads.
+  - Windowed tabix reads place a line from its start cell's bytes, undecoded: 19 percent less wall time on a whole exome with 30 plugins, 7 on genome-wide ClinVar.
   - Short spans of start-column tabix tables are read side by side without Linux readahead: 77 percent less wall time on a whole exome with five plugins, cold cache, 16 threads.
   - `GWAS` under `type=sstate` keeps only the four cells it writes of each summary-statistics row once the rows are sorted: 33 percent lower peak memory on a 5.4 million-row file. (#156)
   - A `.vpd` store opens by mapping its index and checking each file's length and first and last MiB: 0.10 s cold against 41 s, 0.47 GB against 8.5 GB, on a 7 GB store. (#142)
@@ -52,7 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `AncestralAllele` reads a batch's ancestral bases side by side on the run's threads: 7 percent less wall time on genome-wide ClinVar, 16 threads.
   - `MaxEntScan` scores a batch's variants side by side on the run's threads: 92 percent less annotate time on genome-wide ClinVar, 16 threads.
   - `LoFTEE` reads each GERP interval's sum once per batch: 73 percent less wall time on genome-wide ClinVar, 16 threads.
-  - Start-column tabix reads inflate only blocks holding queried rows, no longer reading a damaged block between them: N percent less CPU time on genome-wide ClinVar with 30 plugins, 16 threads.
+  - Start-column tabix reads inflate only blocks holding queried rows, skipping a damaged block between them: half the wall time on an exome with 30 plugins, 8 percent less on ClinVar.
 - HGVS, SPDI and identifiers
   - An allele's alternate coding sequence is translated once for its protein notation and stop-codon tests: 11 percent less wall time on whole-genome ClinVar with `--hgvs`, 16 threads.
 - Caches, reference FASTA and the cache tools
