@@ -38,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `LOEUF` reads each chromosome of its constraint table once and matches variants in memory: 65 percent less wall time on ClinVar chr21 against a 509,650-row table, 16 threads. (#154)
   - `gnomADc` writes a batch's coverage means for its variants side by side on the run's threads: with the windowed tabix reads of #140, 8 percent less wall time on whole-genome ClinVar, 16 threads; no change without them.
   - Tabix tables indexed on their start column alone (`gnomADc`, `CADD`, `SpliceAI` and others) read only each batch's own windows, side by side: 56 percent less wall time for `gnomADc` on ClinVar chr21, 16 threads. (#140)
-  - The windowed tabix read places a line from its start cell's bytes, undecoded: N percent less CPU time on genome-wide ClinVar with 30 plugins, 16 threads.
+  - Windowed tabix reads place a line from its start cell's bytes, undecoded: 19 percent less wall time on a whole exome with 30 plugins, 7 on genome-wide ClinVar.
   - Short spans of start-column tabix tables are read side by side without Linux readahead: 77 percent less wall time on a whole exome with five plugins, cold cache, 16 threads.
   - `GWAS` under `type=sstate` keeps only the four cells it writes of each summary-statistics row once the rows are sorted: 33 percent lower peak memory on a 5.4 million-row file. (#156)
   - A `.vpd` store opens by mapping its index and checking each file's length and first and last MiB: 0.10 s cold against 41 s, 0.47 GB against 8.5 GB, on a 7 GB store. (#142)
