@@ -2869,6 +2869,7 @@ version = "1.0.0"
 dependencies = [
  "flate2",
  "indexmap",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha2 0.11.1",

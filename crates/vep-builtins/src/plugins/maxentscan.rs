@@ -1412,7 +1412,7 @@ mod tests {
         v
     }
 
-    fn annotate(p: &MaxEntScanPlugin, mut v: InputVariant) -> IndexMap<String, String> {
+    fn annotate(p: &MaxEntScanPlugin, mut v: InputVariant) -> vep_core::variant::PluginData {
         p.run_batch(std::slice::from_mut(&mut v)).unwrap();
         v.transcript_consequences.remove(0).plugin_data
     }
@@ -1954,7 +1954,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let fields = |out: &IndexMap<String, String>| {
+        let fields = |out: &vep_core::variant::PluginData| {
             [
                 "MaxEntScan_ref",
                 "MaxEntScan_alt",
@@ -2205,7 +2205,7 @@ mod tests {
         let mut p = plugin(&["verbose"]);
         let (fa, ctx) = forward_layout(dir.path());
         p.set_reference_fasta(Some(fa));
-        let mes = |out: &IndexMap<String, String>| {
+        let mes = |out: &vep_core::variant::PluginData| {
             [
                 "MaxEntScan_ref_seq",
                 "MaxEntScan_alt_seq",
@@ -2338,7 +2338,7 @@ mod tests {
     fn short_intron_windows_score_only_within_three_bases_of_the_intron() {
         let dir = tempfile::tempdir().unwrap();
         let mes_seq_len =
-            |out: &IndexMap<String, String>| out.get("MaxEntScan_ref_seq").map(String::len);
+            |out: &vep_core::variant::PluginData| out.get("MaxEntScan_ref_seq").map(String::len);
         // Forward strand: a two-base intron 201-202 and a 20-base intron 301-320.
         let mut p = plugin(&["verbose"]);
         let fa = fasta(dir.path(), "23", 400, &[]);
@@ -2528,7 +2528,7 @@ mod tests {
         let mut p = plugin(&["NCSS", "verbose"]);
         let (fa, ctx) = forward_layout(dir.path());
         p.set_reference_fasta(Some(fa));
-        let ncss = |out: &IndexMap<String, String>| -> Vec<(String, String)> {
+        let ncss = |out: &vep_core::variant::PluginData| -> Vec<(String, String)> {
             out.iter()
                 .filter(|(k, _)| k.starts_with("MES-NCSS_") && !k.ends_with("_seq"))
                 .map(|(k, v)| (k.clone(), format!("{v} {}", out[&format!("{k}_seq")])))

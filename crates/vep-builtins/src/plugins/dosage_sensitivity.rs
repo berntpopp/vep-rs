@@ -375,7 +375,9 @@ mod tests {
         InputVariant::new("21".into(), pos, pos, b"A".to_vec(), b"G".to_vec())
     }
 
-    fn scores_of(result: &IndexMap<String, String>) -> Option<(&str, &str)> {
+    fn scores_of<S: std::hash::BuildHasher>(
+        result: &IndexMap<String, String, S>,
+    ) -> Option<(&str, &str)> {
         Some((
             result.get(P_HAPLO)?.as_str(),
             result.get(P_TRIPLO)?.as_str(),

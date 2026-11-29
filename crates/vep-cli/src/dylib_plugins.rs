@@ -14,7 +14,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
-use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::config::{CliError, PluginDirs};
@@ -193,7 +192,7 @@ fn run_plugins_on_row(
     row: FeatureType,
     consequence_json: &CStr,
     variant_json: &CStr,
-    fields: &mut IndexMap<String, String>,
+    fields: &mut vep_core::variant::PluginData,
 ) {
     for plugin in registry
         .plugins()
@@ -246,7 +245,7 @@ fn run_plugin_on_row(
     plugin: &LoadedPlugin,
     consequence_json: &CStr,
     variant_json: &CStr,
-    fields: &mut IndexMap<String, String>,
+    fields: &mut vep_core::variant::PluginData,
 ) -> Option<Vec<String>> {
     let name = plugin.name();
     let merged = match plugin.run(consequence_json, variant_json) {
@@ -294,7 +293,7 @@ pub enum Merge {
 /// [`Merge::NotAnObject`] and merges nothing; text that is not JSON is the
 /// error, `plugin '<name>' returned invalid JSON: <reason>`.
 pub fn merge_plugin_result(
-    fields: &mut IndexMap<String, String>,
+    fields: &mut vep_core::variant::PluginData,
     plugin_name: &str,
     result_json: &str,
 ) -> Result<Merge, String> {

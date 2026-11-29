@@ -3029,7 +3029,7 @@ mod tests {
     /// one at 1500 first and the rest at earlier bases of the exon, so each
     /// walks its own interval, the second of one at 1500. The fields of the
     /// two rows at 1500 come back.
-    fn two_gerp_batches(p: &LofteePlugin, chr: &str) -> Vec<IndexMap<String, String>> {
+    fn two_gerp_batches(p: &LofteePlugin, chr: &str) -> Vec<vep_core::variant::PluginData> {
         let batch = |positions: &[u64], first_record: u64| -> Vec<InputVariant> {
             positions
                 .iter()

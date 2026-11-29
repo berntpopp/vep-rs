@@ -726,7 +726,7 @@ pub struct TranscriptConsequence {
     pub transcript_assembly_mismatch: bool,
     /// Plugin annotation data (transcript-consequence-level).
     /// Keyed by field name (e.g., "REVEL"), value is the annotation string.
-    pub plugin_data: indexmap::IndexMap<String, String>,
+    pub plugin_data: crate::variant::PluginData,
     /// The keys of `plugin_data` whose empty value on this row is Ensembl VEP's
     /// empty string, an empty tab cell and `""` in JSON, rather than its
     /// undefined value, `-` and no key: a plugin reading a table names the
@@ -1329,7 +1329,7 @@ impl Default for TranscriptConsequence {
             bam_edit_status: None,
             refseq_offset: None,
             transcript_assembly_mismatch: false,
-            plugin_data: indexmap::IndexMap::new(),
+            plugin_data: Default::default(),
             plugin_empty_strings: Vec::new(),
             feature_start: 0,
             feature_end: 0,
@@ -1417,7 +1417,7 @@ impl TranscriptConsequence {
             bam_edit_status: transcript.bam_edit_status,
             refseq_offset: None,
             transcript_assembly_mismatch: false,
-            plugin_data: indexmap::IndexMap::new(),
+            plugin_data: Default::default(),
             plugin_empty_strings: Vec::new(),
             feature_start: transcript.start,
             feature_end: transcript.end,
