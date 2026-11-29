@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A tabix table's start cell is read in one pass over its bytes: 28 percent less wall time for `CADD` on a whole genome, 16 threads.
   - `SpliceAI` and `CADD` annotate a batch's variants side by side on the run's threads: 86 and 50 percent less annotate time on genome-wide ClinVar, 16 threads.
   - `TranscriptAnnotator`, `ClinPred` and `PrimateAI` annotate a batch's variants side by side on the run's threads: 78, 81 and 71 percent less annotate time on genome-wide ClinVar.
+  - `OpenTargets` annotates a batch's variants side by side on the run's threads: 14 percent less annotate time on a whole genome, 16 threads.
 - HGVS, SPDI and identifiers
   - An allele's alternate coding sequence is translated once for its protein notation and stop-codon tests: 11 percent less wall time on whole-genome ClinVar with `--hgvs`, 16 threads.
 - Caches, reference FASTA and the cache tools
