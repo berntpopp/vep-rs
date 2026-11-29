@@ -51,6 +51,7 @@
   - [A mode word outside a plugin's set: LOEUF, pLI and Conservation](divergences/plugin-unknown-mode-word-refused.md)
   - [A `cols` name read as a pattern: AlphaMissense, OpenTargets and TranscriptAnnotator](divergences/plugin-cols-names-matched-exactly.md)
   - [No annotation from seven tabix-backed plugins at the start of a chromosome](divergences/tabix-window-below-position-one.md)
+  - [A damaged BGZF block between the rows a plugin reads](divergences/plugin-table-damaged-bgzf-block.md)
   - [Annotation-store plugins](plugins/annotation-store.md)
     - [Where the annotation-store plugins differ from Ensembl VEP](plugins/annotation-store-divergences.md)
     - [The AlphaMissense prediction of a sibling allele on a multi-allelic record](divergences/alphamissense-sibling-allele-rows.md)

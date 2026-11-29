@@ -1,0 +1,52 @@
+entry = "plugin_table_damaged_bgzf_block_between_rows"
+page = "docs/divergences/plugin-table-damaged-bgzf-block.md"
+verified_against = "116.3"
+image = "ensemblorg/ensembl-vep@sha256:2a46b0ba4ac544a87136aad92af92050ccbbf09098c1ce306d7e88ef7ed19aa3"
+input_class = "malformed"
+input_class_basis = "a BGZF file is \"a series of concatenated BGZF blocks\", each a gzip member whose data is compressed by deflate and whose trailer holds the CRC-32 of the inflated data (SAM specification, section 4.1 \"The BGZF compression format\"), and a deflate block of type 11 is \"reserved (error)\" (RFC 1951, section 3.2.3): a block of the plugin's table between two queried rows opens with a deflate block of that type"
+notes = "The prepare steps rebuild the corpus's REVEL table as four BGZF blocks cut on the grch38_pos column: the header and every row before 36369760, the rows 36369760 to 36369762, the rows 36369763 to 36369767, and the rest. The index is the whole table's, and the first byte of the second block's compressed data is then overwritten with 0xff, which opens a deflate block of the reserved type. The record's own rows, at 36369767, lie in the third block, and no row of the second is queried. Ensembl VEP's query for the record starts at the first row of the record's 16 kb linear-index window, 36369757 in the first block, reaches the second block, and its iterator ends there: the record's ENST00000400485 row loses REVEL=0.099 and the run exits 0. Under --fork the child that annotates closes its standard error, so htslib's `[E::bgzf_uncompress] Inflate operation failed: invalid block type` line, which a run without --fork prints, is lost and standard error is empty. vep-rs passes over the second block, which no queried row can start in, and writes the intact table's score. With the record's own block damaged instead, both engines write the row without REVEL; vep-rs exits 0 and writes `Plugin 'REVEL' went wrong` to its warnings file."
+
+prepare = [
+  '''bgzip -dc "$CORPUS/plugin_data/revel.tsv.gz" > all.tsv''',
+  # The four blocks, each compressed on its own; the three that are not the last lose the 28-byte end marker.
+  '''awk -F'\t' 'NR == 1 || $3 < 36369760' all.tsv | bgzip > 0.gz''',
+  '''awk -F'\t' 'NR > 1 && $3 >= 36369760 && $3 < 36369763' all.tsv | bgzip > 1.gz''',
+  '''awk -F'\t' 'NR > 1 && $3 >= 36369763 && $3 < 36369768' all.tsv | bgzip > 2.gz''',
+  '''awk -F'\t' 'NR > 1 && $3 >= 36369768' all.tsv | bgzip > 3.gz''',
+  '''for i in 0 1 2; do head -c "$(( $(wc -c < $i.gz) - 28 ))" $i.gz > $i.block; done''',
+  # The index is the whole table's; `tabix` reads every block, so it is built before the damage.
+  '''cat 0.block 1.block 2.block 3.gz > whole.tsv.gz && tabix -s 1 -b 3 -e 3 whole.tsv.gz''',
+  # The table the run reads: byte 19 of the second block, the first of its compressed data, is overwritten.
+  '''n=$(wc -c < 0.block); { head -c $(( n + 18 )) whole.tsv.gz; printf '\xff'; tail -c +$(( n + 20 )) whole.tsv.gz; } > revel.tsv.gz''',
+  '''mv whole.tsv.gz.tbi revel.tsv.gz.tbi''',
+]
+
+# A missense substitution in ENST00000400485, the GRCh38 REVEL corpus's record 4552610.
+[input]
+format = "vcf"
+text = """
+21	36369767	4552610	G	A	.	.	.
+"""
+
+[cache]
+species = "homo_sapiens"
+assembly = "GRCh38"
+json_cache = "tests/golden/116/GRCh38-plugin-revel/json_cache"
+
+[run]
+flags = ["--plugin", "REVEL,file={stage}/revel.tsv.gz"]
+
+[compare]
+kind = "field"
+where = { record = "4552610", feature = "ENST00000400485" }
+field = "REVEL"
+
+[expected]
+ensembl_vep = "-"
+vep_rs = "0.099"
+
+[implementation]
+code = ["crates/vep-builtins/src/tabix.rs::TabixAnnotator::inflate_blocks_near_windows"]
+tests = [
+    "crates/vep-builtins/src/tabix.rs::tests::query_windows_parallel_passes_over_a_damaged_block_between_windows",
+]
