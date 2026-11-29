@@ -424,7 +424,7 @@ field	vep_core::consequence::TranscriptConsequence::motif_db_id	core::option::Op
 field	vep_core::consequence::TranscriptConsequence::own_span_positions	core::option::Option<alloc::boxed::Box<vep_core::consequence::OwnSpanPositions>>
 method	vep_core::consequence::TranscriptConsequence::peptides	fn(&self) -> core::option::Option<(&str, &str)>
 field	vep_core::consequence::TranscriptConsequence::picked	bool
-field	vep_core::consequence::TranscriptConsequence::plugin_data	indexmap::map::IndexMap<alloc::string::String, alloc::string::String>
+field	vep_core::consequence::TranscriptConsequence::plugin_data	vep_core::variant::PluginData
 field	vep_core::consequence::TranscriptConsequence::plugin_empty_strings	alloc::vec::Vec<alloc::string::String>
 field	vep_core::consequence::TranscriptConsequence::polyphen	core::option::Option<alloc::string::String>
 field	vep_core::consequence::TranscriptConsequence::polyphen_term	core::option::Option<vep_core::prediction::PredictionTerm>
@@ -1229,7 +1229,7 @@ field	vep_core::variant::InputVariant::original_start	core::option::Option<u64>
 field	vep_core::variant::InputVariant::overlapping_svs	alloc::vec::Vec<alloc::string::String>
 field	vep_core::variant::InputVariant::oversize_sv	bool
 field	vep_core::variant::InputVariant::per_gene_pick	bool
-field	vep_core::variant::InputVariant::plugin_data	indexmap::map::IndexMap<alloc::string::String, alloc::string::String>
+field	vep_core::variant::InputVariant::plugin_data	vep_core::variant::PluginData
 field	vep_core::variant::InputVariant::plugin_empty_strings	alloc::vec::Vec<alloc::string::String>
 field	vep_core::variant::InputVariant::plugin_records	indexmap::map::IndexMap<alloc::string::String, alloc::vec::Vec<vep_core::variant::PluginRecord>>
 field	vep_core::variant::InputVariant::raw_input	core::option::Option<alloc::sync::Arc<str>>
@@ -1286,6 +1286,7 @@ field	vep_core::variant::MatchedAllele::input_allele	alloc::string::String
 field	vep_core::variant::MatchedAllele::input_index	usize
 field	vep_core::variant::MatchedAllele::record_allele	alloc::string::String
 field	vep_core::variant::MatchedAllele::record_index	usize
+type alias	vep_core::variant::PluginData	type = indexmap::map::IndexMap<alloc::string::String, alloc::string::String, rustc_hash::FxBuildHasher>
 type alias	vep_core::variant::PluginRecord	type = indexmap::map::IndexMap<alloc::string::String, core::option::Option<alloc::string::String>>
 constant	vep_core::variant::STORED_LIST_CAP	const: usize
 auto traits	vep_core::variant::SampleZygosity	RefUnwindSafe, Send, Sync, Unpin, UnwindSafe

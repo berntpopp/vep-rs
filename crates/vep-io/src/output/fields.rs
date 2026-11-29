@@ -3566,7 +3566,7 @@ pub fn plugin_names_a_fixed_column(
     variant: &InputVariant,
     tc: Option<&TranscriptConsequence>,
 ) -> bool {
-    let names_one = |data: &IndexMap<String, String>| {
+    let names_one = |data: &vep_core::variant::PluginData| {
         !data.is_empty() && DEFAULT_OUTPUT_COLS.iter().any(|c| data.contains_key(*c))
     };
     names_one(&variant.plugin_data) || tc.is_some_and(|x| names_one(&x.plugin_data))

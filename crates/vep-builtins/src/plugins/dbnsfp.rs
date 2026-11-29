@@ -1308,7 +1308,7 @@ mod tests {
         plugin: &DbNsfpPlugin,
         variant: &mut InputVariant,
         rows: Vec<TranscriptConsequence>,
-    ) -> Vec<IndexMap<String, String>> {
+    ) -> Vec<vep_core::variant::PluginData> {
         variant.transcript_consequences = rows;
         plugin.run_batch(std::slice::from_mut(variant)).unwrap();
         variant
@@ -1318,7 +1318,7 @@ mod tests {
             .collect()
     }
 
-    fn pairs(fields: &IndexMap<String, String>) -> Vec<(&str, &str)> {
+    fn pairs(fields: &vep_core::variant::PluginData) -> Vec<(&str, &str)> {
         fields
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
