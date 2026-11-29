@@ -21,6 +21,8 @@ vep-core = { workspace = true }
 vep-cli = { workspace = true }
 vep-builtins = { workspace = true }
 noodles = { workspace = true }
+# Turns on noodles-bgzf's `libdeflate` feature, which `noodles` alone leaves off.
+noodles-bgzf = { workspace = true }
 serde_json = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }

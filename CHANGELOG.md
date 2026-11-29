@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Dependencies and tooling
+  - `vep-builtins`, `vep-fasta` and `vep-cache-converter` inflate BGZF blocks with libdeflate when built on their own, as the `vep` binary already does.
 - Input formats and records
   - A `--vcf` or `--individual` run no longer splits a plain-`ACGT` record's INFO column to read `SVTYPE`, using 10 percent less CPU time on 50,000 1000 Genomes chr21 sites. (#148)
   - The streaming coordinator parses only lines holding a bracket or `CHR2` for breakend mates, and `--check_existing` bisects its windows; wall time unchanged within noise on 50,000 chr21 sites, 16 threads. (#189)
