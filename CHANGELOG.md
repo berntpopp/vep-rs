@@ -63,7 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - On x86_64 Linux, `vep`, `vep-cache-builder` and `vep-cache-converter` built above the machine's CPU floor stop with one `ERROR:` line naming the floor, not an illegal-instruction fault. (#181)
 - Runtime and threads
   - A batch's pool tasks hold 9 records on 16 threads, not 52 or 64: 13 percent less wall time for `--pipeline_mode batched` on genome-wide ClinVar, 7 percent with a plugin.
-  - Plugin values are hashed with FxHash, not SipHash, where each output row looks its fields up by name.
+  - Plugin values are hashed with FxHash, not SipHash, since each output row looks them up by name: 7 percent less wall time on genome-wide ClinVar with 30 plugins.
 - Dependencies and tooling
   - The Bioconda recipe `bioconda/vep-rs` names 1.0.0 and the digest of its source archive, `vep-rs-1.0.0.tar.gz`. (#126)
 - Documentation, test corpora and comparison tools
