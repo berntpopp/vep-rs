@@ -24,7 +24,7 @@ use vep_core::variant::InputVariant;
 use crate::error::IoError;
 use crate::input::ReferenceSequence;
 
-use super::fields::{self, CustomHeader, FieldOptions, PluginHeader};
+use super::fields::{self, CustomHeader, FieldOptions, PluginHeader, PLUGIN_LIST_SEPARATOR};
 use super::OutputFormatter;
 
 /// The key of the engine identity meta line, `##vep-rs=<version>`: a
@@ -41,6 +41,8 @@ pub struct VcfOutputFormatter {
     /// Per subfield, whether the configuration produces it; a `--fields` name
     /// whose flag is off is an empty subfield in every entry.
     produced: Vec<bool>,
+    /// The subfields by name, which each entry reads its plugin values through.
+    plugin_columns: fields::PluginColumns,
     /// Runtime field-selection options mirroring CLI flags.
     options: FieldOptions,
     /// The plugin fields and their descriptions, one `##<KEY>=<description>`
@@ -84,6 +86,7 @@ impl VcfOutputFormatter {
         let custom_headers = fields::custom_headers(&options.custom_sources);
         Self {
             info_field_name,
+            plugin_columns: fields::PluginColumns::new(&fields, &options),
             fields,
             produced,
             options,
@@ -295,26 +298,33 @@ fn is_perl_whitespace(c: char) -> bool {
 /// it ([`fields::percent_encode_control_bytes`]).
 /// The escaped value is appended to `out`.
 fn vcf_encode(out: &mut Vec<u8>, value: &str) {
+    let bytes = value.as_bytes();
     let mut in_whitespace = false;
-    for ch in value.chars() {
-        let whitespace = is_perl_whitespace(ch);
-        if whitespace {
-            if !in_whitespace {
-                out.push(b'_');
-            }
-        } else {
-            match ch {
-                ';' => out.extend_from_slice(b"%3B"),
-                ',' | '|' => out.push(b'&'),
-                c if c.is_ascii_control() => {
-                    // Writing to a `Vec` cannot fail.
-                    let _ = write!(out, "%{:02X}", c as u8);
+    // The start of the run of bytes written as they are. Every byte the rules
+    // rewrite is ASCII, so a run ends on a character boundary.
+    let mut plain = 0;
+    for (at, &byte) in bytes.iter().enumerate() {
+        let whitespace = is_perl_whitespace(byte as char);
+        if whitespace || matches!(byte, b';' | b',' | b'|') || byte.is_ascii_control() {
+            out.extend_from_slice(&bytes[plain..at]);
+            plain = at + 1;
+            match byte {
+                _ if whitespace => {
+                    if !in_whitespace {
+                        out.push(b'_');
+                    }
                 }
-                c => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                b';' => out.extend_from_slice(b"%3B"),
+                b',' | b'|' => out.push(b'&'),
+                _ => {
+                    // Writing to a `Vec` cannot fail.
+                    let _ = write!(out, "%{byte:02X}");
+                }
             }
         }
         in_whitespace = whitespace;
     }
+    out.extend_from_slice(&bytes[plain..]);
 }
 
 /// One CSQ entry. A gene symbol's whitespace is percent-encoded before the
@@ -324,16 +334,21 @@ fn vcf_encode(out: &mut Vec<u8>, value: &str) {
 /// `Allele` of a record on the reverse strand is reverse-complemented, whatever
 /// its text (`OutputFactory/VCF.pm:392-393`, `reverse_comp` on the value), so
 /// it names the allele as the record's VCF line does. The entry is appended to
-/// `out`; `scratch` holds each subfield's value before it is escaped.
-fn format_csq_entry(
+/// `out`; `scratch` holds a subfield's value before it is escaped, and
+/// `plugin_values` the row's plugin values by the slots of `columns`.
+#[allow(clippy::too_many_arguments)]
+fn format_csq_entry<'a>(
     out: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
+    plugin_values: &mut Vec<Option<&'a str>>,
     fields: &[String],
     produced: &[bool],
-    variant: &InputVariant,
-    tc: Option<&TranscriptConsequence>,
+    columns: &fields::PluginColumns,
+    variant: &'a InputVariant,
+    tc: Option<&'a TranscriptConsequence>,
     options: &FieldOptions,
 ) {
+    columns.fill(plugin_values, variant, tc);
     for (k, (field, produced)) in fields.iter().zip(produced).enumerate() {
         if k > 0 {
             out.push(b'|');
@@ -341,9 +356,28 @@ fn format_csq_entry(
         if !produced {
             continue;
         }
-        scratch.clear();
-        fields::write_field_value(scratch, field, variant, tc, options, "&");
-        let v = String::from_utf8_lossy(scratch);
+        let v = match columns.value(plugin_values, k) {
+            Some(value) if !fields::plugin_value_is_a_list(field) => Cow::Borrowed(value),
+            plugin_value => {
+                scratch.clear();
+                match plugin_value {
+                    Some(list) => {
+                        fields::push_joined(scratch, list.split(PLUGIN_LIST_SEPARATOR), "&")
+                    }
+                    None => fields::write_field_value_without_plugin(
+                        scratch, field, variant, tc, options, "&",
+                    ),
+                }
+                match std::str::from_utf8(scratch) {
+                    Ok(text) => Cow::Borrowed(text),
+                    Err(_) => String::from_utf8_lossy(scratch),
+                }
+            }
+        };
+        // An empty value escapes to nothing, whatever the field.
+        if v.is_empty() {
+            continue;
+        }
         if v == "-" && field != "Allele" {
             continue;
         } else if field == "Allele" && variant.strand.as_i8() < 0 {
@@ -351,7 +385,7 @@ fn format_csq_entry(
                 out,
                 &String::from_utf8_lossy(&reverse_complement(v.as_bytes())),
             );
-        } else if field == "SYMBOL" && !options.no_escape {
+        } else if field == "SYMBOL" && !options.no_escape && v.contains(is_perl_whitespace) {
             vcf_encode(out, &v.replace(is_perl_whitespace, "%20"));
         } else {
             vcf_encode(out, &v);
@@ -614,27 +648,7 @@ impl OutputFormatter for VcfOutputFormatter {
         // substitution, `s/(^|\;)$fieldname\=\S+?(\;\S|$)/$2/`, whose `\S+?` must
         // take one character, so on an empty-valued entry (`ANN=;`) it also removes
         // the field that follows; that accident is not followed here.
-        let csq_key = format!("{}=", self.info_field_name);
-        let mut info: Vec<u8> = if cols[7] == b"." {
-            Vec::new()
-        } else if self.keep_csq {
-            cols[7].to_vec()
-        } else {
-            let mut entries: Vec<&[u8]> = cols[7].split(|b| *b == b';').collect();
-            if let Some(first) = entries
-                .iter()
-                .position(|kv| kv.starts_with(csq_key.as_bytes()))
-            {
-                entries.remove(first);
-                // A `;` closing the removed entry at the end of the column goes
-                // with it, as the substitution's `\S+?` takes it before `$`
-                // matches, so the strip leaves no empty field behind.
-                if entries.len() == first + 1 && entries[first].is_empty() {
-                    entries.pop();
-                }
-            }
-            entries.join(&b";"[..])
-        };
+        let name = self.info_field_name.as_bytes();
         let carried_without_csq = record
             .iter()
             .any(|v| v.vep_skip || v.oversize_sv || v.no_allele);
@@ -643,35 +657,75 @@ impl OutputFormatter for VcfOutputFormatter {
         } else {
             fields::record_rows(record)
         };
+        // The line is built in place, sized for a few bytes a subfield.
+        let mut out =
+            Vec::with_capacity(line.len() + rows.len() * self.fields.len() * 4 + name.len() + 4);
+        for col in &cols[..7] {
+            out.extend_from_slice(col);
+            out.push(b'\t');
+        }
+        let info_start = out.len();
+        if cols[7] == b"." {
+            // The placeholder is no entry.
+        } else if self.keep_csq {
+            out.extend_from_slice(cols[7]);
+        } else {
+            let mut entries: Vec<&[u8]> = cols[7].split(|b| *b == b';').collect();
+            if let Some(first) = entries.iter().position(|kv| {
+                kv.strip_prefix(name)
+                    .is_some_and(|rest| rest.first() == Some(&b'='))
+            }) {
+                entries.remove(first);
+                // A `;` closing the removed entry at the end of the column goes
+                // with it, as the substitution's `\S+?` takes it before `$`
+                // matches, so the strip leaves no empty field behind.
+                if entries.len() == first + 1 && entries[first].is_empty() {
+                    entries.pop();
+                }
+            }
+            for (k, entry) in entries.into_iter().enumerate() {
+                if k > 0 {
+                    out.push(b';');
+                }
+                out.extend_from_slice(entry);
+            }
+        }
         // A record with no consequences is carried through without the field, as
         // Ensembl VEP writes a record it annotates nothing for (OutputFactory/VCF.pm:341-353
         // appends the field only when there is a chunk and leaves `.` otherwise).
         if !rows.is_empty() {
-            if !info.is_empty() {
-                info.push(b';');
+            if out.len() > info_start {
+                out.push(b';');
             }
-            info.extend_from_slice(csq_key.as_bytes());
+            out.extend_from_slice(name);
+            out.push(b'=');
             let mut scratch = Vec::new();
+            let mut plugin_values = Vec::new();
             for (k, (variant, tc)) in rows.into_iter().enumerate() {
                 if k > 0 {
-                    info.push(b',');
+                    out.push(b',');
                 }
                 format_csq_entry(
-                    &mut info,
+                    &mut out,
                     &mut scratch,
+                    &mut plugin_values,
                     &self.fields,
                     &self.produced,
+                    &self.plugin_columns,
                     variant,
                     tc,
                     &self.options,
                 );
             }
         }
-        if info.is_empty() {
-            info.push(b'.');
+        if out.len() == info_start {
+            out.push(b'.');
         }
-        cols[7] = &info;
-        Ok(vec![cols.join(&b"\t"[..])])
+        for col in &cols[8..] {
+            out.push(b'\t');
+            out.extend_from_slice(col);
+        }
+        Ok(vec![out])
     }
 
     fn finish(&mut self, _writer: &mut dyn Write) -> Result<(), IoError> {
@@ -1374,6 +1428,65 @@ mod tests {
         assert_eq!(encoded("a\u{85}b"), "a\u{85}b");
     }
 
+    /// The escaping read character by character, as `OutputFactory/VCF.pm:401-404`
+    /// states it, which [`vcf_encode`]'s byte runs are held to.
+    fn encoded_by_character(value: &str) -> String {
+        let mut out = String::new();
+        let mut in_whitespace = false;
+        for ch in value.chars() {
+            let whitespace = is_perl_whitespace(ch);
+            match ch {
+                _ if whitespace && in_whitespace => {}
+                _ if whitespace => out.push('_'),
+                ';' => out.push_str("%3B"),
+                ',' | '|' => out.push('&'),
+                c if c.is_ascii_control() => out.push_str(&format!("%{:02X}", c as u8)),
+                c => out.push(c),
+            }
+            in_whitespace = whitespace;
+        }
+        out
+    }
+
+    /// Every ordered triple of the characters the rules name, their neighbours
+    /// and characters of two, three and four bytes escapes as the character
+    /// reading does, so a run of bytes copied whole never splits a rule.
+    #[test]
+    fn byte_runs_escape_as_the_character_reading_does() {
+        let alphabet = [
+            "",
+            "a",
+            " ",
+            "\t",
+            "\n",
+            "\r",
+            "\x0B",
+            "\x0C",
+            ";",
+            ",",
+            "|",
+            "\0",
+            "\x1F",
+            "\x7F",
+            "%",
+            "_",
+            "&",
+            "\u{85}",
+            "\u{A0}",
+            "\u{2028}",
+            "\u{3000}",
+            "\u{1F600}",
+        ];
+        for a in alphabet {
+            for b in alphabet {
+                for c in alphabet {
+                    let value = format!("{a}{b}{c}");
+                    assert_eq!(encoded(&value), encoded_by_character(&value), "{value:?}");
+                }
+            }
+        }
+    }
+
     /// A CSQ value carrying a NUL, a tab and another control character is
     /// encoded: the NUL and the `0x01` as `%00` and `%01`, the tab by the
     /// whitespace rule (`_`, or `%20` in a symbol); the record's own columns,
@@ -1428,8 +1541,10 @@ mod tests {
             format_csq_entry(
                 &mut out,
                 &mut Vec::new(),
+                &mut Vec::new(),
                 &fields,
                 &[true, true],
+                &fields::PluginColumns::new(&fields, options),
                 &variant,
                 Some(&tc),
                 options,
