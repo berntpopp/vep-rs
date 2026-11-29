@@ -72,6 +72,15 @@ A store built on other columns is refused there, and the refusal names the
 flags that rebuild it. The converter checks a store through the data file's
 index, so a data file with no index is converted with `--no-verify`.
 
+### Keep the tables on a local disk
+
+A tabix lookup reads the bgzf blocks of the 16 kb index tile its variant falls
+in, so a run reads far more of a large table than the rows it writes. A whole
+exome with 30 plugins at 16 threads reads 54 GB, 13 GB of it from CADD. With
+the tables on a local NVMe disk the run takes 28 s; read from an SMB share, it
+takes 623 s. Copy the plugin tables to a local disk before a run when they
+live on network storage.
+
 ### The layout flags of a store
 
 A store spans each row as the plugin's tabix reader does. It answers a query
