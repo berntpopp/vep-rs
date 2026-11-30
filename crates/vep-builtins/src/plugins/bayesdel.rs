@@ -435,8 +435,6 @@ mod tests {
         );
     }
 
-    /// `BayesDel.pm:151` splits a row into five columns by position; the header's
-    /// names play no part in it.
     /// A batch annotated side by side on a pool gives each variant the score a
     /// batch of that variant alone gives it.
     #[test]
@@ -474,6 +472,8 @@ mod tests {
         assert_eq!(variants[0].plugin_data[FIELD], "-0.11111");
     }
 
+    /// `BayesDel.pm:151` splits a row into five columns by position; the header's
+    /// names play no part in it.
     #[test]
     fn columns_are_positional_chr_pos_ref_alt_score() {
         let dir = tempfile::tempdir().unwrap();
