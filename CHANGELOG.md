@@ -18,8 +18,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Plugins
-  - `BayesDel` annotates a batch's variants side by side on the run's threads: 4 percent less wall time on genome-wide ClinVar, 16 threads.
 - Dependencies and tooling
   - `vep-builtins`, `vep-fasta` and `vep-cache-converter` inflate BGZF blocks with libdeflate when built on their own, as the `vep` binary already does.
 - Input formats and records
@@ -37,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `LoFTEE` and `Downstream` annotate a batch's variants side by side on the run's threads: 68 and 38 percent less wall time on ClinVar chr21, 16 threads. (#141)
   - Plugins without their own batch route (`NearestExonJB`, `HGVSIntronOffset`, `pLI`, `LoFtool`, `Blosum62`, `TSSDistance`, `NMD`) annotate a batch's variants side by side: 7 to 39 percent less wall time on genome-wide ClinVar.
   - `Conservation` reads a batch's bigWig regions side by side on the run's threads: 41 percent less wall time on a whole exome, 4 on genome-wide ClinVar.
+  - `BayesDel` annotates a batch's variants side by side on the run's threads: 4 percent less wall time on genome-wide ClinVar, 16 threads.
   - `LOEUF` annotates a batch's variants side by side on the run's threads: 31 percent less wall time on genome-wide ClinVar, 16 threads.
   - `AlphaMissense` and `REVEL` annotate a batch's variants side by side on the run's threads: 16 and 11 percent less wall time on genome-wide ClinVar, 16 threads.
   - `DosageSensitivity` annotates a batch's variants side by side on the run's threads: 26 percent less wall time on genome-wide ClinVar, 16 threads.
