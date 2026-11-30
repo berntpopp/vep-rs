@@ -2437,7 +2437,7 @@ impl FromStr for WriterStrategy {
 pub(crate) const DEFAULT_BUFFER_SIZE: usize = 5000;
 /// The variants a batch holds per annotation thread when `--buffer_size` is
 /// absent: a larger batch leaves the pool's workers less idle at its end.
-const BATCH_VARIANTS_PER_THREAD: usize = 1000;
+const BATCH_VARIANTS_PER_THREAD: usize = 500;
 /// The largest batch [`Config::batch_size`] chooses.
 const MAX_AUTO_BATCH: usize = 50_000;
 /// The memory one variant of a batch can hold through the pipeline, measured on
@@ -2989,7 +2989,7 @@ mod tests {
 
     /// `0` on each numeric runtime knob is the built-in value; any other value
     /// passes through.
-    /// Without `--buffer_size` a batch holds 1000 variants per thread between
+    /// Without `--buffer_size` a batch holds 500 variants per thread between
     /// 5000 and 50000, as many as an eighth of the available memory holds at
     /// 400 kB a variant, and 5000 where the memory is unknown; a given value,
     /// zero included, is kept.
@@ -2997,8 +2997,8 @@ mod tests {
     fn a_batch_is_sized_from_the_threads_and_the_memory_without_buffer_size() {
         let plenty = Some(512 * 1024 * 1024 * 1024);
         assert_eq!(batch_size_for(1, plenty), 5000);
-        assert_eq!(batch_size_for(16, plenty), 16_000);
-        assert_eq!(batch_size_for(48, plenty), 48_000);
+        assert_eq!(batch_size_for(16, plenty), 8000);
+        assert_eq!(batch_size_for(48, plenty), 24_000);
         assert_eq!(batch_size_for(192, plenty), 50_000);
         // 16 GB hold 2 GB of batch: 5000 variants at 400 kB.
         assert_eq!(batch_size_for(48, Some(16_000_000_000)), 5000);
