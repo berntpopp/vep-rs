@@ -50,6 +50,7 @@
 use std::path::Path;
 
 use indexmap::IndexMap;
+use rayon::prelude::*;
 use tracing::debug;
 
 use crate::annotation_store::{open_best_store_with, AnnotationStore};
@@ -245,9 +246,14 @@ impl BuiltinPlugin for BayesDelPlugin {
         if batch.is_empty() {
             return Ok(());
         }
-        for variant in variants.iter_mut().filter(|v| self.annotates_variant(v)) {
+        // A variant reads the batch's records alone, so the variants run side
+        // by side on the run's pool.
+        variants.par_iter_mut().for_each(|variant| {
+            if !self.annotates_variant(variant) {
+                return;
+            }
             let Some(cell) = self.score_for(&batch, variant) else {
-                continue;
+                return;
             };
             // A matched row lacking its score cell scores as Ensembl VEP's
             // undefined value, an unmarked empty value here; a present empty
@@ -259,7 +265,7 @@ impl BuiltinPlugin for BayesDelPlugin {
                 is_empty_string,
                 self.feature_types(),
             );
-        }
+        });
         Ok(())
     }
 
@@ -427,6 +433,43 @@ mod tests {
             init_message(BayesDelPlugin::new().init(&[format!("file={last_blank}")])),
             format!("BayesDel: could not read headers from {last_blank}")
         );
+    }
+
+    /// A batch annotated side by side on a pool gives each variant the score a
+    /// batch of that variant alone gives it.
+    #[test]
+    fn a_batch_side_by_side_scores_each_variant_as_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "pool.synthetic.txt.gz",
+            Some("#Chr\tPos\tRef\tAlt\tScore"),
+            &[
+                "21\t5030000\tA\tC\t-0.11111",
+                "21\t5030000\tA\tG\t0.22222",
+                "21\t5030000\tA\tT\t0.33333",
+            ],
+        );
+        let plugin = loaded(&path);
+        let alts: [&[u8]; 4] = [b"C", b"G", b"T", b"A"];
+        let one = |i: usize| {
+            let start = if i % 7 == 6 { 5030001 } else { 5030000 };
+            variant(start, start, b"A", alts[i % 4])
+        };
+        let mut variants: Vec<InputVariant> = (0..300).map(one).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| plugin.run_batch(&mut variants)).unwrap();
+        for (i, written) in variants.iter().enumerate() {
+            assert_eq!(
+                written.plugin_data.get(FIELD).cloned(),
+                score(&plugin, one(i)),
+                "variant {i}"
+            );
+        }
+        assert_eq!(variants[0].plugin_data[FIELD], "-0.11111");
     }
 
     /// `BayesDel.pm:151` splits a row into five columns by position; the header's
