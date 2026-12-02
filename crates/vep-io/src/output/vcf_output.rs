@@ -41,6 +41,9 @@ pub struct VcfOutputFormatter {
     /// Per subfield, whether the configuration produces it; a `--fields` name
     /// whose flag is off is an empty subfield in every entry.
     produced: Vec<bool>,
+    /// Per subfield, whether the field is purely a plugin column (never filled
+    /// by core fields, frequencies, or declared `--custom` sources).
+    plugin_only: Vec<bool>,
     /// The subfields by name, which each entry reads its plugin values through.
     plugin_columns: fields::PluginColumns,
     /// Runtime field-selection options mirroring CLI flags.
@@ -83,12 +86,17 @@ impl VcfOutputFormatter {
             .iter()
             .map(|f| fields::field_is_produced(f, &options))
             .collect();
+        let plugin_only = fields
+            .iter()
+            .map(|f| fields::is_pure_plugin_field(f, &options))
+            .collect();
         let custom_headers = fields::custom_headers(&options.custom_sources);
         Self {
             info_field_name,
             plugin_columns: fields::PluginColumns::new(&fields, &options),
             fields,
             produced,
+            plugin_only,
             options,
             plugin_headers,
             custom_headers,
@@ -131,6 +139,123 @@ impl VcfOutputFormatter {
     pub fn with_reference(mut self, reference: Option<Arc<dyn ReferenceSequence>>) -> Self {
         self.reference = reference;
         self
+    }
+
+    /// Formats one input record's VCF line directly into `out` (without a
+    /// trailing newline), reusing `rows` and avoiding per-record intermediate
+    /// allocations.
+    #[doc(hidden)]
+    pub fn append_record_bytes<'a>(
+        &self,
+        out: &mut Vec<u8>,
+        record: &[&'a InputVariant],
+        rows: &mut Vec<fields::Row<'a>>,
+    ) {
+        if record.is_empty() {
+            return;
+        }
+        let line = self.record_line(record[0]);
+        let name = self.info_field_name.as_bytes();
+        let carried_without_csq = record
+            .iter()
+            .any(|v| v.vep_skip || v.oversize_sv || v.no_allele);
+        rows.clear();
+        if !carried_without_csq {
+            fields::record_rows_into(record, rows);
+        }
+        out.reserve(line.len() + rows.len() * self.fields.len() * 4 + name.len() + 4);
+        let mut cols = line.split(|&b| b == b'\t');
+        for _ in 0..7 {
+            out.extend_from_slice(cols.next().unwrap_or(b"."));
+            out.push(b'\t');
+        }
+        let info_col = cols.next().unwrap_or(b".");
+        let info_start = out.len();
+        // Exactly the first entry under the field's name, whatever its value, is
+        // removed, whether or not new consequences follow; --keep_csq keeps it
+        // beside the new one. OutputFactory/VCF.pm:327-331 removes it by one
+        // substitution, `s/(^|\;)$fieldname\=\S+?(\;\S|$)/$2/`, whose `\S+?` must
+        // take one character, so on an empty-valued entry (`ANN=;`) it also removes
+        // the field that follows; that accident is not followed here.
+        if info_col == b"." {
+            // The placeholder is no entry.
+        } else if self.keep_csq
+            || !info_col.split(|&b| b == b';').any(|kv| {
+                kv.strip_prefix(name)
+                    .is_some_and(|rest| rest.first() == Some(&b'='))
+            })
+        {
+            out.extend_from_slice(info_col);
+        } else {
+            let mut entries: Vec<&[u8]> = info_col.split(|&b| b == b';').collect();
+            if let Some(first) = entries.iter().position(|kv| {
+                kv.strip_prefix(name)
+                    .is_some_and(|rest| rest.first() == Some(&b'='))
+            }) {
+                entries.remove(first);
+                // A `;` closing the removed entry at the end of the column goes
+                // with it, as the substitution's `\S+?` takes it before `$`
+                // matches, so the strip leaves no empty field behind.
+                if entries.len() == first + 1 && entries[first].is_empty() {
+                    entries.pop();
+                }
+            }
+            for (k, entry) in entries.into_iter().enumerate() {
+                if k > 0 {
+                    out.push(b';');
+                }
+                out.extend_from_slice(entry);
+            }
+        }
+        // A record with no consequences is carried through without the field, as
+        // Ensembl VEP writes a record it annotates nothing for (OutputFactory/VCF.pm:341-353
+        // appends the field only when there is a chunk and leaves `.` otherwise).
+        if !rows.is_empty() {
+            if out.len() > info_start {
+                out.push(b';');
+            }
+            out.extend_from_slice(name);
+            out.push(b'=');
+            thread_local! {
+                static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let mut stack_pv = [None; 128];
+                let mut heap_pv;
+                let pv_len = self.plugin_columns.len();
+                let plugin_values: &mut [Option<&'a str>] = if pv_len <= stack_pv.len() {
+                    &mut stack_pv[..pv_len]
+                } else {
+                    heap_pv = vec![None; pv_len];
+                    &mut heap_pv
+                };
+                for (k, &(variant, tc)) in rows.iter().enumerate() {
+                    if k > 0 {
+                        out.push(b',');
+                    }
+                    format_csq_entry(
+                        out,
+                        &mut scratch,
+                        plugin_values,
+                        &self.fields,
+                        &self.produced,
+                        &self.plugin_only,
+                        &self.plugin_columns,
+                        variant,
+                        tc,
+                        &self.options,
+                    );
+                }
+            });
+        }
+        if out.len() == info_start {
+            out.push(b'.');
+        }
+        for col in cols {
+            out.push(b'\t');
+            out.extend_from_slice(col);
+        }
     }
 
     /// The record's VCF line, read from any allele `first` of it: a VCF input's
@@ -291,6 +416,18 @@ fn is_perl_whitespace(c: char) -> bool {
     c.is_ascii_whitespace() || c == '\x0B'
 }
 
+const NEEDS_VCF_ESCAPE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
+        table[i] =
+            b.is_ascii_whitespace() || matches!(b, b';' | b',' | b'|') || b.is_ascii_control();
+        i += 1;
+    }
+    table
+};
+
 /// Escape one CSQ subfield value the way Ensembl VEP does (`OutputFactory/VCF.pm:401-404`):
 /// `,` and `|` become `&`, `;` becomes `%3B`, a run of ASCII whitespace becomes
 /// one `_`. A control character that is not whitespace, which Ensembl VEP writes as it
@@ -299,6 +436,10 @@ fn is_perl_whitespace(c: char) -> bool {
 /// The escaped value is appended to `out`.
 fn vcf_encode(out: &mut Vec<u8>, value: &str) {
     let bytes = value.as_bytes();
+    if !bytes.iter().any(|&b| NEEDS_VCF_ESCAPE[b as usize]) {
+        out.extend_from_slice(bytes);
+        return;
+    }
     let mut in_whitespace = false;
     // The start of the run of bytes written as they are. Every byte the rules
     // rewrite is ASCII, so a run ends on a character boundary.
@@ -340,15 +481,17 @@ fn vcf_encode(out: &mut Vec<u8>, value: &str) {
 fn format_csq_entry<'a>(
     out: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
-    plugin_values: &mut Vec<Option<&'a str>>,
+    plugin_values: &mut [Option<&'a str>],
     fields: &[String],
     produced: &[bool],
+    plugin_only: &[bool],
     columns: &fields::PluginColumns,
     variant: &'a InputVariant,
     tc: Option<&'a TranscriptConsequence>,
     options: &FieldOptions,
 ) {
-    columns.fill(plugin_values, variant, tc);
+    let has_plugins = columns.fill_slice(plugin_values, variant, tc);
+    let no_custom = variant.custom_annotations.is_empty();
     for (k, (field, produced)) in fields.iter().zip(produced).enumerate() {
         if k > 0 {
             out.push(b'|');
@@ -356,8 +499,14 @@ fn format_csq_entry<'a>(
         if !produced {
             continue;
         }
-        let v = match columns.value(plugin_values, k) {
+        let pv = if has_plugins {
+            columns.value(plugin_values, k)
+        } else {
+            None
+        };
+        let v = match pv {
             Some(value) if !fields::plugin_value_is_a_list(field) => Cow::Borrowed(value),
+            None if plugin_only[k] && no_custom => continue,
             plugin_value => {
                 scratch.clear();
                 match plugin_value {
@@ -385,7 +534,10 @@ fn format_csq_entry<'a>(
                 out,
                 &String::from_utf8_lossy(&reverse_complement(v.as_bytes())),
             );
-        } else if field == "SYMBOL" && !options.no_escape && v.contains(is_perl_whitespace) {
+        } else if field == "SYMBOL"
+            && !options.no_escape
+            && v.bytes().any(|b| b.is_ascii_whitespace() || b == 0x0B)
+        {
             vcf_encode(out, &v.replace(is_perl_whitespace, "%20"));
         } else {
             vcf_encode(out, &v);
@@ -637,94 +789,9 @@ impl OutputFormatter for VcfOutputFormatter {
         if record.is_empty() {
             return Ok(Vec::new());
         }
-        let line = self.record_line(record[0]);
-        let mut cols: Vec<&[u8]> = line.split(|b| *b == b'\t').collect();
-        while cols.len() < 8 {
-            cols.push(&b"."[..]);
-        }
-        // Exactly the first entry under the field's name, whatever its value, is
-        // removed, whether or not new consequences follow; --keep_csq keeps it
-        // beside the new one. OutputFactory/VCF.pm:327-331 removes it by one
-        // substitution, `s/(^|\;)$fieldname\=\S+?(\;\S|$)/$2/`, whose `\S+?` must
-        // take one character, so on an empty-valued entry (`ANN=;`) it also removes
-        // the field that follows; that accident is not followed here.
-        let name = self.info_field_name.as_bytes();
-        let carried_without_csq = record
-            .iter()
-            .any(|v| v.vep_skip || v.oversize_sv || v.no_allele);
-        let rows = if carried_without_csq {
-            Vec::new()
-        } else {
-            fields::record_rows(record)
-        };
-        // The line is built in place, sized for a few bytes a subfield.
-        let mut out =
-            Vec::with_capacity(line.len() + rows.len() * self.fields.len() * 4 + name.len() + 4);
-        for col in &cols[..7] {
-            out.extend_from_slice(col);
-            out.push(b'\t');
-        }
-        let info_start = out.len();
-        if cols[7] == b"." {
-            // The placeholder is no entry.
-        } else if self.keep_csq {
-            out.extend_from_slice(cols[7]);
-        } else {
-            let mut entries: Vec<&[u8]> = cols[7].split(|b| *b == b';').collect();
-            if let Some(first) = entries.iter().position(|kv| {
-                kv.strip_prefix(name)
-                    .is_some_and(|rest| rest.first() == Some(&b'='))
-            }) {
-                entries.remove(first);
-                // A `;` closing the removed entry at the end of the column goes
-                // with it, as the substitution's `\S+?` takes it before `$`
-                // matches, so the strip leaves no empty field behind.
-                if entries.len() == first + 1 && entries[first].is_empty() {
-                    entries.pop();
-                }
-            }
-            for (k, entry) in entries.into_iter().enumerate() {
-                if k > 0 {
-                    out.push(b';');
-                }
-                out.extend_from_slice(entry);
-            }
-        }
-        // A record with no consequences is carried through without the field, as
-        // Ensembl VEP writes a record it annotates nothing for (OutputFactory/VCF.pm:341-353
-        // appends the field only when there is a chunk and leaves `.` otherwise).
-        if !rows.is_empty() {
-            if out.len() > info_start {
-                out.push(b';');
-            }
-            out.extend_from_slice(name);
-            out.push(b'=');
-            let mut scratch = Vec::new();
-            let mut plugin_values = Vec::new();
-            for (k, (variant, tc)) in rows.into_iter().enumerate() {
-                if k > 0 {
-                    out.push(b',');
-                }
-                format_csq_entry(
-                    &mut out,
-                    &mut scratch,
-                    &mut plugin_values,
-                    &self.fields,
-                    &self.produced,
-                    &self.plugin_columns,
-                    variant,
-                    tc,
-                    &self.options,
-                );
-            }
-        }
-        if out.len() == info_start {
-            out.push(b'.');
-        }
-        for col in &cols[8..] {
-            out.push(b'\t');
-            out.extend_from_slice(col);
-        }
+        let mut rows = Vec::new();
+        let mut out = Vec::new();
+        self.append_record_bytes(&mut out, record, &mut rows);
         Ok(vec![out])
     }
 
@@ -1538,12 +1605,14 @@ mod tests {
         let fields = ["SYMBOL".to_string(), "SYMBOL_SOURCE".to_string()];
         let entry = |options: &FieldOptions| {
             let mut out = Vec::new();
+            let mut pv = [None; 2];
             format_csq_entry(
                 &mut out,
                 &mut Vec::new(),
-                &mut Vec::new(),
+                &mut pv,
                 &fields,
                 &[true, true],
+                &[false, false],
                 &fields::PluginColumns::new(&fields, options),
                 &variant,
                 Some(&tc),

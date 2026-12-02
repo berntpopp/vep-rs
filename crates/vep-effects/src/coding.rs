@@ -2206,6 +2206,35 @@ fn perl_substr(s: &[u8], off: i64, len: i64) -> Option<&[u8]> {
     Some(&s[off..stop])
 }
 
+/// Same semantics as [`perl_substr`], slicing across concatenated `pieces` of
+/// known `total_len` without materializing the full concatenated sequence.
+fn perl_substr_pieces(pieces: &[&[u8]], total_len: usize, off: i64, len: i64) -> Option<Vec<u8>> {
+    if off < 0 || off as usize > total_len {
+        return None;
+    }
+    let start = off as usize;
+    let stop = if len < 0 {
+        (total_len as i64 + len).max(start as i64) as usize
+    } else {
+        (start + len as usize).min(total_len)
+    };
+    let mut out = Vec::with_capacity(stop - start);
+    let mut pos = 0usize;
+    for piece in pieces {
+        let p_end = pos + piece.len();
+        if p_end > start && pos < stop {
+            let lo = start.saturating_sub(pos);
+            let hi = (stop - pos).min(piece.len());
+            out.extend_from_slice(&piece[lo..hi]);
+        }
+        pos = p_end;
+        if pos >= stop {
+            break;
+        }
+    }
+    Some(out)
+}
+
 /// Perl's 4-arg `substr($s, $off, $len) = $repl`, clipped like Perl does.
 fn perl_substr_assign(s: &mut Vec<u8>, off: i64, len: i64, repl: &[u8]) {
     let off = (off.max(0) as usize).min(s.len());
@@ -2243,39 +2272,57 @@ fn iupac_bases(b: u8) -> &'static [u8] {
 
 /// `Bio::Tools::CodonTable::translate` for one codon: an ambiguous codon resolves
 /// when every expansion agrees, `B` for Asp/Asn and `Z` for Glu/Gln, else `X`.
+#[inline]
 pub(crate) fn perl_translate_codon(codon: &[u8], table: u8) -> u8 {
-    if codon.len() != 3 {
+    let &[b0, b1, b2] = codon else {
         return b'X';
-    }
-    if codon
-        .iter()
-        .all(|b| matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T'))
-    {
+    };
+    // Fast path: unambiguous ACGT (note `U` is not accepted as ACGT by `iupac_bases`,
+    // matching the original `matches!(..., b'A' | b'C' | b'G' | b'T')` check).
+    const IS_ACGT: [bool; 256] = {
+        let mut t = [false; 256];
+        t[b'A' as usize] = true;
+        t[b'a' as usize] = true;
+        t[b'C' as usize] = true;
+        t[b'c' as usize] = true;
+        t[b'G' as usize] = true;
+        t[b'g' as usize] = true;
+        t[b'T' as usize] = true;
+        t[b't' as usize] = true;
+        t
+    };
+    if IS_ACGT[b0 as usize] && IS_ACGT[b1 as usize] && IS_ACGT[b2 as usize] {
         return translate_codon_with_table(codon, table);
     }
-    let (o0, o1, o2) = (
-        iupac_bases(codon[0]),
-        iupac_bases(codon[1]),
-        iupac_bases(codon[2]),
-    );
+    perl_translate_ambiguous_codon(b0, b1, b2, table)
+}
+
+#[cold]
+fn perl_translate_ambiguous_codon(b0: u8, b1: u8, b2: u8, table: u8) -> u8 {
+    let (o0, o1, o2) = (iupac_bases(b0), iupac_bases(b1), iupac_bases(b2));
     if o0.is_empty() || o1.is_empty() || o2.is_empty() {
         return b'X';
     }
-    let mut aas: Vec<u8> = Vec::new();
+    let mut aas = [0u8; 3];
+    let mut len = 0usize;
     for &a in o0 {
         for &b in o1 {
             for &c in o2 {
                 let aa = translate_codon_with_table(&[a, b, c], table);
-                if !aas.contains(&aa) {
-                    aas.push(aa);
+                if !aas[..len].contains(&aa) {
+                    if len == 2 {
+                        return b'X';
+                    }
+                    aas[len] = aa;
+                    len += 1;
                 }
             }
         }
     }
-    match aas.len() {
+    match len {
         1 => aas[0],
-        2 if aas.contains(&b'D') && aas.contains(&b'N') => b'B',
-        2 if aas.contains(&b'E') && aas.contains(&b'Q') => b'Z',
+        2 if (aas[0] == b'D' && aas[1] == b'N') || (aas[0] == b'N' && aas[1] == b'D') => b'B',
+        2 if (aas[0] == b'E' && aas[1] == b'Q') || (aas[0] == b'Q' && aas[1] == b'E') => b'Z',
         _ => b'X',
     }
 }
@@ -2837,7 +2884,9 @@ impl<'a> PerlCodingEval<'a> {
         let up_end = ((cds_start - 1).max(0) as usize).min(self.cds.len());
         let down_start = (cds_end.max(0) as usize).min(self.cds.len());
         let a = self.alt_allele_on_transcript();
-        let mut alt = Vec::with_capacity(self.cds.len() + a.len() + 8);
+        let mut alt = Vec::with_capacity(
+            self.cds.len() + a.len() + self.utr3.as_ref().map_or(0, Vec::len) + 8,
+        );
         alt.extend_from_slice(&self.cds[..up_end]);
         alt.extend_from_slice(&a);
         alt.extend_from_slice(&self.cds[down_start..]);
@@ -2894,14 +2943,26 @@ impl<'a> PerlCodingEval<'a> {
         let codon: Option<Vec<u8>> = if is_ref || self.reference_row {
             perl_substr(self.cds, codon_cds_start - 1, codon_len).map(<[u8]>::to_vec)
         } else {
-            let alt_cds = self.alternate_cds()?;
             let allele_len = self.seq_length?;
-            perl_substr(
-                &alt_cds,
+            let up_end = ((cds_start - 1).max(0) as usize).min(self.cds.len());
+            let down_start = (cds_end.max(0) as usize).min(self.cds.len());
+            let a = self.alt_allele_on_transcript();
+            let p0 = &self.cds[..up_end];
+            let p1 = a.as_slice();
+            let p2 = &self.cds[down_start..];
+            let utr = self.utr3.as_deref().unwrap_or(&[]);
+            let body_len = p0.len() + p1.len() + p2.len();
+            let (pieces, total_len): ([&[u8]; 4], usize) = if body_len < 3 {
+                ([utr, &[], &[], &[]], utr.len())
+            } else {
+                ([p0, p1, p2, utr], body_len + utr.len())
+            };
+            perl_substr_pieces(
+                &pieces,
+                total_len,
                 codon_cds_start - 1,
                 codon_len + (allele_len - vf_nt_len),
             )
-            .map(<[u8]>::to_vec)
         };
         let value = match codon {
             Some(c) if !c.is_empty() => c,
@@ -4838,6 +4899,9 @@ fn hgvs_protein(
             PerlCodingEval::new(allele, transcript, start, end, fasta)
         }
     };
+    if !coding_span_pred(transcript, predicate_start as i64, predicate_end as i64) {
+        return None;
+    }
     let mut ev = evaluation(predicate_variant, predicate_start, predicate_end)?;
     if !ev.coding_pred(transcript) {
         return None;
@@ -5652,13 +5716,21 @@ fn hgvsp_surrounding(
 /// and not again.
 fn hgvsp_check_duplication(ev: &PerlCodingEval<'_>, n: &mut HgvsProteinNotation) {
     let alt: &[u8] = n.alt_pep.as_deref().unwrap_or_default();
-    let mut upstream = perl_translate(ev.cds, ev.table);
-    upstream.truncate((n.start - 1).max(0) as usize);
-    upstream.extend_from_slice(&n.preseq);
+    let prefix_len = (ev.cds.len() / 3).min((n.start - 1).max(0) as usize);
+    let upstream_len = prefix_len + n.preseq.len();
     let test_new_start = n.start - alt.len() as i64 - 1;
-    if test_new_start >= 0 && upstream.len() as i64 >= test_new_start + alt.len() as i64 {
+    if test_new_start >= 0 && upstream_len as i64 >= test_new_start + alt.len() as i64 {
         let s = test_new_start as usize;
-        if &upstream[s..s + alt.len()] == alt {
+        let matches = alt.iter().enumerate().all(|(offset, &expected)| {
+            let idx = s + offset;
+            let got = if idx < prefix_len {
+                perl_translate_codon(&ev.cds[idx * 3..idx * 3 + 3], ev.table)
+            } else {
+                n.preseq[idx - prefix_len]
+            };
+            got == expected
+        });
+        if matches {
             n.kind = HgvspKind::Dup;
             n.end = n.start - 1;
             n.start -= alt.len() as i64;
@@ -8943,5 +9015,26 @@ mod tests {
         assert!(passes(b"CAGN", 1_000, Strand::Reverse));
         assert!(passes(b"CNAG", 1_009, Strand::Forward));
         assert!(!passes(b"CAGT", 1_009, Strand::Forward));
+    }
+
+    #[test]
+    fn perl_substr_pieces_matches_perl_substr() {
+        let cases: &[&[&[u8]]] = &[
+            &[b"", b"", b"", b""],
+            &[b"ATG", b"C", b"GTAA", b"TTTT"],
+            &[b"", b"A", b"", b"GG"],
+            &[b"ABCDEFGH", b"", b"IJK", b""],
+        ];
+        for pieces in cases {
+            let concat: Vec<u8> = pieces.iter().flat_map(|p| p.iter().copied()).collect();
+            let n = concat.len() as i64;
+            for off in -2..=(n + 2) {
+                for len in -(n + 2)..=(n + 2) {
+                    let expected = perl_substr(&concat, off, len).map(<[u8]>::to_vec);
+                    let got = perl_substr_pieces(pieces, concat.len(), off, len);
+                    assert_eq!(got, expected, "pieces={pieces:?} off={off} len={len}");
+                }
+            }
+        }
     }
 }

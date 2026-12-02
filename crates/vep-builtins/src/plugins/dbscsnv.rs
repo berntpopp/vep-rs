@@ -330,10 +330,14 @@ impl BuiltinPlugin for DbscSnvPlugin {
         variants: &mut [InputVariant],
         data: PrefetchData,
     ) -> Result<(), PluginError> {
+        use rayon::prelude::*;
         let batch: BatchQueryResult = data.downcast()?;
-        for variant in variants.iter_mut() {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        variants.par_iter_mut().for_each(|variant| {
             if !self.annotates_variant(variant) || variant.start != variant.end {
-                continue;
+                return;
             }
             let records = batch.lookup(
                 table_contig(variant, self.assembly),
@@ -341,11 +345,11 @@ impl BuiltinPlugin for DbscSnvPlugin {
                 variant.end,
             );
             if records.is_empty() {
-                continue;
+                return;
             }
             let scores = self.scores(variant, &records);
             if scores.values.is_empty() {
-                continue;
+                return;
             }
             for tc in &mut variant.transcript_consequences {
                 if self.annotates_row(tc) {
@@ -359,7 +363,7 @@ impl BuiltinPlugin for DbscSnvPlugin {
                         .extend(scores.empty_strings.iter().cloned());
                 }
             }
-        }
+        });
         Ok(())
     }
 

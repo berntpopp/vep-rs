@@ -3197,6 +3197,7 @@ impl Runner {
             checks: &checks,
             mode: self.config.pipeline_mode,
             depth: self.config.pipeline_depth,
+            depth_given: self.config.pipeline_depth_given,
             task_records: self.config.render_task_records,
         };
 
@@ -5354,10 +5355,10 @@ fn one_turn_on(variant: &InputVariant, length: u64) -> InputVariant {
     moved
 }
 
-/// Capacity a variant's `transcript_consequences` takes at its first row: a
-/// locus overlaps a handful of transcripts and rarely more than sixteen, so one
-/// allocation holds them all.
-const TRANSCRIPT_ROWS_CAPACITY: usize = 16;
+/// Capacity a variant's `transcript_consequences` takes at its first row: most
+/// loci overlap a handful of transcripts, so reserving four avoids excess
+/// pre-allocation per variant across large batches.
+const TRANSCRIPT_ROWS_CAPACITY: usize = 4;
 
 /// Annotate a variant with transcript consequences and optional SIFT/PolyPhen
 /// predictions: the one implementation, which the library path (`annotator.rs`)
