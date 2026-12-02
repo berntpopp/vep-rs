@@ -130,8 +130,9 @@ Done when `check_parity_matrix.py` and `python3 scripts/docs/site_metrics.py --g
 Commit with `-s` and the model declaration, then run the full set in
 [AGENTS.md](../../../AGENTS.md#before-pushing) (the admission check included, on the saved
 description). A new `scripts/` test file or a test added to one moves its floor in `ci.yml`: name the
-collected count under Verification for a maintainer to set. The `CHANGELOG.md` line under Added names
-the plugin and its parameters in CONTRIBUTING.md's grammar. Open the pull request with the template's
+collected count under Verification for a maintainer to set. The changelog entry file under
+`changelog.d/`, of kind `Added`, names the plugin and its parameters in the grammar of its README.
+Open the pull request with the template's
 four sections and nothing else, Verification carrying the citations, the golden result, the
 concordance case or the reason it was not run, and the floors. Done when every command passes and its
 output is quoted.

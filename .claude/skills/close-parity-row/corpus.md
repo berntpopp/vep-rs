@@ -1,8 +1,8 @@
 # Test 2 and Test 3: golden corpus and concordance
 
 Reached from step 5 of [SKILL.md](SKILL.md), for `implemented` and `documented_subset` rows. The
-corpus format, its masks and its size budget are defined in CONTRIBUTING.md's Golden corpora and
-output parity section; this file is the order of operations.
+corpus format, its masks and its size budget are defined in `docs/developers/golden-corpus.md`;
+this file is the order of operations.
 
 ## Choose the corpus
 
@@ -19,7 +19,8 @@ Use the narrowest change that gives the row records exercising it, in this order
    item: `vep-golden-corpus flag-set <corpus> --name <name> --flag=--<flag> --covers <item>`.
    Its expected outputs need the reference run below.
 3. **No corpus has the records.** Select a new corpus (`vep-golden-corpus select`, the recipe in
-   CONTRIBUTING.md). This needs the reference run and the Ensembl VEP outputs the selection reads.
+   `docs/developers/golden-corpus.md`). This needs the reference run and the Ensembl VEP outputs the
+   selection reads.
 
 Done when `vep-golden-corpus covers <corpus> --list` (with `--flag-set <name>` for a set) names
 the row and `python3 scripts/parity/check_parity_matrix.py` passes.

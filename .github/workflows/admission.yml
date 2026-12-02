@@ -2,8 +2,9 @@ name: Admission
 
 # Holds every pull request to the admission policy in CONTRIBUTING.md (Pull Requests): current with
 # `main`, its tests included, every commit signed off, the model that wrote it declared, the
-# description in the template's shape with its intended-divergences statement, a changelog line for
-# a crate change, the workflows left to the maintainers, the parity matrix resolving, and after CI
+# description in the template's shape with its intended-divergences statement, a changelog entry
+# file for a crate change, `CHANGELOG.md` and the workflows left to the maintainers, the parity
+# matrix resolving, and after CI
 # every required check green. A miss is one comment with the fixes, edited in place on each run, and
 # closes the pull request unless its author is a maintainer or a bot, the `admission-override` label
 # is set, it is a draft, or it was opened before this workflow landed; a sign-off miss, and the

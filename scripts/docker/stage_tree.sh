@@ -6,7 +6,13 @@
 # and the target's conda-forge OpenSSL are installed under <tools-dir>, each
 # download held to the checksum the workflow records, and the three binaries
 # are linked against its glibc floor with the archive's `-C target-cpu`, the
-# build clock at the commit's time as the workflow sets it. The
+# build clock at the commit's time as the workflow sets it. The build takes
+# no training profile: a release compiles the archive's `vep` with the
+# profile the recipe names, and a tree's own build is the same recipe
+# without it, so its `vep` is not the binary a release of the tree ships.
+# Cargo's home stays the caller's: the recipe's `cargo_home` is a build input
+# of a release, and this build is the release's bytes only where the caller's
+# is that path. The
 # release's ELF check (scripts/release/check_glibc_floor.py) holds them to
 # that floor, so they do not depend on the build host's glibc, and they move
 # with LICENSE and NOTICE into <context-dir>. Any failed step exits 1 with
@@ -40,6 +46,7 @@ CPU="$(value cpu)"
 ZIG_ARCH="$(value zig)"
 OPENSSL_PACKAGE="$(value openssl)"
 OPENSSL_SHA256="$(value openssl_sha256)"
+PROFILE="$(value profile)"
 
 [[ ! -e "$dest" ]] || fail "$dest already exists"
 [[ ! -e "$tools" ]] || fail "$tools already exists"
@@ -75,9 +82,10 @@ unzip -q "$tools/openssl.conda" 'pkg-*.tar.zst' -d "$tools"
 tar --zstd -xf "$tools"/pkg-*.tar.zst -C "$tools/openssl" lib include
 openssl_dir="$(echo "$TARGET" | tr 'a-z-' 'A-Z_')_OPENSSL_DIR=$tools/openssl"
 
-# RUSTFLAGS replaces the target rustflags of .cargo/config.toml, as in
-# release.yml. The installed cargo-zigbuild is run by its path: `cargo
-# zigbuild` runs the first one cargo finds, its own home's before PATH's.
+# RUSTFLAGS sets the archive's CPU floor, as in release.yml, and nothing
+# else: the `-Cprofile-use` a release adds for `vep` is left out. The installed
+# cargo-zigbuild is run by its path: `cargo zigbuild` runs the first one cargo
+# finds, its own home's before PATH's.
 (cd "$ROOT" && env PATH="$tools/zig:$PATH" "$openssl_dir" RUSTFLAGS="-C target-cpu=$CPU" SOURCE_DATE_EPOCH="$clock" \
     "$tools/cargo/bin/cargo-zigbuild" zigbuild --release --locked --target "$TARGET.$GLIBC_FLOOR" \
     --bin vep --bin vep-cache-builder --bin vep-cache-converter) ||
@@ -103,4 +111,4 @@ done
 cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$stage/context/"
 mkdir -p "$(dirname "$dest")"
 mv "$stage/context" "$dest"
-echo "staged the tree's build for $archive (target-cpu $CPU, glibc floor $GLIBC_FLOOR) in $dest"
+echo "staged the tree's build for $archive (target-cpu $CPU, glibc floor $GLIBC_FLOOR, without the training profile $PROFILE) in $dest"

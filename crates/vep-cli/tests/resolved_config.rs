@@ -213,12 +213,12 @@ fn resolved_config_prints_the_defaults_and_an_indexed_input_shape() {
     );
     assert_eq!(value("parse_threads"), "0");
     assert_eq!(value("pipeline_mode"), "streaming");
-    assert_eq!(value("pipeline_depth"), "2");
+    assert_eq!(value("pipeline_depth"), "8");
     assert_eq!(value("render_task_records"), "0");
     assert_eq!(value("writer_strategy"), "buffered");
     assert_eq!(value("output_buffer_size"), "4194304");
     assert_eq!(value("reader_core"), "auto");
-    assert_eq!(value("prewarm_ahead"), "1");
+    assert_eq!(value("prewarm_ahead"), "auto");
     assert_eq!(value("input_shape"), "indexed");
     let data_lines: Vec<String> = std::fs::read_to_string(corpus.dir.join("variants.vcf"))
         .unwrap()

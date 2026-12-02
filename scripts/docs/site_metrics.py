@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""Measure the legibility of the documentation pages and gate on the limits.
+"""Measure the legibility of the documentation pages and the README files and gate on the limits.
 
-The pages are the `(path.md)` links of `docs/SUMMARY.md`, or the paths given on
-the command line. Each page is measured as the site renders it: a chapter whose
+The pages are the `(path.md)` links of `docs/SUMMARY.md` and, each a page of
+its own under its repository path, every `README.md` of the repository; paths
+given on the command line are measured in their place, one outside the book's
+source directory as a repository file. The README files are the ones git
+tracks in a checkout, a tree whose root holds `.git`; any other tree is walked,
+its hidden directories and every `target` directory left out. A page of the
+book is measured as the site renders it: a chapter whose
 content is a repository file (`changelog.md`, `contributing.md`) is read from
 that file, and a `<!-- readme-section: <heading prefix> -->` line is replaced by
 the README section whose `## ` heading starts with the prefix, as the
-preprocessor does. Per page: prose words (whitespace-separated tokens outside
+preprocessor does; a line pulled in that way is held to the page's limits like
+any other. A README file is measured as it is written. Per page: prose words
+(whitespace-separated tokens outside
 table rows and fenced code, as `wc -w` counts them), headings per 300 prose
 words, paragraphs over 120 words, sentences over 45 words, tables over 4
 columns, and lines over 80 characters inside fenced code blocks. Headings,
@@ -17,13 +24,19 @@ and the paragraph after it opens with a continuing word (`and`, `or`, `but`,
 `with`, ...), the two parts are one sentence, counted at the first part's line.
 
 With `--gate` the exit status is 1 when any page breaks a limit it is not exempt
-from: a page over 4000 prose words (`WORD_CAPS` gives a page a ceiling of its
-own), a paragraph over 120 words, a sentence over
+from: a page over 4000 prose words (`WORD_CAPS` gives a page or a README file a
+ceiling of its own), a paragraph over 120 words, a sentence over
 45 words, a table over 4 columns, or a code line over 80 characters outside a
 block that follows an `N.2`, `N.3` or `N.6` heading (a divergence class's
 record, engine output and reproducible commands, which are verbatim and cannot
-wrap). `EXEMPT` lists every exemption with its reason; its `README.md` entry
-applies to the lines a readme-section directive pulls in. Warnings never change the
+wrap). The top-level `README.md` is held to `README_WORD_CAP` words as well,
+counted over the whole file with its table cells and code. `EXEMPT` lists every
+exemption of a single page with its reason. One exemption is a rule and names
+no file: a `README.md` measured as a file of the repository is exempt from the
+code rule (`file_exemptions`), since the 80 characters keep a page of the site
+from breaking its layout and a README file is read on the repository's page,
+where a code block scrolls. Its code lines over 80 characters are counted and
+shown, and every other limit binds it. Warnings never change the
 exit status: heading density outside 0.6 to 1.5 per 300 words (pages of at
 least 300 words), more than a quarter of the sentences over 25 words, a
 paragraph over 5 sentences, more than 2 callouts on a page, two callouts in a
@@ -35,8 +48,8 @@ Usage::
 
 Prints a Markdown table (page, prose words, paragraphs over 120 words,
 sentences over 45 words, tables over 4 columns, code lines over 80 characters,
-warnings), then every violation with its line number, then the verdict. `--json`
-writes the same per page, plus the total word count. Stdlib only.
+warnings), then every violation with its line number, then the verdict.
+`--json` writes the same per page, plus the total word count. Stdlib only.
 """
 
 from __future__ import annotations
@@ -45,6 +58,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -52,13 +66,8 @@ from mdbook_repo_links import REPO_FILE_CHAPTERS
 
 # repository path of a page -> rule -> why the page is exempt from it; the rules
 # are words (the page cap), paragraphs, sentences, tables and code (the per-item
-# caps below). The "README.md" entry covers the lines a readme-section directive
-# pulls into a page.
+# caps below).
 EXEMPT = {
-    "README.md": {
-        "paragraphs": "the README sections pages include are written by the release renderer and kept byte-identical",
-        "sentences": "the README sections pages include are written by the release renderer and kept byte-identical",
-    },
     "docs/changelog.md": {
         "words": "append-only release history",
         "paragraphs": "released entries are never edited",
@@ -72,6 +81,10 @@ EXEMPT = {
         "sentences": "the paper's text stays as published",
         "tables": "the paper's tables stay as published",
     },
+    "manuscript/data/README.md": {
+        "paragraphs": "the description of the paper's data stays as published",
+        "sentences": "the description of the paper's data stays as published",
+    },
     "docs/intended-divergences.md": {
         "tables": "the defect and class tables, kept whole with a sticky first column",
         "code": "the output column-header line and two Ensembl VEP error messages, verbatim",
@@ -79,9 +92,6 @@ EXEMPT = {
     "docs/contributing.md": {
         "paragraphs": "CONTRIBUTING.md is written at the repository root, outside the docs tree",
         "sentences": "CONTRIBUTING.md is written at the repository root, outside the docs tree",
-    },
-    "docs/benchmarks/current-release.md": {
-        "tables": "the README's release tables and the plugin wall-time table, each written by its renderer",
     },
     "docs/plugins.md": {
         "tables": "the plugin support table, one row per Ensembl VEP plugin with its six columns, kept whole with a sticky first column",
@@ -101,8 +111,21 @@ EXEMPT = {
 }
 
 WORD_CAP = 4000
-# repository path of a page -> its own ceiling of prose words, in place of WORD_CAP.
-WORD_CAPS = {"docs/intended-divergences.md": 4500}
+# repository path of a page or a README file -> its own ceiling of prose words, in place of WORD_CAP.
+WORD_CAPS = {
+    "docs/intended-divergences.md": 4500,
+    "crates/vep-cache-builder/README.md": 10000,
+    "tools/vep-golden-corpus/README.md": 14500,
+    "tools/vep-plugin-pairs/README.md": 5000,
+    "tools/vep-sv-compare/README.md": 5000,
+}
+README = "README.md"
+# The top-level README's ceiling of words over the whole file, table cells and code included, as `wc -w` counts them.
+README_WORD_CAP = 2000
+# Why the code rule binds no README file: a long code line breaks the layout of a page of the site alone.
+README_CODE_REASON = "a README file is read on the repository's page, where a code block scrolls"
+# The directory a build writes into, which a walk of a tree without git leaves out.
+BUILD_DIRECTORY = "target"
 PARAGRAPH_CAP = 120
 SENTENCE_CAP = 45
 SENTENCE_SOFT_CAP = 25
@@ -195,6 +218,50 @@ def load_page(docs_dir, page):
         out.extend(readme[start:end])
         origins.extend(f"README.md:{i + 1}" for i in range(start, end))
     return os.path.relpath(source), out, origins
+
+
+def tree_readmes(root):
+    """The repository paths of the `README.md` files of the tree at `root`, the top-level one first, then sorted.
+
+    A checkout, a tree whose root holds `.git`, gives the files git tracks that the tree holds; any other
+    tree is walked, its hidden directories and every `BUILD_DIRECTORY` left out.
+    """
+    if os.path.exists(os.path.join(root, ".git")):
+        try:
+            listed = subprocess.run(["git", "-C", root, "ls-files", "-z"], capture_output=True, check=True)
+        except (OSError, subprocess.CalledProcessError):
+            sys.exit(f"ERROR: site_metrics: git ls-files failed in {root}")
+        tracked = listed.stdout.decode("utf-8", errors="surrogateescape").split("\0")
+        found = [
+            path
+            for path in tracked
+            if path.rsplit("/", 1)[-1] == README and os.path.isfile(os.path.join(root, path))
+        ]
+    else:
+        found = []
+        for directory, names, files in os.walk(root):
+            names[:] = [name for name in names if not name.startswith(".") and name != BUILD_DIRECTORY]
+            if README in files:
+                found.append(os.path.relpath(os.path.join(directory, README), root).replace(os.sep, "/"))
+    return sorted(found, key=lambda path: (path != README, path))
+
+
+def load_file(root, path):
+    """Return (source path, lines, origins) of the repository file `path`, measured as it is written."""
+    source = os.path.join(root, path)
+    if not os.path.isfile(source):
+        sys.exit(f"ERROR: site_metrics: {source} does not exist")
+    with open(source, encoding="utf-8") as fh:
+        lines = fh.read().split("\n")
+    return os.path.relpath(source), lines, list(range(1, len(lines) + 1))
+
+
+def file_exemptions(path):
+    """The exemptions of the repository file `path`: its `EXEMPT` entry and, for a `README.md`, the code rule."""
+    exempt = dict(EXEMPT.get(path, {}))
+    if path.rsplit("/", 1)[-1] == README:
+        exempt["code"] = README_CODE_REASON
+    return exempt
 
 
 def mask_code_spans(text):
@@ -373,11 +440,13 @@ def where(page, line):
     return f"{page}:{line}" if isinstance(line, int) else f"{page} ({line})"
 
 
-def cell(count, rule, exempt):
-    return f"{count} (exempt)" if rule in exempt and count else str(count)
+def cell(count, rule, report):
+    return f"{count} (exempt)" if rule in report["exempt"] and count else str(count)
 
 
-def report_page(page, source, lines, origins, exempt):
+def report_page(page, source, lines, origins, exempt, path=None):
+    """The measurements of one page; `path` is its repository path, `docs/<page>` unless given."""
+    path = "docs/" + page if path is None else path
     m = measure(lines)
     for record in m.headings + m.paragraphs + m.tables + m.code_lines:
         record["line"] = origins[record["line"] - 1]
@@ -396,20 +465,17 @@ def report_page(page, source, lines, origins, exempt):
     long_code = [c for c in m.code_lines if not c["exempt"]]
     exempt_code = [c for c in m.code_lines if c["exempt"]]
 
-    included = EXEMPT.get("README.md", {})
-
-    def exempt_from(rule, line):
-        return rule in exempt or (rule in included and isinstance(line, str))
-
     violations = []
-    word_cap = WORD_CAPS.get("docs/" + page, WORD_CAP)
+    word_cap = WORD_CAPS.get(path, WORD_CAP)
     if words > word_cap and "words" not in exempt:
         violations.append(f"{page}: {words} prose words, over {word_cap}")
-    for p in long_paragraphs:
-        if not exempt_from("paragraphs", p["line"]):
+    if path == README and words_total > README_WORD_CAP:
+        violations.append(f"{page}: {words_total} words in the whole file, over {README_WORD_CAP}")
+    if "paragraphs" not in exempt:
+        for p in long_paragraphs:
             violations.append(f'{where(page, p["line"])} paragraph of {p["words"]} words: "{p["text"]}"')
-    for s in long_sentences:
-        if not exempt_from("sentences", s["line"]):
+    if "sentences" not in exempt:
+        for s in long_sentences:
             violations.append(f'{where(page, s["line"])} sentence of {s["words"]} words in "{s["text"]}"')
     if "tables" not in exempt:
         for t in wide_tables:
@@ -450,10 +516,6 @@ def report_page(page, source, lines, origins, exempt):
         "sentences_over_25": over_soft,
         "paragraphs_over_120": [{k: p[k] for k in ("line", "words", "text")} for p in long_paragraphs],
         "sentences_over_45": long_sentences,
-        "included_over_caps": {
-            "paragraphs": sum(1 for p in long_paragraphs if isinstance(p["line"], str)),
-            "sentences": sum(1 for s in long_sentences if isinstance(s["line"], str)),
-        },
         "wide_tables": wide_tables,
         "long_code_lines": long_code,
         "exempt_code_lines": exempt_code,
@@ -467,45 +529,49 @@ def print_table(reports):
     print("| Page | Prose words | Paragraphs over 120 words | Sentences over 45 words | Tables over 4 columns | Code lines over 80 chars | Warnings |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
     for r in reports:
-        exempt = r["exempt"]
-        words = f'{r["words"]:,}' + (" (exempt)" if "words" in exempt and r["words"] > WORD_CAP else "")
-        code = cell(len(r["long_code_lines"]), "code", exempt)
+        over = r["words"] > WORD_CAP
+        words = f'{r["words"]:,}' + (" (exempt)" if over and "words" in r["exempt"] else "")
+        code = cell(len(r["long_code_lines"]), "code", r)
         if r["exempt_code_lines"]:
             code += f' (+{len(r["exempt_code_lines"])} in verbatim blocks)'
-        included = r["included_over_caps"]
-        paragraphs = cell(len(r["paragraphs_over_120"]) - included["paragraphs"], "paragraphs", exempt)
-        sentences = cell(len(r["sentences_over_45"]) - included["sentences"], "sentences", exempt)
-        if included["paragraphs"]:
-            paragraphs += f' (+{included["paragraphs"]} in README sections)'
-        if included["sentences"]:
-            sentences += f' (+{included["sentences"]} in README sections)'
         print(
-            f'| {r["page"]} | {words} | {paragraphs} | {sentences} '
-            f'| {cell(len(r["wide_tables"]), "tables", exempt)} | {code} | {"; ".join(r["warnings"])} |'
+            f'| {r["page"]} | {words} | {cell(len(r["paragraphs_over_120"]), "paragraphs", r)} '
+            f'| {cell(len(r["sentences_over_45"]), "sentences", r)} '
+            f'| {cell(len(r["wide_tables"]), "tables", r)} | {code} | {"; ".join(r["warnings"])} |'
         )
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Measure the legibility of the documentation pages.")
-    ap.add_argument("pages", nargs="*", help="pages to measure; default every page docs/SUMMARY.md lists")
+    ap = argparse.ArgumentParser(description="Measure the legibility of the documentation pages and the README files.")
+    ap.add_argument(
+        "pages", nargs="*", help="files to measure; default every page docs/SUMMARY.md lists and every README.md"
+    )
     ap.add_argument("--docs", default="docs", help="the book's source directory")
     ap.add_argument("--gate", action="store_true", help="exit 1 on any violation")
     ap.add_argument("--json", metavar="FILE", help="write the per-page measurements as JSON")
     args = ap.parse_args()
 
     docs_dir = args.docs
+    root = os.path.dirname(os.path.abspath(docs_dir))
+    pages, files = [], []
     if args.pages:
-        pages = []
         for path in args.pages:
-            rel = os.path.relpath(os.path.abspath(path), os.path.abspath(docs_dir))
-            pages.append(rel.replace(os.sep, "/") if not rel.startswith("..") else path)
+            rel = os.path.relpath(os.path.abspath(path), os.path.abspath(docs_dir)).replace(os.sep, "/")
+            if rel.startswith(".."):
+                files.append(os.path.relpath(os.path.abspath(path), root).replace(os.sep, "/"))
+            else:
+                pages.append(rel)
     else:
         pages = summary_pages(os.path.join(docs_dir, "SUMMARY.md"))
+        files = tree_readmes(root)
 
     reports = []
     for page in pages:
         source, lines, origins = load_page(docs_dir, page)
         reports.append(report_page(page, source, lines, origins, EXEMPT.get("docs/" + page, {})))
+    for path in files:
+        source, lines, origins = load_file(root, path)
+        reports.append(report_page(path, source, lines, origins, file_exemptions(path), path))
 
     print_table(reports)
     violations = [v for r in reports for v in r["violations"]]
@@ -524,7 +590,8 @@ def main():
 
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
-            json.dump({"verdict": verdict, "violations": len(violations), "pages": reports}, fh, indent=1)
+            measured = {"verdict": verdict, "violations": len(violations)}
+            json.dump(measured | {"pages": reports}, fh, indent=1)
             fh.write("\n")
     if args.gate and violations:
         sys.exit(1)

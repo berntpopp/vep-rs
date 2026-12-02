@@ -576,7 +576,11 @@ fn short_flags_unchanged() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         text(&output.stdout),
-        format!("vep {}\n", env!("CARGO_PKG_VERSION"))
+        format!(
+            "vep {}\n{}\n",
+            env!("CARGO_PKG_VERSION"),
+            vep_core::cpu_floor::BUILD.line()
+        )
     );
 
     let glued = home.path().join("glued.txt");

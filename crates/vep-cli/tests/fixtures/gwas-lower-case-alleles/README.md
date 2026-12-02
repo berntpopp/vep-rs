@@ -3,9 +3,10 @@
 A curated-catalog file of the header line and two rows of the GRCh38 GWAS
 corpus's catalog slice
 (`tests/golden/116/GRCh38-plugin-gwas/plugin_data/gwas_catalog_slice.tsv`, its
-second and twentieth lines): the row of `rs2834259` at `21:33760786` with its
-risk allele rewritten in lower case (`rs2834259-t`), and the row of
-`rs2801270` at `21:13297803` as the slice writes it (`rs2801270-G`).
+second and twentieth lines). The rows are the row of `rs2834259` at
+`21:33760786` with its risk allele rewritten in lower case (`rs2834259-t`),
+and the row of `rs2801270` at `21:13297803` as the slice writes it
+(`rs2801270-G`).
 `variants.vcf` holds the two records the rows describe, `lower_case_row` and
 `upper_case_row`. `vepdir/` holds the processed catalogue Ensembl VEP's plugin
 writes under `--dir` on its first run (`GWAS.pm` lines 106 to 118), so a run

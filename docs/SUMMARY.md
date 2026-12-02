@@ -302,12 +302,16 @@
 # Benchmarks
 
 - [Benchmarks against Ensembl VEP and fastVEP](benchmarks/current-release.md)
+- [Plugin results](benchmarks/plugins.md)
+- [How the results were measured](benchmarks/method.md)
+- [Where each number comes from](benchmarks/provenance.md)
 - [The figures the paper reports](published-figures.md)
 
 # Developers
 
 - [Writing a plugin](developers/writing-a-plugin.md)
 - [Embedding vep-rs as a library](developers/embedding.md)
+- [Golden corpora and output parity](developers/golden-corpus.md)
 - [Genome checks](genome-checks.md)
 - [Contributing](contributing.md)
 

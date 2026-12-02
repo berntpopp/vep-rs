@@ -54,7 +54,7 @@ change you cannot make fail before applying it is untested. Then fix the code un
 golden harness pass. The committed `expected/` outputs are Ensembl VEP's and do not move for a
 vep-rs fix.
 
-Add a `CHANGELOG.md` line under Unreleased in CONTRIBUTING.md's grammar, under Fixed. Done when
+Add a changelog entry file under `changelog.d/`, as its README gives, of kind `Fixed`. Done when
 `cargo test -p vep-cli --test golden --test format_parity` passes with no new mask.
 
 ## 4. An Ensembl VEP defect: document it
@@ -94,7 +94,7 @@ request carries every part:
   --release --locked --manifest-path tools/vep-divergence-reevaluate/Cargo.toml -- --check` passes,
   and `cargo test --locked --manifest-path tools/vep-divergence-reevaluate/Cargo.toml` and `python3
   -m pytest -q scripts/divergences/test_check_divergence_order.py` stay green.
-- **The changelog line** under Unreleased, naming the entry and the page.
+- **The changelog entry file** under `changelog.d/`, naming the entry and the page.
 
 Done when the harness passes with the class named, the index row and the reproduction agree, and
 `--check` reports every entry verified against 116.3.

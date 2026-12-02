@@ -8,9 +8,21 @@
 #   zig_version             ZIG_VERSION
 #   zig_sha256              the ZIG_SHA256_* constant of the row's `zig`
 #   cargo_zigbuild_version  CARGO_ZIGBUILD_VERSION
-#   target, cpu, zig, openssl, openssl_sha256
+#   target, cpu, zig, openssl, openssl_sha256, profile
 #                           the keys of the build matrix row whose `name` is
 #                           <archive> (the archive's suffix after `vep-X.Y.Z-`)
+#   training_profiles_sha256
+#                           TRAINING_PROFILES_SHA256
+#   training_profiles_dir   TRAINING_PROFILES_DIR
+#   cargo_home              LINUX_CARGO_HOME
+# `profile` is the member of the training profiles a release builds the
+# archive's `vep` with, `<archive>.profdata`, `training_profiles_sha256` the
+# checksum of the file that holds them, and
+# `<training_profiles_dir>/<training_profiles_sha256>/<profile>` the path a
+# release build reads the profile at. A build of the tree takes none of the
+# three: stage_tree.sh builds by this recipe without a profile. `cargo_home`
+# is cargo's home in a release build, a build input: a build with cargo's
+# home elsewhere carries other paths and is other bytes.
 # A constant the workflow does not state once, in the shape read here, is
 # refused by its name, and a refused run prints no output line.
 #
@@ -83,8 +95,16 @@ cpu="$(key cpu '^[a-z0-9-]+$')"
 zig="$(key zig '^(x86_64|aarch64)-linux$')"
 openssl="$(key openssl '^linux-[a-z0-9]+/openssl-[0-9][A-Za-z0-9._]*-[a-z0-9_]+\.conda$')"
 openssl_sha256="$(key openssl_sha256 "$sha256")"
+profile="$(key profile '^(x86_64|aarch64)-unknown-linux-gnu-[a-z0-9]+\.profdata$')"
+[[ "$profile" == "$archive.profdata" ]] ||
+    fail "the row of '$archive' in $WORKFLOW names the profile '$profile', not its own, '$archive.profdata'"
 zig_sha256="$(constant "ZIG_SHA256_$(tr 'a-z-' 'A-Z_' <<<"$zig")" "$sha256")"
+training_profiles_sha256="$(constant TRAINING_PROFILES_SHA256 "$sha256")"
+training_profiles_dir="$(constant TRAINING_PROFILES_DIR '^/[A-Za-z0-9._/-]+$')"
+cargo_home="$(constant LINUX_CARGO_HOME '^/[A-Za-z0-9._/-]+$')"
 
 printf '%s\n' "toolchain=$toolchain" "glibc_floor=$glibc_floor" "zig_version=$zig_version" "zig_sha256=$zig_sha256" \
     "cargo_zigbuild_version=$cargo_zigbuild_version" "target=$target" "cpu=$cpu" "zig=$zig" \
-    "openssl=$openssl" "openssl_sha256=$openssl_sha256"
+    "openssl=$openssl" "openssl_sha256=$openssl_sha256" "profile=$profile" \
+    "training_profiles_sha256=$training_profiles_sha256" "training_profiles_dir=$training_profiles_dir" \
+    "cargo_home=$cargo_home"

@@ -277,7 +277,8 @@ fn corpus_named(name: &str) -> Corpus {
 /// ClinPred, whose slot the annotate phase fills) writes the bytes of its
 /// batched `--fork 4 --buffer_size 5000` run in the default and VCF formats
 /// whatever the mode, fork count, buffer size and pipeline depth, the pipeline
-/// depth of 1 included, which holds the read-ahead to one batch.
+/// depth of 1 included, which holds the read-ahead to one batch, and the depth
+/// of 8, which lets it run eight batches ahead.
 #[test]
 fn read_ahead_sources_write_the_same_bytes_at_every_fork_buffer_and_depth() {
     let tmp = tempfile::tempdir().unwrap();
@@ -364,7 +365,7 @@ fn read_ahead_sources_write_the_same_bytes_at_every_fork_buffer_and_depth() {
             for (mode, mode_flags) in MODES {
                 for fork in ["1", "4"] {
                     for buffer in ["5000", "7"] {
-                        for depth in ["1", "3"] {
+                        for depth in ["1", "3", "8"] {
                             let out = tmp.path().join(format!(
                                 "ahead_{arm}_{name}_{mode}_{fork}_{buffer}_{depth}.out"
                             ));
@@ -610,6 +611,38 @@ fn fork_1_matches_fork_4_on_every_format_in_both_modes() {
             }
         }
     }
+}
+
+/// LoFTEE and Downstream annotate a batch's variants side by side on the run's
+/// pool, so every manifest run of a corpus that covers either writes the same
+/// bytes on sixteen threads as on one.
+#[test]
+fn pool_annotated_plugins_write_the_same_bytes_at_fork_1_and_16() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut compared = 0usize;
+    for corpus in &corpora() {
+        let covers = corpus.manifest["covers"].as_array().into_iter().flatten();
+        if !covers
+            .filter_map(|plugin| plugin.as_str())
+            .any(|plugin| ["LoFTEE", "Downstream"].contains(&plugin))
+        {
+            continue;
+        }
+        for run in runs(corpus) {
+            let one = run_vep(&run, "default", tmp.path(), &["--fork", "1"]);
+            let sixteen = run_vep(&run, "default", tmp.path(), &["--fork", "16"]);
+            assert_same(
+                &without_run_headers(one.as_bytes()),
+                &without_run_headers(sixteen.as_bytes()),
+                &format!("{}: --fork 16 differs from --fork 1", run.label()),
+            );
+            compared += 1;
+        }
+    }
+    assert!(
+        compared >= 5,
+        "{compared} LoFTEE or Downstream runs compared"
+    );
 }
 
 /// Every writer strategy, at every buffer size, to a file and to standard
@@ -1263,9 +1296,12 @@ fn bgzipped_input_matches_the_plain_file_under_every_decompression_thread_count(
 
 /// A bgzipped, indexed copy of the corpus that spans every chromosome of its
 /// cache annotates to the plain file's bytes under every `--prewarm_ahead`
-/// value (none ahead, one, two, every indexed contig at the start) and under a
-/// pinned `--parse_threads`, in both modes: the order the chromosomes' shards
-/// are parsed in, and the pool that parses them, change no output.
+/// value (none ahead, one, two, every indexed contig at the start, and `auto`,
+/// which takes a file of this size as every indexed contig) and under a
+/// pinned `--parse_threads`, in both modes, at a `--pipeline_depth` of 2 and
+/// of 8: the order the chromosomes' shards are parsed in, the pool that parses
+/// them and the batches in flight as the input crosses a chromosome change no
+/// output.
 #[test]
 fn prewarm_ahead_and_parse_threads_write_the_plain_bytes_across_chromosomes() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1305,32 +1341,166 @@ fn prewarm_ahead_and_parse_threads_write_the_plain_bytes_across_chromosomes() {
                 ("1", "0"),
                 ("2", "0"),
                 ("all", "0"),
+                ("auto", "0"),
                 ("1", "1"),
                 ("all", "2"),
             ] {
-                let out = tmp.path().join(format!(
-                    "chromosomes_{name}_{mode}_{ahead}_{parse_threads}.out"
-                ));
-                let mut args: Vec<&str> = flags.to_vec();
-                args.extend(["--buffer_size", "50", "--fork", "4"]);
-                args.extend(mode_flags);
-                args.extend(["--prewarm_ahead", ahead, "--parse_threads", parse_threads]);
-                let run = vep(&gz, &corpus.cache_dir(), &corpus.assembly, &out, &args);
-                assert!(
-                    run.success,
-                    "{name} {mode} --prewarm_ahead {ahead} --parse_threads {parse_threads}: {}",
-                    run.stderr
-                );
-                assert_same(
-                    &reference,
-                    &without_run_headers(&run.output),
-                    &format!(
-                        "{name}: {mode} --prewarm_ahead {ahead} --parse_threads {parse_threads} differs from the plain file"
-                    ),
-                );
+                for depth in ["2", "8"] {
+                    let out = tmp.path().join(format!(
+                        "chromosomes_{name}_{mode}_{ahead}_{parse_threads}_{depth}.out"
+                    ));
+                    let mut args: Vec<&str> = flags.to_vec();
+                    args.extend(["--buffer_size", "50", "--fork", "4"]);
+                    args.extend(mode_flags);
+                    args.extend(["--prewarm_ahead", ahead, "--parse_threads", parse_threads]);
+                    args.extend(["--pipeline_depth", depth]);
+                    let run = vep(&gz, &corpus.cache_dir(), &corpus.assembly, &out, &args);
+                    assert!(
+                        run.success,
+                        "{name} {mode} --prewarm_ahead {ahead} --parse_threads {parse_threads} --pipeline_depth {depth}: {}",
+                        run.stderr
+                    );
+                    assert_same(
+                        &reference,
+                        &without_run_headers(&run.output),
+                        &format!(
+                            "{name}: {mode} --prewarm_ahead {ahead} --parse_threads {parse_threads} --pipeline_depth {depth} differs from the plain file"
+                        ),
+                    );
+                }
             }
         }
     }
+}
+
+/// The default `--prewarm_ahead` follows the size of the input file: a
+/// bgzipped, indexed input with 300 records in a row on one chromosome, padded
+/// with zeros to one byte below the size the flag's help states, loads whole
+/// the chromosomes `--prewarm_ahead 1` loads and not those `all` loads, and
+/// padded to that size it loads those `all` loads. Every value writes the same
+/// bytes.
+#[test]
+fn prewarm_ahead_default_follows_the_input_files_size() {
+    use std::fmt::Write;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = &corpus_named("GRCh38");
+    let text = fs::read_to_string(corpus.dir.join("variants.vcf")).unwrap();
+    let mut thinned = String::new();
+    let mut taken = ("", 0usize);
+    for line in text.lines() {
+        if line.starts_with('#') {
+            writeln!(thinned, "{line}").unwrap();
+            continue;
+        }
+        let chromosome = line.split('\t').next().unwrap_or_default();
+        if taken.0 != chromosome {
+            taken = (chromosome, 0);
+        }
+        if chromosome == "21" && taken.1 == 0 {
+            for record in 0..300 {
+                let position = 25_000_000 + 10 * record;
+                writeln!(thinned, "21\t{position}\t.\tA\tG\t.\t.\t.").unwrap();
+            }
+        } else if chromosome != "21" && taken.1 == 0 && line.len() <= 600 {
+            writeln!(thinned, "{line}").unwrap();
+        } else {
+            continue;
+        }
+        taken.1 += 1;
+    }
+    let plain = tmp.path().join("thinned.vcf");
+    fs::write(&plain, thinned).unwrap();
+    let below = tmp.path().join("below.vcf.gz");
+    bgzip_with_index(&plain, &below, 20, 0);
+
+    let help = vep(
+        &below,
+        &corpus.cache_dir(),
+        &corpus.assembly,
+        Path::new("STDOUT"),
+        &["--help"],
+    );
+    assert!(help.success, "{}", help.stderr);
+    let help = String::from_utf8_lossy(&help.output)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let size: usize = help
+        .split_once("--prewarm_ahead <PREWARM_AHEAD>")
+        .and_then(|(_, entry)| entry.split_once("an input file of at least "))
+        .and_then(|(_, rest)| rest.split_once(" bytes"))
+        .and_then(|(bytes, _)| bytes.parse().ok())
+        .unwrap_or_else(|| panic!("the help of --prewarm_ahead states no size: {help}"));
+
+    // The reader ends a BGZF stream at bytes that open no gzip member, so the
+    // zeros after the end block change the size of the file alone.
+    let blocks = fs::read(&below).unwrap();
+    assert!(
+        blocks.len() < size - 1,
+        "the input of {} bytes is not below the {size} bytes the help states",
+        blocks.len()
+    );
+    let at = tmp.path().join("at.vcf.gz");
+    for (path, bytes) in [(&below, size - 1), (&at, size)] {
+        let mut padded = blocks.clone();
+        padded.resize(bytes, 0);
+        fs::write(path, padded).unwrap();
+    }
+    fs::copy(below.with_extension("gz.tbi"), at.with_extension("gz.tbi")).unwrap();
+
+    let mut reference: Option<Vec<u8>> = None;
+    let mut loaded_whole = |input: &Path, ahead: Option<&str>| -> BTreeSet<String> {
+        let value = ahead.unwrap_or("default");
+        let out = input.with_extension(format!("{value}.out"));
+        let mut args = vec!["--fork", "4"];
+        if let Some(ahead) = ahead {
+            args.extend(["--prewarm_ahead", ahead]);
+        }
+        let run = vep_verbose(input, &corpus.cache_dir(), &corpus.assembly, &out, &args);
+        assert!(run.success, "{} {value}: {}", input.display(), run.stderr);
+        let body = without_run_headers(&run.output);
+        assert!(
+            !body.is_empty(),
+            "{} {value}: empty output",
+            input.display()
+        );
+        match &reference {
+            None => reference = Some(body),
+            Some(expected) => assert_same(
+                expected,
+                &body,
+                &format!(
+                    "{} under {value} differs from the first run",
+                    input.display()
+                ),
+            ),
+        }
+        run.stderr
+            .lines()
+            .filter_map(|line| line.rsplit_once("  chromosome "))
+            .filter(|(_, load)| load.ends_with(" transcripts") || load.ends_with(" transcript"))
+            .filter_map(|(_, load)| load.split_once(':'))
+            .map(|(chromosome, _)| chromosome.to_string())
+            .collect()
+    };
+    let below_default = loaded_whole(&below, None);
+    let below_one = loaded_whole(&below, Some("1"));
+    let below_all = loaded_whole(&below, Some("all"));
+    let at_default = loaded_whole(&at, None);
+    let at_all = loaded_whole(&at, Some("all"));
+    assert_eq!(
+        below_default, below_one,
+        "one byte below {size} bytes, the default against 1"
+    );
+    assert_ne!(
+        below_default, below_all,
+        "one byte below {size} bytes, the default against all"
+    );
+    assert_eq!(
+        at_default, at_all,
+        "at {size} bytes, the default against all"
+    );
 }
 
 /// Every form of `--reader_core` writes the plain file's bytes on the wide

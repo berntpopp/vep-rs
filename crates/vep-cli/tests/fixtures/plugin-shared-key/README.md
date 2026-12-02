@@ -1,8 +1,8 @@
 # Shared plugin key fixture
 
 Four made-up tables for two pairs of plugins that write one output key, each
-bgzip-compressed and indexed with `tabix -s 1 -b 2 -e 2`, and `variants.vcf`,
-one record at `21:10521702` of the GRCh38 TranscriptAnnotator corpus, a
+bgzip-compressed and indexed with `tabix -s 1 -b 2 -e 2`, and `variants.vcf`.
+It is one record at `21:10521702` of the GRCh38 TranscriptAnnotator corpus, a
 substitution of one base that overlaps nine transcripts in the corpus cache.
 Every table holds one fabricated row, for that record:
 
@@ -20,7 +20,7 @@ Every table holds one fabricated row, for that record:
 
 Ensembl VEP runs its plugins on each output line in load order and assigns
 every key of a plugin's result over the line's hash, an undefined value
-included (`run_plugins`, `OutputFactory.pm` lines 2239 to 2241), so under a key
+included (`run_plugins`, `OutputFactory.pm` lines 2239 to 2241). So under a key
 two plugins write, the plugin loaded later stands on the line.
 
 Ensembl VEP 116.3 wrote, on this fixture:
@@ -30,7 +30,7 @@ Ensembl VEP 116.3 wrote, on this fixture:
   `ENST00000618007`, `BayesDel=` in the default format, `-` in the tab format,
   an empty CSQ field and no JSON key, TranscriptAnnotator's undefined value
   (`TranscriptAnnotator.pm` lines 245 to 253) over BayesDel's empty string
-  (`BayesDel.pm` line 151); on the other eight rows, `BayesDel=`, an empty tab
+  (`BayesDel.pm` line 151). On the other eight rows, `BayesDel=`, an empty tab
   cell, an empty CSQ field and `"bayesdel": ""`.
 - Under `--plugin TranscriptAnnotator,file=<PHRED table>,prefix=CADD` then
   `--plugin CADD,<scores>`: `23.1` under `CADD_PHRED` on all nine rows, in

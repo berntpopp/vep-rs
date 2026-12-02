@@ -2,12 +2,13 @@
 // Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 //! `vep-cache-converter --version` and `-V` print the binary's name and the
-//! crate version on one line of standard output and exit 0.
+//! crate version on the first line of standard output, the build on the
+//! second, and exit 0.
 
 use std::process::Command;
 
-/// Runs the converter with `args` and asserts the version line, exit 0 and an
-/// empty standard error.
+/// Runs the converter with `args` and asserts the version line, the build line
+/// after it, exit 0 and an empty standard error.
 fn assert_prints_version(args: &[&str]) {
     let output = Command::new(env!("CARGO_BIN_EXE_vep-cache-converter"))
         .args(args)
@@ -18,10 +19,17 @@ fn assert_prints_version(args: &[&str]) {
         "",
         "standard error of {args:?}"
     );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let (first, rest) = stdout.split_once('\n').unwrap();
     assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        format!("vep-cache-converter {}\n", env!("CARGO_PKG_VERSION")),
-        "standard output of {args:?}"
+        first,
+        concat!("vep-cache-converter ", env!("CARGO_PKG_VERSION")),
+        "first line of {args:?}"
+    );
+    assert_eq!(
+        rest,
+        format!("{}\n", vep_core::cpu_floor::BUILD.line()),
+        "second line of {args:?}"
     );
     assert_eq!(output.status.code(), Some(0), "exit code of {args:?}");
 }

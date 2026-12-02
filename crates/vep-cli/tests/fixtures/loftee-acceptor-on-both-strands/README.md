@@ -25,7 +25,7 @@ strand; the nine around 699 hold it on the reverse strand alone.
 `ensembl_vep.txt` and the four files of `expected/` are the outputs of Ensembl
 VEP 116.3 with the LoF plugin of the LOFTEE repository's `grch38` branch (tag
 `v1.0.4_GRCh38`, its `maxEntScan/` files replaced by the stand-ins of
-`scripts/data/write_loftee_stand_ins.py`), from the image
+`scripts/data/write_loftee_stand_ins.py`). They are from the image
 `ensemblorg/ensembl-vep:release_116.3` with this directory mounted read-only
 at `/work/corpus` as the working directory and the plugin's checkout at
 `/work/loftee`:
@@ -35,7 +35,8 @@ vep -i variants.vcf -o <out> --gff two_strand_acceptor.gff3.gz \
   --fasta two_strand_acceptor.fa --species homo_sapiens --assembly GRCh38 \
   --format vcf --buffer_size 5000 --fork 1 --no_stats --quiet \
   --force_overwrite --dir_plugins /work/loftee \
-  --plugin LoF,loftee_path:/work/loftee,use_gerp_end_trunc:0,run_splice_predictions:0
+  --plugin \
+  LoF,loftee_path:/work/loftee,use_gerp_end_trunc:0,run_splice_predictions:0
 ```
 
 `ensembl_vep.txt` is the default format under `--no_headers`. `expected/`
@@ -46,7 +47,7 @@ file, in both engines.
 
 Ensembl VEP 116.3 wrote two rows for each record. On the rows of `FWDT1` it
 wrote `NAGNAG_SITE` at `toy:400` and not at `toy:699`, and on the rows of
-`REVT1` the same: the plugin reads the nine bases once per record, on the
+`REVT1` the same. The plugin reads the nine bases once per record, on the
 strand of the first transcript whose acceptor row it tests, and keeps them
 for the record's other transcripts (`LoF.pm` lines 489-494). vep-rs reads
 them on each row's own strand, so its rows of `REVT1` carry the flag at

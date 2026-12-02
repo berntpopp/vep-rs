@@ -45,7 +45,8 @@ vep -i variants.vcf -o <out> --offline --cache --dir_cache <cache> \
   --cache_version 116 --species homo_sapiens --assembly GRCh37 --format vcf \
   --buffer_size 5000 --fork 1 --no_stats --quiet --force_overwrite \
   --dir_plugins /work/corpus \
-  --plugin BayesDel,file=/work/corpus/scores_<pair>_synthetic.txt.gz --no_headers
+  --plugin BayesDel,file=/work/corpus/scores_<pair>_synthetic.txt.gz \
+  --no_headers
 ```
 
 Ensembl VEP 116.3 wrote, on this fixture, 22 rows for each record against

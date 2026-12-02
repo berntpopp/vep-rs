@@ -17,7 +17,10 @@ script gives each tool's role and the names the records file it under.
 Places, each from one record:
 - `speed-up`: over the population record's `datasets` and the architectures arm64 and x86_64, the largest
   quotient of Ensembl VEP's `sum_of_cell_medians_sec` by vep-rs's (the `per_dataset` rows under
-  `wall_time`), from the record's decimal text, rounded half up to a whole number.
+  `wall_time`), from the record's decimal text, rounded half up to a whole number. Where the record holds
+  the block `compressed_output_wall_time` with a part of Ensembl VEP, the quotients of that block's
+  `dataset` on the two architectures, both tools writing compressed output (the `per_dataset` rows of the
+  block's `ensembl_vep` and `vep_rs`), are counted with them, and a larger one of them is the figure.
 - `gnomad-label`, `gnomad-variants`, `gnomad-arm-seconds`: of the dataset `gnomad_v4.1_genomes`, its
   `label` without `, whole genome`, its `variants`, and vep-rs's arm64 sum rounded half up to whole
   seconds.
@@ -40,10 +43,11 @@ Places, each from one record:
 Every count and every figure in seconds carries thousands separators.
 
 Refused, each as one `ERROR: [render_home_page] ...` line: no heading or several, a record of a kind
-missing or doubled, a record without a field a place reads, one file of the figure's pair without the
-other, a values file that names another image or whose released tool is not at the README's release, a
-panel the template has no clause for, a mark the script does not know, and a place outside the part that
-gives it a value. The same tree gives the same bytes. Stdlib only.
+missing or doubled, a record without a field a place reads, a `compressed_output_wall_time` that is no
+object, one file of the figure's pair without the other, a values file that names another image or whose
+released tool is not at the README's release, a panel the template has no clause for, a mark the script
+does not know, and a place outside the part that gives it a value. The same tree gives the same bytes.
+Stdlib only.
 
 usage: render_home_page.py [--repo DIR] [--check | --values]
 
@@ -82,6 +86,8 @@ ARM = "arm64"
 ENGINE = "vep_rs"
 REFERENCE_ENGINE = "ensembl_vep"
 SUM = "sum_of_cell_medians_sec"
+WALL_TIME = "wall_time"
+COMPRESSED = "compressed_output_wall_time"
 GNOMAD = "gnomad_v4.1_genomes"
 WHOLE_GENOME_SUFFIX = ", whole genome"
 CLINVAR_CELLS = ("s01", "s02")
@@ -214,11 +220,11 @@ def read_registry(path: Path) -> dict[str, dict]:
     return tools
 
 
-def dataset_sums(record: dict, name: str, engine: str, datasets: list[str]) -> dict[tuple[str, str], Decimal]:
-    """Per (dataset, architecture), the engine's `sum_of_cell_medians_sec`; a pair the record times twice,
-    or not at all, is refused by name."""
-    where = f"{name} wall_time.{engine}.per_dataset"
-    rows = field(field(field(record, "wall_time", name), engine, f"{name} wall_time"), "per_dataset", f"{name} wall_time.{engine}")
+def dataset_sums(record: dict, name: str, engine: str, datasets: list[str], block: str = WALL_TIME) -> dict[tuple[str, str], Decimal]:
+    """Per (dataset, architecture), the engine's `sum_of_cell_medians_sec` under `block` of the record; a pair
+    the block times twice, or one of `datasets` it does not time, is refused by name."""
+    where = f"{name} {block}.{engine}.per_dataset"
+    rows = field(field(field(record, block, name), engine, f"{name} {block}"), "per_dataset", f"{name} {block}.{engine}")
     if not isinstance(rows, list):
         fail(f"{where} is not a list")
     sums: dict[tuple[str, str], Decimal] = {}
@@ -235,8 +241,23 @@ def dataset_sums(record: dict, name: str, engine: str, datasets: list[str]) -> d
     return sums
 
 
-def row_key(engine: str, dataset: str, arch: str) -> str:
-    return f"wall_time.{engine}.per_dataset[dataset={dataset}, arch={arch}].{SUM}"
+def compressed_sums(record: dict, name: str) -> tuple[str, dict[str, dict[tuple[str, str], Decimal]]] | None:
+    """The dataset of the record's `compressed_output_wall_time` block and, per engine, its sums on that
+    dataset as `dataset_sums` reads them, both tools writing compressed output; None for a record without the
+    block or whose block holds no part of Ensembl VEP. A block that is no object is refused by name."""
+    block = record.get(COMPRESSED)
+    if block is None:
+        return None
+    if not isinstance(block, dict):
+        fail(f"{name} {COMPRESSED} is not an object")
+    if block.get(REFERENCE_ENGINE) is None:
+        return None
+    dataset = str(field(block, "dataset", f"{name} {COMPRESSED}"))
+    return dataset, {engine: dataset_sums(record, name, engine, [dataset], COMPRESSED) for engine in (ENGINE, REFERENCE_ENGINE)}
+
+
+def row_key(engine: str, dataset: str, arch: str, block: str = WALL_TIME) -> str:
+    return f"{block}.{engine}.per_dataset[dataset={dataset}, arch={arch}].{SUM}"
 
 
 def population_places(name: str, record: dict) -> tuple[dict[str, tuple], int]:
@@ -249,12 +270,20 @@ def population_places(name: str, record: dict) -> tuple[dict[str, tuple], int]:
         fail(f"{name} names a dataset twice")
     engine = dataset_sums(record, name, ENGINE, datasets)
     reference = dataset_sums(record, name, REFERENCE_ENGINE, datasets)
+    compressed = compressed_sums(record, name)
+    block, counted = WALL_TIME, ""
     with localcontext() as context:
         context.prec = 50
         quotient, dataset, arch = max((reference[pair] / engine[pair], *pair) for pair in ((d, a) for d in datasets for a in ARCHES))
+        if compressed is not None:
+            on, sums = compressed
+            counted = f", with plain output and with the compressed output of {on}"
+            larger, on_arch = max((sums[REFERENCE_ENGINE][(on, a)] / sums[ENGINE][(on, a)], a) for a in ARCHES)
+            if larger > quotient:
+                quotient, dataset, arch, block = larger, on, on_arch, COMPRESSED
     places = {"speed-up": (
-        f"{half_up(quotient):,}", name, f"{row_key(REFERENCE_ENGINE, dataset, arch)} / {row_key(ENGINE, dataset, arch)}",
-        f"the largest quotient over the datasets and {' and '.join(ARCHES)}, {quotient:.3f}, rounded half up, thousands separators",
+        f"{half_up(quotient):,}", name, f"{row_key(REFERENCE_ENGINE, dataset, arch, block)} / {row_key(ENGINE, dataset, arch, block)}",
+        f"the largest quotient over the datasets and {' and '.join(ARCHES)}{counted}, {quotient:.3f}, rounded half up, thousands separators",
     )}
     if GNOMAD not in datasets:
         fail(f"{name} datasets holds no {GNOMAD}")

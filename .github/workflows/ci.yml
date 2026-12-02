@@ -355,19 +355,20 @@ jobs:
             "scripts/fixtures/test_plugin_score_fixtures.py 30"
             "scripts/fixtures/test_make_plugin_fixture.py 10"
             "scripts/fixtures/test_loftee_conservation_database.py 6"
-            "scripts/release/test_render_release_notes.py 223"
+            "scripts/release/test_render_release_notes.py 354"
             "scripts/release/test_check_glibc_floor.py 8"
             "scripts/release/test_crate_publish_order.py 20"
             "scripts/parity/test_check_parity_matrix.py 184"
             "scripts/parity/test_plugin_gate_rows.py 42"
-            "scripts/docs/test_site_tools.py 227"
-            "scripts/docs/test_render_release_figure.py 222"
-            "scripts/docs/test_render_plugin_wall_time.py 30"
+            "scripts/docs/test_site_tools.py 248"
+            "scripts/docs/test_render_release_figure.py 286"
+            "scripts/docs/test_render_plugin_wall_time.py 68"
             "scripts/docs/test_supported_genomes.py 52"
             "scripts/fixtures/test_maxentscan_fixture_matrices.py 27"
             "scripts/data/test_write_loftee_stand_ins.py 14"
             "scripts/divergences/test_check_divergence_order.py 34"
-            "scripts/ci/test_admission.py 546"
+            "scripts/ci/test_admission.py 560"
+            "scripts/ci/test_changelog_entries.py 37"
             "scripts/docs/test_contributor_guide.py 20"
             "scripts/bioconda/test_recipe.py 24"
             "scripts/test_check_public_interface.py 34"
@@ -474,12 +475,14 @@ jobs:
           check scripts/validation/test_capture_baseline.sh 14
           check scripts/docker/test_image_source.sh 26
           check scripts/docker/test_image_tags.sh 8
-          check scripts/docker/test_release_recipe.sh 11
+          check scripts/docker/test_release_recipe.sh 20
           check scripts/docker/test_require_images.sh 16
-          check scripts/docker/test_stage_release.sh 17
-          check scripts/docker/test_stage_tree.sh 38
-          check scripts/docker/test_smoke_test.sh 28
-          check scripts/docker/test_workflow_jobs.sh 14
+          check scripts/docker/test_stage_release.sh 18
+          check scripts/docker/test_stage_tree.sh 41
+          check scripts/docker/test_smoke_test.sh 30
+          check scripts/docker/test_workflow_jobs.sh 17
+          check scripts/release/test_build_start.sh 28
+          check scripts/release/test_train_profile.sh 118
           check scripts/test_check_api_docs.sh 20
 
   # A `cargo audit` advisory is a failure only when the advisory's crate is

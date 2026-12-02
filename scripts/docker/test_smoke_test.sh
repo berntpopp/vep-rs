@@ -43,7 +43,7 @@ for i in 1 2; do printf '21\t%s\tid%s\tA\tG\t.\t.\t.\n' "$i" "$i" >>"$EXAMPLE"; 
 cat >"$STUBS/vep" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
-    --version) echo "vep ${STUB_VERSION:-9.9.9}"; exit 0 ;;
+    --version) echo "vep ${STUB_VERSION:-9.9.9}"; [[ -z "${STUB_BUILD_LINE:-}" ]] || echo "$STUB_BUILD_LINE"; exit 0 ;;
     --help) exit 0 ;;
 esac
 out="" fmt=vep input="" warnings=""
@@ -172,7 +172,9 @@ expect_pass() { # expect_pass <name> <stdout substring> [VAR=value ...]
 expect_pass "a single-file Parquet output passes" "Parquet wrote 1 well-formed file(s)" STUB_PQ_SINGLE_FILE=1
 expect_pass "a Parquet directory partitioned by chromosome passes" "Parquet wrote 2 well-formed file(s)" STUB_PQ_HIVE=1
 
+expect_pass "a line that names the build after the version passes" "vep --version is 9.9.9" STUB_BUILD_LINE="build: fabricated"
 expect_fail "a wrong vep version fails" "vep --version printed 'vep 1.0.0'" STUB_VERSION=1.0.0
+expect_fail "a wrong vep version ahead of a build line fails" "vep --version printed 'vep 1.0.0'" STUB_VERSION=1.0.0 STUB_BUILD_LINE="build: fabricated"
 expect_fail "a broken vep-cache-builder fails" "vep-cache-builder --help exited non-zero" STUB_BUILDER_RC=1
 expect_fail "a broken vep-cache-converter fails" "vep-cache-converter --help exited non-zero" STUB_CONVERTER_RC=1
 expect_fail "a broken bgzip fails" "bgzip --version exited non-zero" STUB_BGZIP_RC=1

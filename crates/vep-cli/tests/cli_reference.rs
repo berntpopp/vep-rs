@@ -371,6 +371,12 @@ through its number when its first written entry is a number and whole otherwise 
 decides by an entry it picks from the list's hash, so write the entries in one shape, \
 `HGNC:2559,HGNC:1132` or `2559,1132`, and both engines keep the same rows.\n\n";
 
+/// The text under "Runtime": what a larger batch costs and gains, and the one
+/// flag pair under which the batch size reaches the output.
+const BATCH_SIZE: &str = "A larger `--buffer_size` can be faster and uses more memory, and \
+under `--minimal` with `--check_frequency` what a run writes depends on the batch size, as in \
+Ensembl VEP ([Filtering by frequency](../output/known-variants.md#filtering-by-frequency)).\n\n";
+
 const GROUPS: &[Group] = &[
     Group {
         file: "docs/cli/input-output.md",
@@ -407,7 +413,10 @@ const GROUPS: &[Group] = &[
             ("Species / Assembly", "Species and assembly"),
             ("Runtime", "Runtime"),
         ],
-        trailers: &[("Species and assembly", SPECIES_FLAGS)],
+        trailers: &[
+            ("Species and assembly", SPECIES_FLAGS),
+            ("Runtime", BATCH_SIZE),
+        ],
     },
     Group {
         file: "docs/cli/output-control.md",
@@ -994,7 +1003,8 @@ fn render_landing(command: &Command) -> String {
     .unwrap();
     out.push_str(
         "`--help` prints the flag list and exits 0, as does a command line with no argument at \
-         all (vep:29); `--version` prints `vep <version>` and exits 0.\n\n",
+         all (vep:29); `--version` prints `vep <version>`, then a line that names the build, \
+         and exits 0.\n\n",
     );
 
     out.push_str("## Option rules\n\n");

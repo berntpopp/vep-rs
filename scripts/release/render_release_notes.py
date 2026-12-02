@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
 """Render the GitHub release body for a vep-rs version from the repository's own files.
 
-The page, every header `##`, in this order: the hand-written opener, then `## Highlights` when
-`.github/release-notes/vX.Y.Z.md` carries it (its lines are the only hand-written ones); the notes, in one
-of two shapes: a notes file with `## What changed, by area` renders that section (one bullet per area, its
-changes nested under it as `  - ` bullets, each breaking one beginning `Breaking:` and first in its area)
-and its optional `## Security and robustness`, `## Dependencies and tooling` and `## Removed` sections as
-written, while a notes file without it renders its optional `## Upgrade notes` and then the version's
-CHANGELOG.md section with each `###` kind header raised to `##`; `## Concordance and wall time` from the
-release and population provenance records, closing with the plugin table and the table of plugins not
+The page, every header `##`, in this order: `## Highlights` of `.github/release-notes/vX.Y.Z.md`, a short
+list in plain words that every page from 1.1.0 opens with, nothing above it, each bullet under a bold
+lead-in and its only numbers version numbers and whole percentages in parentheses, as `(+12%)`, each such
+figure the one the release record's `highlight_figures` block states after the words it follows (a version
+before 1.1.0 opens with its notes file's opener paragraph, then `## Highlights` when the file carries it;
+the notes file's lines are the only hand-written ones); the notes, in one of two shapes: a notes file with
+`## What changed, by area` renders that section (one bullet per area, its changes nested under it as
+`  - ` bullets, each breaking one beginning `Breaking:` and first in its area) and its optional
+`## Security and robustness`, `## Dependencies and tooling` and `## Removed` sections as written, while a
+notes file without it renders its optional `## Upgrade notes` and then the version's CHANGELOG.md section
+with each `###` kind header raised to `##`; `## Concordance and wall time` from the
+release and population provenance records, with one dataset's compressed-output wall times after the
+whole-genome table when the population record carries a `compressed_output_wall_time` block, closing with
+the plugin table and the table of plugins not
 ported, by reason, when the release record carries a `plugin_concordance` block; `## Install` from
 SHA256SUMS, the glibc floors
-`check_glibc_floor.py --json` measured on the Linux archives, the build and the workspace rust-version;
+`check_glibc_floor.py --json` measured on the Linux archives, the build and the workspace rust-version: from
+1.1.0 one table, a row per download of BUILDS (who it is for, what it needs, what it does on a processor
+that lacks it, its checksum) and a row for the training profiles when SHA256SUMS lists them, then the
+bullets, the measured build of each architecture the one BUILDS marks, which a release record carrying a
+`measured_builds` block must name; before 1.1.0 one bullet per archive of TARGETS;
 `## Cite` from CITATION.cff; and the full-changelog footer. A page over `LINE_CAP` lines or over
 `CHARACTER_CAP` characters is refused.
 
@@ -45,15 +55,102 @@ LINE_CAP = 800
 CHARACTER_CAP = 120_000
 GITHUB_BODY_CAP = 125_000
 AREA_NAME_CAP = 60
+# The first version whose page opens with `## Highlights`; a version before it opens with an opener paragraph.
+HIGHLIGHTS_FIRST = (1, 1, 0)
+HIGHLIGHTS_BULLETS = (2, 8)
+HIGHLIGHTS_WORDS = 25
+LEAD_IN_WORDS = (2, 7)
 SCORED = ("s01", "s02", "s03", "s04", "s05", "s06", "s07", "s08")
+# The first version whose Linux downloads carry a build's name and whose Install section is a table; a
+# version before it lists the archives of TARGETS as bullets.
+BUILD_NAMES_FIRST = (1, 1, 0)
+# The `target_cpu` of each architecture's measured build before BUILD_NAMES_FIRST; from it on, BUILDS marks it.
 MEASURED_CPU = {"arm64": "neoverse-v1", "x86_64": "x86-64-v3"}
 
 
+class Build(NamedTuple):
+    """One download of a version from BUILD_NAMES_FIRST on, a row of the Install table: who it is for, what
+    it needs (the instruction set, then the compiler's target name, then the processors that have it), and
+    what it does on a processor that lacks the set; for a Linux build the architecture its wall time is
+    recorded under, the `target_cpu` its record cells carry and whether it is the measured build of that
+    architecture. A build's name is the last word of its key."""
+
+    audience: str
+    needs: str
+    older: str
+    arch: str | None = None
+    target_cpu: str | None = None
+    measured: bool = False
+
+
+BUILDS = {
+    "x86_64-unknown-linux-gnu-generic": Build(
+        "Any x86 machine with SSE4.2: laptops, desktops, older servers, virtual machines that hide newer instructions",
+        "SSE4.2, POPCNT (`x86-64-v2`): Intel from Nehalem (2008), AMD from Bulldozer (2011)",
+        "Stops with one line that names a build from source; no download runs on an x86 processor without SSE4.2",
+        "x86_64",
+        "x86-64-v2",
+    ),
+    "x86_64-unknown-linux-gnu-avx2": Build(
+        "Machines with AVX2",
+        "AVX2, BMI2, FMA (`x86-64-v3`): Intel from Haswell (2013), AMD from Zen",
+        "Stops with one line that names the `generic` file",
+        "x86_64",
+        "x86-64-v3",
+    ),
+    "x86_64-unknown-linux-gnu-avx512": Build(
+        "Servers with AVX-512",
+        "AVX-512 F, BW, CD, DQ, VL (`x86-64-v4`): Intel Xeon from Skylake-SP (2017), AMD from Zen 4",
+        "Stops with one line that names the `avx2` file and the `generic` build; Intel laptop and desktop chips from "
+        "Alder Lake on, Intel E-core Xeons and AMD Zen 1 to 3 have no AVX-512",
+        "x86_64",
+        "x86-64-v4",
+        measured=True,
+    ),
+    "aarch64-unknown-linux-gnu-generic": Build(
+        "Any 64-bit Arm machine: Linux containers on Apple-silicon Macs, older Arm servers, small boards",
+        "NEON (`generic`): AWS Graviton2, Ampere Altra, Raspberry Pi",
+        "No such processor: every 64-bit Arm processor has NEON",
+        "arm64",
+        "generic",
+    ),
+    "aarch64-unknown-linux-gnu-sve": Build(
+        "Arm servers with SVE",
+        "SVE (`neoverse-v1`): AWS Graviton3 and newer",
+        "Stops with one line that names the `generic` file; AWS Graviton2, Ampere Altra and Apple M1 to M4 "
+        "have no SVE",
+        "arm64",
+        "neoverse-v1",
+    ),
+    "aarch64-unknown-linux-gnu-sve2": Build(
+        "Arm servers with SVE2",
+        "SVE2 (`neoverse-v2`): AWS Graviton4 and newer, Google Axion, Azure Cobalt 200; Azure Cobalt 100 by its "
+        "published feature list and a start under emulation, not a run on one",
+        "Stops with one line that names the `sve` file and the `generic` build; AWS Graviton3 has SVE and no SVE2",
+        "arm64",
+        "neoverse-v2",
+        measured=True,
+    ),
+    "aarch64-apple-darwin": Build(
+        "Apple-silicon Macs on macOS 11 or later",
+        "Any Apple M-series (`apple-m1`)",
+        "No such Mac: every Apple-silicon Mac runs it",
+    ),
+    "x86_64-apple-darwin": Build(
+        "Intel Macs",
+        "AVX2, BMI2, FMA (`x86-64-v3`): every Intel Mac macOS 26 supports",
+        "An Intel Mac without AVX2 is not supported",
+    ),
+}
+# The file of a release's training profiles, the six profiles its Linux builds are compiled with.
+TRAINING_PROFILES = "vep-{version}-training-profiles.tar.zst"
+
+
 class Target(NamedTuple):
-    """One binary archive: the platform it runs on, its CPU floor with the processors that meet it, the
-    architecture its wall time is recorded under when the record times it, for a generic build the
-    `target_cpu` its campaign cells carry and the measured archive it is compared with, and whether a
-    SHA256SUMS may lack the archive (an optional archive is listed when present)."""
+    """One binary archive of a version before BUILD_NAMES_FIRST: the platform it runs on, its CPU floor with
+    the processors that meet it, the architecture its wall time is recorded under when the record times it,
+    for a generic build the `target_cpu` its campaign cells carry and the measured archive it is compared
+    with, and whether a SHA256SUMS may lack the archive (an optional archive is listed when present)."""
 
     platform: str
     cpu: str
@@ -118,6 +215,32 @@ NEST = "  "
 BREAKING = re.compile(r"(?:\*\*Breaking:\*\*|Breaking:)(?!\*)")
 BREAKING_LIKE = re.compile(r"[*_`~\[]*breaking(?:[ -]changes?)?[*_`~\]]*\s*:[*_`~]*", re.IGNORECASE)
 DASH = re.compile(r"-(?: |$)")
+# What a bullet of the list a page opens with may not carry, each read by its shape: a backtick, a Markdown
+# or HTML link or a URL, `#` before a digit, two dashes before a letter, and `@` before a word character.
+NOT_PLAIN = (
+    (re.compile(r"`"), "inline code"),
+    (re.compile(r"\]\(|://|\bwww\.|<a\b|\]\["), "a link"),
+    (re.compile(r"#\d"), "an issue or pull request number"),
+    (re.compile(r"(?<![\w-])--[A-Za-z]"), "a flag"),
+    (re.compile(r"@\w"), "a login or an e-mail address"),
+)
+# Markdown reads `**` as bold only where no space follows the opening pair and none precedes the closing one.
+LEAD_IN = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+# A figure of the list, with the space before it: a whole percentage with its sign, in parentheses, after a word
+# or after a lead-in's closing `**`.
+FIGURE = re.compile(r"(?<=[\w*]) \([+-]\d+%\)")
+VERSION_NUMBER = re.compile(r"(?<![\w.])\d+\.\d+\.\d+(?!\w)(?!\.\d)")
+# The version of another tool that a list names, read after the tool's name: `Ensembl VEP N`, `Ensembl VEP N.M`
+# and `Rust N.M`.
+NAMED_VERSION = re.compile(r"(?<=\bEnsembl VEP )\d+(?:\.\d+)?|(?<=\bRust )\d+\.\d+")
+# A number left once the figures and the version numbers are taken out: digits that stand alone, or digits
+# before a unit. Digits inside a name (`GRCh38`, `x86-64`, `64-bit`) belong to the name; beside a hyphen they
+# do only where a word character precedes a hyphen before them or no digit follows a hyphen after them, so
+# `-30` and `10-20` are numbers.
+NUMBER = re.compile(
+    r"(?<![\w.])(?<!\w-)\d[\d.,]*(?!\w|-(?!\d))"
+    r"|\d\s?(?:%|percent\b|[x\u00d7]\b|times\b|-?fold\b|[kKMGT]i?B\b|ms\b|s\b|seconds?\b|minutes?\b|hours?\b)"
+)
 AREAS = "What changed, by area"
 COMPANIONS = ("Security and robustness", "Dependencies and tooling", "Removed")
 HAND_SECTIONS = {
@@ -144,6 +267,12 @@ SAME_DAY_ENTRY_KEYS = (
     "release_sum_of_cell_medians_sec", "previous_release_sum_of_cell_medians_sec",
 )
 RELEASE_TAG = re.compile(r"v(\d+\.\d+\.\d+)")
+MEASURED_BUILDS = "the release record's measured_builds"
+LIST_FIGURES = "the release record's highlight_figures"
+# A figure as that block states it: the text between the parentheses of a FIGURE, a whole percentage above zero,
+# in the digits 0 to 9 alone, where `\d` also reads the digits of every other script.
+STATED_FIGURE = re.compile(r"[+-][1-9][0-9]*%")
+COMPRESSED = "the population record's compressed_output_wall_time"
 REEVALUATION = "the release record's divergence_reevaluation"
 # The keys of that block, the ones the caption reads first, and the verdicts its `verdicts` object counts.
 REEVALUATION_KEYS = (
@@ -162,8 +291,12 @@ PLUGIN_CAPTION = (
 )
 NOT_PORTED_SENTENCE = (
     "vep-rs supports {supported} of the {total} Ensembl VEP plugins in its support table. The {not_ported} it does "
-    "not port are counted by reason below; the README names each one."
+    "not port are counted by reason below; {named} names each one."
 )
+# The first version whose tree holds the results pages under `docs/benchmarks/`, where the plugin results page
+# names each plugin not ported; the tree of a version before it names them in the README.
+RESULTS_PAGES_FIRST = (1, 1, 0)
+NOT_PORTED_NAMED = {False: "the README", True: "the plugin results page, `docs/benchmarks/plugins.md`,"}
 
 
 def fail(message: str) -> None:
@@ -273,11 +406,74 @@ def changelog_entries(section: str) -> int:
     return len(bullets) - groups
 
 
+def version_numbers(version: str) -> tuple[int, ...]:
+    """The three numbers `version` begins with; a version that does not begin `X.Y.Z` is refused."""
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    if not m:
+        fail(f"--version {version!r} does not begin X.Y.Z")
+    return tuple(int(part) for part in m.groups())
+
+
+def opens_with_highlights(version: str) -> bool:
+    """Whether the page of `version` opens with `## Highlights`: every version from HIGHLIGHTS_FIRST on."""
+    return version_numbers(version) >= HIGHLIGHTS_FIRST
+
+
+def names_builds(version: str) -> bool:
+    """Whether the downloads of `version` carry a build's name: every version from BUILD_NAMES_FIRST on."""
+    return version_numbers(version) >= BUILD_NAMES_FIRST
+
+
+def has_results_pages(version: str) -> bool:
+    """Whether the tree of `version` holds the results pages: every version from RESULTS_PAGES_FIRST on."""
+    return version_numbers(version) >= RESULTS_PAGES_FIRST
+
+
+def measured_cpu(version: str) -> dict[str, str]:
+    """The `target_cpu` of the measured build per architecture: the builds BUILDS marks from
+    BUILD_NAMES_FIRST on, MEASURED_CPU before it."""
+    if not names_builds(version):
+        return MEASURED_CPU
+    return {build.arch: build.target_cpu for build in BUILDS.values() if build.measured}
+
+
+def measured_targets(release: dict, version: str) -> dict[str, str]:
+    """The `target_cpu` by which a `per_cell_aggregates` entry names the measured build of its architecture, as
+    the release record states it: its `measured_builds` block names each architecture's measured build by
+    `build_name` and `target_cpu`. A record without the block states none and the result is empty: an entry of
+    such a record that names a `target_cpu` is another build's, whatever the version. From BUILD_NAMES_FIRST
+    on, the build the block names must be the one BUILDS marks as measured, by its name and by its
+    `target_cpu`, since the Install table calls that build the measured one. Refused by name: a block that is
+    not an object, a null one included, an architecture it lacks, and a `build_name` or `target_cpu` that is
+    absent or not a non-empty string."""
+    if "measured_builds" not in release:
+        return {}
+    block = release["measured_builds"]
+    if not isinstance(block, dict):
+        fail(f"{MEASURED_BUILDS} is not an object")
+    targets: dict[str, str] = {}
+    for arch, entry in zip(ARCH_LABELS, required(block, tuple(ARCH_LABELS), MEASURED_BUILDS)):
+        where = f"{MEASURED_BUILDS}.{arch}"
+        build_name, target_cpu = required(entry, ("build_name", "target_cpu"), where)
+        for key, value in (("build_name", build_name), ("target_cpu", target_cpu)):
+            if not isinstance(value, str) or not value.strip():
+                fail(f"{where} carries {key} that is not a non-empty string: {value!r}")
+        if names_builds(version):
+            marked = (build_names(arch, measured=True)[0], measured_cpu(version)[arch])
+            if (build_name, target_cpu) != marked:
+                fail(
+                    f"{where} names the build {build_name} ({target_cpu}); the Install table of {version} marks "
+                    f"{marked[0]} ({marked[1]}) as the measured build"
+                )
+        targets[arch] = target_cpu
+    return targets
+
+
 def hand_written(path: Path) -> dict[str, str]:
-    """The maintainer's lines: the opener paragraph, then the optional sections of HAND_SECTIONS, each
-    bullet on one line; any other section, one written twice, or one with nothing under its header is an
-    error (an empty section would otherwise vanish from the page, and an empty area section would flip the
-    page to the shape without it)."""
+    """The maintainer's lines: the text above the first section (a page before HIGHLIGHTS_FIRST opens with
+    it), then the sections of HAND_SECTIONS, each bullet on one line; any other section, one written twice,
+    or one with nothing under its header is an error (an empty section would otherwise vanish from the page,
+    and an empty area section would flip the page to the shape without it)."""
     out = {"opener": "", **{key: "" for key in HAND_SECTIONS.values()}}
     if not path.exists():
         return out
@@ -389,28 +585,154 @@ def check_by_area(hand: dict[str, str], notes: Path) -> None:
             breaking_first(nested, f"'## {title}' under '{text}'", notes)
 
 
-def check_hand_written(hand: dict[str, str], section: str, notes: Path) -> None:
-    """The opener is one paragraph of at most two sentences and 50 words; Highlights, when present, is two
-    to four bullets over a CHANGELOG section of at least three changes; Upgrade notes, when present, is
-    bullets with every `Breaking:` bullet before the first that is not; then the page by area's rules."""
-    opener = hand["opener"]
-    if not opener:
-        fail("the release-notes file needs an opener paragraph")
-    if "\n\n" in opener:
-        fail(f"the opener in {notes} is more than one paragraph")
-    words = len(opener.split())
-    if words > 50:
-        fail(f"the opener in {notes} is {words} words; at most 50")
-    sentences = len(SENTENCE_END.findall(opener))
-    if sentences > 2:
-        fail(f"the opener in {notes} is {sentences} sentences; at most two")
-    if hand["highlights"]:
-        lines = bullets_only("Highlights", hand["highlights"], notes)
-        if not 2 <= len(lines) <= 4:
-            fail(f"'## Highlights' in {notes} has {len(lines)} bullets; two to four")
-        changes = changelog_entries(section)
-        if changes < 3:
-            fail(f"'## Highlights' needs at least three CHANGELOG bullets; the section has {changes}")
+def check_plain_list(hand: dict[str, str], version: str, notes: Path) -> None:
+    """The list a page from HIGHLIGHTS_FIRST opens with: `## Highlights` is required whatever the release
+    carries, and nothing stands above it; it is HIGHLIGHTS_BULLETS flat `-` bullets (a wrapped bullet is one
+    bullet; a `*` marker beside a `-` one renders as two lists), each opening with a bold lead-in of
+    LEAD_IN_WORDS words and running to at most HIGHLIGHTS_WORDS words, a FIGURE counting as none, with nothing
+    of NOT_PLAIN and no NUMBER but its figures, its version numbers and a NAMED_VERSION."""
+    if hand["opener"]:
+        fail(f"{notes} carries text above its first section; the page of {version} opens with '## Highlights'")
+    if not hand["highlights"]:
+        fail(f"'## Highlights' is missing from {notes}; the page of {version} opens with it")
+    lines = [line for line in hand["highlights"].splitlines() if line.strip()]
+    for line in lines:
+        if not DASH.match(line):
+            nested = line[0] == " " and DASH.match(line.lstrip())
+            fault = "nests a bullet; its bullets are flat" if nested else "is bullets only, each a '-' bullet"
+            fail(f"'## Highlights' in {notes} {fault}")
+    fewest, most = HIGHLIGHTS_BULLETS
+    if not fewest <= len(lines) <= most:
+        fail(f"'## Highlights' in {notes} has {len(lines)} bullets; {fewest} to {most}")
+    for line in lines:
+        words = line[2:].split()
+        if not words:
+            fail(f"'## Highlights' in {notes} has a bullet with no text")
+        bullet = list_bullet(words, notes)
+        lead_in = LEAD_IN.match(line[2:].lstrip())
+        shortest, longest = LEAD_IN_WORDS
+        if not lead_in:
+            fail(f"{bullet} opens with no bold lead-in; a lead-in is {shortest} to {longest} words")
+        led = len(FIGURE.sub("", lead_in.group(1)).split())
+        if not shortest <= led <= longest:
+            fail(f"{bullet} opens with a bold lead-in of {led} words; {shortest} to {longest}")
+        counted = len(FIGURE.sub("", line[2:]).split())
+        if counted > HIGHLIGHTS_WORDS:
+            fail(f"{bullet} is {counted} words; at most {HIGHLIGHTS_WORDS}")
+        for shape, name in NOT_PLAIN:
+            if shape.search(line):
+                fail(f"{bullet} carries {name}; the list is plain words")
+        # A NAMED_VERSION is read as a name ending in a digit, so one before a unit is still a number.
+        if NUMBER.search(NAMED_VERSION.sub("v0", VERSION_NUMBER.sub("", FIGURE.sub("", line)))):
+            fail(
+                f"{bullet} carries a number; the list's numbers are version numbers and whole percentages "
+                "in parentheses after a word, as (+12%)"
+            )
+
+
+def list_bullet(words: list[str], notes: Path) -> str:
+    """A bullet of the list as a refusal names it: by its first four words and its notes file."""
+    return f"the '## Highlights' bullet beginning '{' '.join(words[:4])}' in {notes}"
+
+
+def plain_words(text: str) -> str:
+    """The words of `text` as a figure's place is compared: bold marks and a closing colon set aside, each run
+    of white space one space, case ignored."""
+    return " ".join(text.replace("*", "").split()).removesuffix(":").rstrip().casefold()
+
+
+def stated_figures(release: dict) -> dict[str, tuple[str, str]]:
+    """The figures of the release record's `highlight_figures` block, by the `plain_words` of each entry's
+    `after`: the words as the entry writes them, and its `figure`. Nothing else of the block is read. Refused
+    by name: a block that is not an object, a `figures` that is absent or not a list, an entry whose `after` is
+    absent or not a non-empty string, a `figure` that is absent or not a STATED_FIGURE, and two entries whose
+    `after` words are the same once case is ignored."""
+    block = release.get("highlight_figures")
+    if not isinstance(block, dict):
+        fail(f"{LIST_FIGURES} is not an object")
+    (figures,) = required(block, ("figures",), LIST_FIGURES)
+    if not isinstance(figures, list):
+        fail(f"{LIST_FIGURES}.figures is not a list")
+    stated: dict[str, tuple[str, str]] = {}
+    for index, entry in enumerate(figures):
+        where = f"{LIST_FIGURES}.figures[{index}]"
+        after, figure = required(entry, ("after", "figure"), where)
+        # An `after` of marks alone holds no words, and would stand before every figure.
+        if not isinstance(after, str) or not plain_words(after):
+            fail(f"{where} carries after that is not a non-empty string: {after!r}")
+        if not isinstance(figure, str) or not STATED_FIGURE.fullmatch(figure):
+            fail(f"{where} carries the figure {figure!r}; one of the form +N% or -N% is read")
+        words, written = plain_words(after), " ".join(after.split())
+        if words in stated:
+            fail(f"{LIST_FIGURES}.figures states a figure after '{written}' twice")
+        stated[words] = (written, figure)
+    return stated
+
+
+def check_list_figures(hand: dict[str, str], release: dict, notes: Path) -> None:
+    """Every FIGURE of the `## Highlights` list is the one the release record states for its place: the words
+    before the figure in its bullet, read as `plain_words`, end at a word boundary with the `after` words of
+    an entry of `highlight_figures.figures`, the longest such entry, and the figure written is that entry's
+    `figure`. A list with no figure is held to nothing, and the block is then not read; an entry the list does
+    not show is no fault. Refused by name, with the bullet, the figure and the words it follows: a figure over
+    a record without the block, a figure after words no entry states, and a figure other than its entry's; a
+    block off its shape is refused as `stated_figures` says, once the list carries a figure."""
+    stated: dict[str, tuple[str, str]] | None = None
+    for line in hand["highlights"].splitlines():
+        text = line[2:]
+        bullet = list_bullet(text.split(), notes)
+        last = 0
+        for found in FIGURE.finditer(text):
+            figure = found.group().strip()
+            # The words a refusal quotes: the last four between the figure before this one and this one.
+            since = " ".join(text[last : found.start()].replace("*", "").split()).removesuffix(":").strip(" ,;")
+            follows = " ".join(since.split()[-4:])
+            last = found.end()
+            if release.get("highlight_figures") is None:
+                fail(
+                    f"{bullet} carries the figure {figure} after '{follows}', and the release record holds no "
+                    "highlight_figures block, which states every figure of the list"
+                )
+            if stated is None:
+                stated = stated_figures(release)
+            before = plain_words(text[: found.start()])
+            hits = [words for words in stated if re.search(rf"(?<!\w){re.escape(words)}\Z", before)]
+            if not hits:
+                fail(f"{bullet} carries the figure {figure} after '{follows}'; {LIST_FIGURES} states no figure after those words")
+            written, expected = stated[max(hits, key=len)]
+            if figure != f"({expected})":
+                fail(
+                    f"{bullet} carries the figure {figure} after '{written}'; {LIST_FIGURES} states ({expected}) "
+                    "after those words"
+                )
+
+
+def check_hand_written(hand: dict[str, str], section: str, notes: Path, version: str) -> None:
+    """A page from HIGHLIGHTS_FIRST is held to `check_plain_list`. Before it, the opener is one paragraph of
+    at most two sentences and 50 words, and Highlights, when present, is two to four bullets over a CHANGELOG
+    section of at least three changes. On every page Upgrade notes, when present, is bullets with every
+    `Breaking:` bullet before the first that is not; then the page by area's rules."""
+    if opens_with_highlights(version):
+        check_plain_list(hand, version, notes)
+    else:
+        opener = hand["opener"]
+        if not opener:
+            fail("the release-notes file needs an opener paragraph")
+        if "\n\n" in opener:
+            fail(f"the opener in {notes} is more than one paragraph")
+        words = len(opener.split())
+        if words > 50:
+            fail(f"the opener in {notes} is {words} words; at most 50")
+        sentences = len(SENTENCE_END.findall(opener))
+        if sentences > 2:
+            fail(f"the opener in {notes} is {sentences} sentences; at most two")
+        if hand["highlights"]:
+            lines = bullets_only("Highlights", hand["highlights"], notes)
+            if not 2 <= len(lines) <= 4:
+                fail(f"'## Highlights' in {notes} has {len(lines)} bullets; two to four")
+            changes = changelog_entries(section)
+            if changes < 3:
+                fail(f"'## Highlights' needs at least three CHANGELOG bullets; the section has {changes}")
     if hand["upgrade"]:
         lines = bullets_only("Upgrade notes", hand["upgrade"], notes)
         breaking_first([line[2:].strip() for line in lines], "'## Upgrade notes'", notes)
@@ -918,52 +1240,63 @@ def int_triple(block, keys: tuple[str, str, str], where: str) -> tuple[int, int,
     return integer(i, keys[0], where), integer(a, keys[1], where), integer(b, keys[2], where)
 
 
-def whole_file_aggregate(release: dict, dataset_id: str, arch: str, target_cpu: str | None = None) -> dict:
+def whole_file_aggregate(
+    release: dict, measured: dict[str, str], dataset_id: str, arch: str, target_cpu: str | None = None
+) -> dict:
     """The release record's `per_cell_aggregates` entry of one ClinVar cell and architecture: the measured
-    binary's whole-file wall time, or a generic build's when `target_cpu` names one; refused when absent or
+    binary's whole-file wall time, or another build's when `target_cpu` names one; refused when absent or
     repeated, as is a `per_cell_aggregates` that is not a list of objects."""
     entries = release.get("per_cell_aggregates")
     if not isinstance(entries, list) or not all(isinstance(a, dict) for a in entries):
         fail("the release record's per_cell_aggregates is not a list of objects")
-    hits = cell_aggregates(release, dataset_id, arch, target_cpu)
+    hits = cell_aggregates(release, measured, dataset_id, arch, target_cpu)
     if len(hits) != 1:
         build = f" of the {target_cpu} build" if target_cpu else ""
         fail(f"the release record has {len(hits)} per_cell_aggregates entries for {dataset_id} on {arch}{build}; one is read")
     return hits[0]
 
 
-def cell_aggregates(release: dict, dataset_id: str, arch: str, target_cpu: str | None) -> list[dict]:
+def cell_aggregates(
+    release: dict, measured: dict[str, str], dataset_id: str, arch: str, target_cpu: str | None
+) -> list[dict]:
     """The `per_cell_aggregates` entries timing vep-rs built for `target_cpu` on one cell and architecture. A
     block that is not a list, and an entry that is not an object, contribute nothing: `whole_file_aggregate`
-    refuses those by name first, and `generic_wall_time` reads an empty result as a build not measured."""
+    refuses those by name first, and `wall_time_against_measured` reads an empty result as a build not measured."""
     entries = release.get("per_cell_aggregates")
     if not isinstance(entries, list):
         return []
     return [
         a
         for a in entries
-        if isinstance(a, dict) and a.get("suite_id") == dataset_id and a.get("arch") == arch and is_vep_rs(a, target_cpu)
+        if isinstance(a, dict)
+        and a.get("suite_id") == dataset_id
+        and a.get("arch") == arch
+        and is_vep_rs(a, target_cpu, measured)
     ]
 
 
-def is_vep_rs(aggregate: dict, target_cpu: str | None) -> bool:
-    """Whether an aggregate times vep-rs built for `target_cpu`: an entry without `target_cpu` is the measured
-    build, the one the archives without a CPU suffix carry; a generic build's cells name their `target_cpu`."""
+def is_vep_rs(aggregate: dict, target_cpu: str | None, measured: dict[str, str]) -> bool:
+    """Whether an aggregate times vep-rs built for `target_cpu`: an entry without `target_cpu`, a null reading
+    as none, or naming the one `measured` holds for its architecture, is the measured build; another build's
+    cells name their `target_cpu`. `measured` is what `measured_targets` reads, empty for a record without
+    `measured_builds`, so no entry of such a record that names a `target_cpu` is the measured build."""
     if aggregate.get("engine", "vep_rs") != "vep_rs":
         return False
     cpu = aggregate.get("target_cpu")
     if target_cpu is None:
-        return cpu is None or cpu == MEASURED_CPU.get(aggregate.get("arch"))
+        return cpu is None or cpu == measured.get(aggregate.get("arch"))
     return cpu == target_cpu
 
 
-def whole_file_wall_time(release: dict, dataset_id: str, arch: str) -> tuple[Decimal, str, int, str]:
+def whole_file_wall_time(
+    release: dict, measured: dict[str, str], dataset_id: str, arch: str
+) -> tuple[Decimal, str, int, str]:
     """One ClinVar cell's aggregate as (median seconds, instance type, clone count, peak RSS in GB or the empty
     cell), each refused by name when absent, the median when it is not a finite number and the clone count
     when it is not an integer."""
     where = f"the per_cell_aggregates entry for {dataset_id} on {arch}"
     keys = ("median_sec", "instance_type", "n_clones")
-    aggregate = whole_file_aggregate(release, dataset_id, arch)
+    aggregate = whole_file_aggregate(release, measured, dataset_id, arch)
     median, instance_type, n_clones = required(aggregate, keys, where)
     return (
         median_seconds(median, where),
@@ -1086,9 +1419,11 @@ def plugin_table(block: dict) -> tuple[list[str], int]:
     return table, len({label.partition(" (")[0] for label, _ in figures})
 
 
-def not_ported_table(block: dict, scored: int) -> tuple[str, list[str]]:
+def not_ported_table(block: dict, scored: int, version: str) -> tuple[str, list[str]]:
     """The sentence and the table of plugins not ported of a `plugin_concordance` block: one row per group of
     `not_ported.groups` in the block's order, its `label` and `count`, and a total row; no plugin is named.
+    The sentence closes on where each one is named in the tree of `version`: the plugin results page from
+    RESULTS_PAGES_FIRST on, the README before it.
     The sentence's three numbers are `support.read`, `not_ported.of`, the plugins the support table lists,
     and the sum of the groups' counts, the plugins not ported. Refused by name: a `support.read` and a sum of
     the groups that do not give `not_ported.of`, and a `support.read` that is not `scored`, the plugins the
@@ -1113,10 +1448,11 @@ def not_ported_table(block: dict, scored: int) -> tuple[str, list[str]]:
     if supported != scored:
         fail(f"{PLUGINS}.support reads {supported} plugins and the rows score {scored}")
     table.append(f"| Total | {total} |")
-    return NOT_PORTED_SENTENCE.format(supported=supported, total=listed, not_ported=total), table
+    named = NOT_PORTED_NAMED[has_results_pages(version)]
+    return NOT_PORTED_SENTENCE.format(supported=supported, total=listed, not_ported=total, named=named), table
 
 
-def plugin_blocks(release: dict, reference: str) -> list[str]:
+def plugin_blocks(release: dict, reference: str, version: str) -> list[str]:
     """The blocks a `plugin_concordance` block of the release record adds after the structural-variant F1
     table: the plugin table under its caption, then the sentence and the table of plugins not ported. A
     record without the block adds nothing. Refused by name: a block that is not an object, and one whose
@@ -1130,8 +1466,131 @@ def plugin_blocks(release: dict, reference: str) -> list[str]:
     if ensembl_vep != reference:
         fail(f"{PLUGINS} names Ensembl VEP {ensembl_vep!r}; the records' perl_reference blocks name {reference}")
     table, scored = plugin_table(block)
-    sentence, not_ported = not_ported_table(block, scored)
+    sentence, not_ported = not_ported_table(block, scored, version)
     return [PLUGIN_CAPTION, "\n".join(table), sentence, "\n".join(not_ported)]
+
+
+def one_line(value, key: str, where: str) -> str:
+    """A record's text as words of a sentence, refused by name when it is not a non-empty string of one line, a
+    carriage return ending a line as a line feed does, and when it holds a backtick, which would open or close
+    a code span of the sentence."""
+    if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
+        fail(f"{where} carries {key} that is not one line of text: {value!r}")
+    if "`" in value:
+        fail(f"{where} carries {key} that holds a backtick, which the page reads as the edge of a code span: {value!r}")
+    return value.strip()
+
+
+def and_list(items: list[str]) -> str:
+    """`items` as words read them: `a`, `a and b`, `a, b and c`."""
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def summed_seconds(value, where: str) -> Decimal:
+    """A record's `sum_of_cell_medians_sec` as a Decimal, refused by name when it is not a positive number."""
+    refusal = f"{where} carries a sum_of_cell_medians_sec that is not a positive number: {value!r}"
+    try:
+        seconds = Decimal(str(value))
+    except InvalidOperation:
+        fail(refusal)
+    if not seconds.is_finite() or seconds <= 0:
+        fail(refusal)
+    return seconds
+
+
+def compressed_part(part, where: str, dataset: str) -> tuple[object, str]:
+    """One part of the `compressed_output_wall_time` block, a tool's wall time on the block's dataset, as (its
+    `engine_version`, its two table cells): the `sum_of_cell_medians_sec` of its one `per_dataset` row on each
+    architecture, in whole seconds, ARM before x86. Refused by name: a part without `engine_version` or
+    `per_dataset`, a `per_dataset` that is not a list, a row without its dataset, architecture or sum, a row of
+    another dataset than the block's or of an architecture other than the two, an architecture with two rows
+    or with none, and a sum that is not a positive number."""
+    engine_version, per_dataset = required(part, ("engine_version", "per_dataset"), where)
+    if not isinstance(per_dataset, list):
+        fail(f"{where}.per_dataset is not a list")
+    sums: dict[str, Decimal] = {}
+    for index, row in enumerate(per_dataset):
+        row_where = f"{where}.per_dataset[{index}]"
+        named, arch, total = required(row, ("dataset", "arch", "sum_of_cell_medians_sec"), row_where)
+        if named != dataset:
+            fail(f"{row_where} names the dataset {named!r}; the block's dataset is {dataset}")
+        if not isinstance(arch, str) or arch not in ARCH_LABELS:
+            fail(f"{row_where} names the architecture {arch!r}; one of {', '.join(ARCH_LABELS)} is read")
+        if arch in sums:
+            fail(f"{where}.per_dataset carries {arch} twice")
+        sums[arch] = summed_seconds(total, row_where)
+    missing = [arch for arch in ARCH_LABELS if arch not in sums]
+    if missing:
+        fail(f"{where}.per_dataset carries no row for {', '.join(missing)}")
+    return engine_version, " | ".join(whole_seconds(sums[arch]) for arch in ARCH_LABELS)
+
+
+def compressed_output_blocks(population: dict, datasets: list[tuple[str, str]], version: str) -> list[str]:
+    """The blocks the population record's `compressed_output_wall_time` block adds after the whole-genome
+    table, for one of `datasets`, the table's population datasets as (id, label): a sentence naming the dataset
+    by the block's `label` and the block's `arguments`; a table of the summed wall time per architecture, a
+    row for each part the block carries, `vep_rs` under the version rendered, `previous_release` under the
+    tag its `engine_version` names and `ensembl_vep` under the release its own `engine_version` names; and a
+    sentence for each entry of `absent`, a tool with no row, in the words of its statements. The figures stand
+    beside the table's: no ratio is computed from them, and none reaches the whole-genome table or
+    `same_day_sentence`. A record without the block adds nothing. Refused by name: a block that is not an
+    object, lacks `vep_rs`, `label`, `arguments` or `dataset`, or names a dataset the table's population rows do
+    not carry; a part as `compressed_part` says; a `vep_rs` part of another version than the one rendered; a
+    `previous_release` part whose `engine_version` is not a tag or is the version rendered; an `absent`
+    that is not a list or an entry of it without `name`, `stated_by.version` or statements that each say
+    something; and a text `one_line` refuses: the `label`, the `arguments`, the `ensembl_vep` part's
+    `engine_version`, an entry's `name` and `stated_by.version` and each statement's `says`."""
+    block = population.get("compressed_output_wall_time")
+    if block is None:
+        return []
+    if not isinstance(block, dict):
+        fail(f"{COMPRESSED} is not an object")
+    released, label, arguments, dataset = required(block, ("vep_rs", "label", "arguments", "dataset"), COMPRESSED)
+    if not isinstance(dataset, str) or dataset not in dict(datasets):
+        fail(f"{COMPRESSED} names the dataset {dataset!r}, no population dataset of the whole-genome table")
+    sentence = (
+        f"{short_label(one_line(label, 'label', COMPRESSED))} with compressed output "
+        f"(`{one_line(arguments, 'arguments', COMPRESSED)}`): each figure is the wall time summed over the dataset's "
+        "chromosomes, beside the plain-output figures of the table above."
+    )
+    rows = ["| Tool | ARM (s) | x86 (s) |", "| --- | --- | --- |"]
+    where = f"{COMPRESSED}.vep_rs"
+    engine_version, cells = compressed_part(released, where, dataset)
+    if engine_version != f"v{version}":
+        fail(f"{where} names the version {engine_version!r}; the version rendered is v{version}")
+    rows.append(f"| vep-rs {version} | {cells} |")
+    if block.get("previous_release") is not None:
+        where = f"{COMPRESSED}.previous_release"
+        engine_version, cells = compressed_part(block["previous_release"], where, dataset)
+        tag = RELEASE_TAG.fullmatch(engine_version) if isinstance(engine_version, str) else None
+        if not tag:
+            fail(f"{where} names the release {engine_version!r}; a tag of the form vX.Y.Z is read")
+        if tag.group(1) == version:
+            fail(f"{where} names {engine_version}, the version rendered, as the release timed the same day")
+        rows.append(f"| vep-rs {tag.group(1)}, timed the same day | {cells} |")
+    if block.get("ensembl_vep") is not None:
+        where = f"{COMPRESSED}.ensembl_vep"
+        engine_version, cells = compressed_part(block["ensembl_vep"], where, dataset)
+        ensembl_vep = one_line(table_cell(engine_version, "engine_version", where), "engine_version", where)
+        rows.append(f"| Ensembl VEP {ensembl_vep.removeprefix('release_')} | {cells} |")
+    absent = block.get("absent")
+    if absent is not None and not isinstance(absent, list):
+        fail(f"{COMPRESSED}.absent is not a list")
+    sentences: list[str] = []
+    for index, entry in enumerate(absent or []):
+        where = f"{COMPRESSED}.absent[{index}]"
+        name, stated_by = required(entry, ("name", "stated_by"), where)
+        (stated_at,) = required(stated_by, ("version",), f"{where}.stated_by")
+        statements = stated_by.get("statements")
+        says = [item.get("says") if isinstance(item, dict) else None for item in statements] if isinstance(statements, list) else []
+        if not says or not all(isinstance(clause, str) and clause.strip() for clause in says):
+            fail(f"{where}.stated_by.statements is not a list of statements that each say something")
+        clauses = [one_line(clause, "says", f"{where}.stated_by.statements[{position}]") for position, clause in enumerate(says)]
+        tool = f"{one_line(name, 'name', where)} v{one_line(stated_at, 'version', f'{where}.stated_by').removeprefix('v')}"
+        sentences.append(
+            f"{tool}'s documentation says {and_list([f'that {clause}' for clause in clauses])}, so it has no row."
+        )
+    return [sentence, "\n".join(rows), *([" ".join(sentences)] if sentences else [])]
 
 
 def six_dataset_blocks(
@@ -1141,7 +1600,8 @@ def six_dataset_blocks(
     record's order, the two genome-wide ClinVar files, then `All six` pooled from the summed integer counts
     of all six) under a caption naming the reference release, both protocols, the instance types and the
     peak memory, with `same_day_sentence` when the population record carries its block and
-    `reevaluation_sentence` when the release record carries its own, then the
+    `reevaluation_sentence` when the release record carries its own, then `compressed_output_blocks` when the
+    population record carries a `compressed_output_wall_time` block, then the
     structural-variant F1 table (per assembly the ClinVar, gnomAD and 1000 Genomes
     sets and the synthetic files pooled) under the caption that the paper's figures stay as published, then
     `plugin_blocks` when the release record carries a `plugin_concordance` block.
@@ -1176,6 +1636,7 @@ def six_dataset_blocks(
         rows.append(whole_genome_row(row_label, r, arm, x86, where, dataset_peaks(dataset, peaks)))
     clinvar_types: dict[str, set[str]] = {"arm64": set(), "x86_64": set()}
     clinvar_clones: dict[tuple[str, str], int] = {}
+    measured = measured_targets(release, version)
     for dataset_id, label in CLINVAR.items():
         cell, where = conc[dataset_id], f"concordance.{dataset_id}"
         i, a, b = int_triple(cell, ("intersection", "perl", "rust"), where)
@@ -1185,7 +1646,7 @@ def six_dataset_blocks(
         medians: dict[str, str] = {}
         clinvar_peaks: dict[str, str] = {}
         for arch, seen in clinvar_types.items():
-            seconds, instance_type, n_clones, peak = whole_file_wall_time(release, dataset_id, arch)
+            seconds, instance_type, n_clones, peak = whole_file_wall_time(release, measured, dataset_id, arch)
             medians[arch] = whole_seconds(seconds)
             clinvar_peaks[arch] = peak
             seen.add(instance_type)
@@ -1225,8 +1686,10 @@ def six_dataset_blocks(
         for label, raw_files, adjusted_files in sv_sets(conc[dataset_id], f"concordance.{dataset_id}"):
             sv.append(f"| {label} | {assembly} | {pooled_f1(raw_files)} | {pooled_f1(adjusted_files)} |")
     return [
-        "## Concordance and wall time", caption, "\n".join(rows), sv_caption, "\n".join(sv),
-        *plugin_blocks(release, reference),
+        "## Concordance and wall time", caption, "\n".join(rows),
+        *compressed_output_blocks(population, population_labels, version),
+        sv_caption, "\n".join(sv),
+        *plugin_blocks(release, reference, version),
     ]
 
 
@@ -1238,14 +1701,17 @@ def measurements_blocks(repo: Path, version: str) -> list[str]:
     eight scored cells under its caption. A cell's adjusted F1 is the record's `adj_f1`: the cells carry no
     excluded counts to derive it from. Either shape's whole-genome caption carries `same_day_sentence` when
     the population record carries its block and `reevaluation_sentence` when the release record carries its
-    own. A `plugin_concordance` block is rendered by the six-dataset page alone, so a record of any other
-    shape carrying one is refused."""
+    own. The release record's `plugin_concordance` block and the population record's
+    `compressed_output_wall_time` block are rendered by the six-dataset page alone, so either is refused
+    beside a release record of any other shape."""
     release, conc, pop, record_dir = load_release_record(repo, version)
     population = load_population_record(repo, version)
     if six_dataset_shape(release, conc):
         return six_dataset_blocks(release, conc, pop, population, record_dir, version)
     if release.get("plugin_concordance") is not None:
         fail(f"{PLUGINS} is rendered after the structural-variant table, which only a record of the six-dataset shape carries")
+    if population.get("compressed_output_wall_time") is not None:
+        fail(f"{COMPRESSED} is rendered before the structural-variant table, which only a record of the six-dataset shape carries")
     clones, fork, types, sums, rows = whole_genome_setup(population)
     generation_label = pair_label(types, WALL_TIME)
     classes = class_names(types)
@@ -1325,19 +1791,62 @@ def read_floors(path: Path | None, archives: list[str]) -> dict[str, str]:
     return floors
 
 
-def generic_wall_time(release: dict, target: Target) -> str:
-    """How a generic build's wall time compares with the measured archive's on the campaign's generic cell, the
-    genome-wide ClinVar GRCh38 file: the ratio of the two medians when the record carries the generic build's
-    aggregate, else that it was not measured."""
-    if not cell_aggregates(release, GENERIC_DATASET, target.arch, target.target_cpu):
-        return f"wall time against the {MEASURED_CPU[target.arch]} build not measured"
-    where = f"the per_cell_aggregates entry for {GENERIC_DATASET} on {target.arch} of the {target.target_cpu} build"
-    (generic,) = required(whole_file_aggregate(release, GENERIC_DATASET, target.arch, target.target_cpu), ("median_sec",), where)
-    reference, _, _, _ = whole_file_wall_time(release, GENERIC_DATASET, target.arch)
+def wall_time_against_measured(
+    release: dict, measured: dict[str, str], arch: str, target_cpu: str, measured_name: str
+) -> str:
+    """How the wall time of the build compiled for `target_cpu` compares with the measured build's on the
+    campaign's cell for the other builds, the genome-wide ClinVar GRCh38 file: the ratio of the two medians
+    when the record carries the build's aggregate, else that it was not measured. `measured_name` is the
+    measured build as the page names it."""
+    if not cell_aggregates(release, measured, GENERIC_DATASET, arch, target_cpu):
+        return f"wall time against the {measured_name} build not measured"
+    where = f"the per_cell_aggregates entry for {GENERIC_DATASET} on {arch} of the {target_cpu} build"
+    (other,) = required(whole_file_aggregate(release, measured, GENERIC_DATASET, arch, target_cpu), ("median_sec",), where)
+    reference, _, _, _ = whole_file_wall_time(release, measured, GENERIC_DATASET, arch)
     if reference == 0:
-        fail(f"the measured build's {GENERIC_DATASET} median on {target.arch} is zero")
-    ratio = (median_seconds(generic, where) / reference).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    return f"{ratio} times the {MEASURED_CPU[target.arch]} build's wall time on {CLINVAR[GENERIC_DATASET]}"
+        fail(f"the measured build's {GENERIC_DATASET} median on {arch} is zero")
+    ratio = (median_seconds(other, where) / reference).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return f"{ratio} times the {measured_name} build's wall time on {CLINVAR[GENERIC_DATASET]}"
+
+
+def binary_archives(version: str, sums: dict[str, str], targets: dict, required_targets: list[str]) -> dict[str, str]:
+    """{target: archive} for the archives of `targets` that SHA256SUMS lists, in the order of `targets`. Every
+    required target's archive and the source archive must be there, and every binary archive there must be
+    of a known target."""
+    prefix, suffix = f"vep-{version}-", ".tar.gz"
+    archive = {t: f"{prefix}{t}{suffix}" for t in targets}
+    missing = [t for t in required_targets if archive[t] not in sums]
+    if missing:
+        fail(f"SHA256SUMS lacks the archive for {missing}")
+    unknown = [
+        n for n in sums if n.startswith(prefix) and n.endswith(suffix) and n[len(prefix) : -len(suffix)] not in targets
+    ]
+    if unknown:
+        fail(f"SHA256SUMS lists {unknown}, archives of no known target")
+    src = f"vep-rs-{version}.tar.gz"
+    if src not in sums:
+        fail(f"SHA256SUMS lacks {src}")
+    return {t: archive[t] for t in targets if archive[t] in sums}
+
+
+def closing_bullets(
+    version: str, sums: dict[str, str], commit: str, toolchain: str, version_doi: str | None
+) -> list[str]:
+    """The bullets every Install section ends with: the build and its attestation, and the source archive."""
+    tag = f"v{version}"
+    dl = f"{REPO_URL}/releases/download/{tag}"
+    src = f"vep-rs-{version}.tar.gz"
+    doi = f"; version DOI [{version_doi}](https://doi.org/{version_doi})" if version_doi else ""
+    built = (
+        f"- Built by the [release workflow]({REPO_URL}/actions/workflows/release.yml) from tag `{tag}` "
+        f"(commit `{commit}`) with Rust {toolchain}; every file in [`SHA256SUMS`]({dl}/SHA256SUMS) carries a "
+        "GitHub build-provenance attestation: `gh attestation verify <file> --repo natera-open-source/vep-rs`"
+    )
+    source = (
+        f"- [`{src}`]({dl}/{src}) is `git archive --format=tar.gz --prefix=vep-rs-{version}/ {tag}`; "
+        f"sha256 `{sums[src]}`{doi}"
+    )
+    return [built, source]
 
 
 def install_bullets(
@@ -1350,39 +1859,30 @@ def install_bullets(
     rust_version: str,
     version_doi: str | None,
 ) -> str:
-    """One bullet per binary archive in the order of TARGETS, each with its platform, the glibc floor measured on
-    its binaries (Linux) and its CPU floor, a generic build's with its wall time against the measured archive;
-    then the archive contents and the source build, the container image, the build and its attestation, and
-    the source archive. Every required target's archive and the source archive must be in SHA256SUMS, an
-    optional target's archive is listed when present, and every binary archive there must be a known target."""
-    tag = f"v{version}"
-    dl = f"{REPO_URL}/releases/download/{tag}"
-    prefix, suffix = f"vep-{version}-", ".tar.gz"
-    archive = {t: f"{prefix}{t}{suffix}" for t in TARGETS}
-    missing = [t for t, target in TARGETS.items() if not target.optional and archive[t] not in sums]
-    if missing:
-        fail(f"SHA256SUMS lacks the archive for {missing}")
-    unknown = [
-        n for n in sums if n.startswith(prefix) and n.endswith(suffix) and n[len(prefix) : -len(suffix)] not in TARGETS
-    ]
-    if unknown:
-        fail(f"SHA256SUMS lists {unknown}, archives of no known target")
-    src = f"vep-rs-{version}.tar.gz"
-    if src not in sums:
-        fail(f"SHA256SUMS lacks {src}")
-    present = [t for t in TARGETS if archive[t] in sums]
-    floors = read_floors(floors_path, [archive[t] for t in present if t in LINUX])
+    """The Install section of a version before BUILD_NAMES_FIRST: one bullet per binary archive in the order
+    of TARGETS, each with its platform, the glibc floor measured on its binaries (Linux) and its CPU floor, a
+    generic build's with its wall time against the measured archive; then the archive contents and the source
+    build, the container image, the build and its attestation, and the source archive. An optional target's
+    archive is listed when present."""
+    dl = f"{REPO_URL}/releases/download/v{version}"
+    archive = binary_archives(version, sums, TARGETS, [t for t, target in TARGETS.items() if not target.optional])
+    floors = read_floors(floors_path, [archive[t] for t in archive if t in LINUX])
+    measured = measured_targets(release, version)
+    # The measured build as a bullet names it: by the target the record states, else by the version's own.
+    measured_names = measured or measured_cpu(version)
     bullets = []
-    for t in present:
+    for t in archive:
         target = TARGETS[t]
         clauses = [target.platform]
         if t in LINUX:
             clauses.append(f"glibc {floors[archive[t]]} or later")
         clauses.append(target.cpu)
         if target.generic_of:
-            clauses.append(generic_wall_time(release, target))
+            clauses.append(
+                wall_time_against_measured(release, measured, target.arch, target.target_cpu, measured_names[target.arch])
+            )
         bullets.append(f"- [`{archive[t]}`]({dl}/{archive[t]}): {', '.join(clauses)}; sha256 `{sums[archive[t]]}`")
-    if any(TARGETS[t].generic_of for t in present):
+    if any(TARGETS[t].generic_of for t in archive):
         image = (
             "linux/amd64 and linux/arm64: the `x86-64-v2` and the generic aarch64 binaries, which run on almost every "
             f"64-bit host; the single-platform tags `{version}-x86-64-v3` and `{version}-neoverse-v1` carry the measured "
@@ -1390,20 +1890,104 @@ def install_bullets(
         )
     else:
         image = "linux/amd64: the x86_64 binaries with `bgzip`, `tabix` and `ps`"
-    doi = f"; version DOI [{version_doi}](https://doi.org/{version_doi})" if version_doi else ""
-    bullets += [
+    contents = (
         f"- Each archive unpacks to `vep-{version}-<target>/` holding `vep`, `vep-cache-builder` and "
         "`vep-cache-converter`; a binary below its CPU floor aborts with an illegal-instruction fault, so on "
         f"such a host build from source (Rust {rust_version} or later), which compiles for the machine it runs "
-        'on: `RUSTFLAGS="-C target-cpu=native" cargo build --release --locked`',
+        'on: `RUSTFLAGS="-C target-cpu=native" cargo build --release --locked`'
+    )
+    bullets += [
+        contents,
         f"- Container image: `docker pull ghcr.io/natera-open-source/vep-rs:{version}` ({image})",
-        f"- Built by the [release workflow]({REPO_URL}/actions/workflows/release.yml) from tag `{tag}` "
-        f"(commit `{commit}`) with Rust {toolchain}; every file in [`SHA256SUMS`]({dl}/SHA256SUMS) carries a "
-        "GitHub build-provenance attestation: `gh attestation verify <file> --repo natera-open-source/vep-rs`",
-        f"- [`{src}`]({dl}/{src}) is `git archive --format=tar.gz --prefix=vep-rs-{version}/ {tag}`; "
-        f"sha256 `{sums[src]}`{doi}",
+        *closing_bullets(version, sums, commit, toolchain, version_doi),
     ]
     return "\n".join(bullets)
+
+
+def build_names(arch: str, measured: bool | None = None) -> list[str]:
+    """The names of the Linux builds of BUILDS on `arch`, each the last word of its key, in the order of
+    BUILDS: all of them, or the measured one alone, or the others alone."""
+    return [
+        target.rsplit("-", 1)[1]
+        for target, build in BUILDS.items()
+        if build.arch == arch and measured in (None, build.measured)
+    ]
+
+
+def install_table(
+    version: str,
+    sums: dict[str, str],
+    floors_path: Path | None,
+    release: dict,
+    commit: str,
+    toolchain: str,
+    rust_version: str,
+    version_doi: str | None,
+) -> str:
+    """The Install section of a version from BUILD_NAMES_FIRST on: one table, a row per download in the order
+    of BUILDS (the file, who it is for, what it needs, what it does on a processor that lacks it, its
+    checksum), every one of them required in SHA256SUMS. A Linux row's needs end with the glibc floor
+    measured on its binaries; the measured build of an architecture says so, and each other Linux build
+    states its wall time against it. A row for the training profiles follows when SHA256SUMS lists
+    TRAINING_PROFILES, with the bullet that says which builds are compiled with them. Then the bullets: the
+    measured builds, which file to take, the archive contents and the source build, the container image and
+    its tags, the build and its attestation, and the source archive."""
+    dl = f"{REPO_URL}/releases/download/v{version}"
+    archive = binary_archives(version, sums, BUILDS, list(BUILDS))
+    floors = read_floors(floors_path, [archive[t] for t, build in BUILDS.items() if build.arch])
+    measured = measured_targets(release, version)
+    measured_names = {arch: f"`{build_names(arch, measured=True)[0]}`" for arch in ARCH_LABELS}
+    rows = [
+        "| File | For | Needs | On a processor without it | SHA-256 |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for t, build in BUILDS.items():
+        audience, needs = build.audience, build.needs
+        if build.measured:
+            audience += "; the measured build"
+        elif build.arch:
+            timed = wall_time_against_measured(release, measured, build.arch, build.target_cpu, measured_names[build.arch])
+            audience += f"; {timed}"
+        if build.arch:
+            needs += f"; glibc {floors[archive[t]]} or later"
+        rows.append(f"| [`{archive[t]}`]({dl}/{archive[t]}) | {audience} | {needs} | {build.older} | `{sums[archive[t]]}` |")
+    bullets = [
+        (
+            f"- The {measured_names['x86_64']} and {measured_names['arm64']} builds are the measured builds: the "
+            "wall times on this page are theirs. Every other build writes the same bytes."
+        ),
+        (
+            "- Not sure which to take: the `generic` build runs on every 64-bit Arm machine and on every x86 "
+            "machine with SSE4.2. A Linux build started on a processor that lacks what it needs stops with one "
+            "line that says what to use instead."
+        ),
+    ]
+    profiles = TRAINING_PROFILES.format(version=version)
+    if profiles in sums:
+        rows.append(
+            f"| [`{profiles}`]({dl}/{profiles}) | Anyone rebuilding the Linux builds from the tag: the six profiles "
+            f"they are compiled with. Not needed to run `vep` | Nothing: it holds no program | Does not apply | `{sums[profiles]}` |"
+        )
+        bullets.append(
+            "- Each of the six Linux builds is compiled with profile-guided optimisation from its own profile "
+            f"in `{profiles}`. The macOS builds, the Bioconda package and `cargo install` are compiled without one."
+        )
+    tags = {
+        arch: " and ".join(f"`{version}-{name}`" for name in build_names(arch) if name != "generic")
+        for arch in ARCH_LABELS
+    }
+    contents = (
+        "- Each archive unpacks to a folder of its own name holding `vep`, `vep-cache-builder` and "
+        f"`vep-cache-converter`. To compile for the machine at hand, build from source (Rust {rust_version} or "
+        'later): `RUSTFLAGS="-C target-cpu=native" cargo build --release --locked`'
+    )
+    image = (
+        f"- Container image: `docker pull ghcr.io/natera-open-source/vep-rs:{version}` (linux/amd64 and "
+        f"linux/arm64, the `generic` build of each; the single-platform tags {tags['x86_64']} (linux/amd64) and "
+        f"{tags['arm64']} (linux/arm64) hold the build each names; every image adds `bgzip`, `tabix` and `ps`)"
+    )
+    bullets += [contents, image, *closing_bullets(version, sums, commit, toolchain, version_doi)]
+    return "\n".join(rows) + "\n\n" + "\n".join(bullets)
 
 
 def main() -> None:
@@ -1432,12 +2016,12 @@ def main() -> None:
         fail("no rust-version in Cargo.toml")
     notes = a.notes or repo / ".github" / "release-notes" / f"{tag}.md"
     hand = hand_written(notes)
-    check_hand_written(hand, section, notes)
+    check_hand_written(hand, section, notes, v)
     sums = read_sums(a.sha256sums)
     version_doi = read_doi(repo / "CITATION.cff", v)
     cite_doi = version_doi or CONCEPT_DOI
 
-    blocks = [hand["opener"]]
+    blocks = [] if opens_with_highlights(v) else [hand["opener"]]
     if hand["highlights"]:
         blocks += ["## Highlights", hand["highlights"]]
     if hand["areas"]:
@@ -1449,11 +2033,14 @@ def main() -> None:
         if hand["upgrade"]:
             blocks += ["## Upgrade notes", hand["upgrade"]]
         blocks += kind_blocks(section)
-    blocks += measurements_blocks(repo, v)
     release = load_release_record(repo, v)[0]
+    if opens_with_highlights(v):
+        check_list_figures(hand, release, notes)
+    blocks += measurements_blocks(repo, v)
+    install = install_table if names_builds(v) else install_bullets
     blocks += [
         "## Install",
-        install_bullets(v, sums, a.glibc_floors, release, a.commit, a.toolchain, rust_version.group(1), version_doi),
+        install(v, sums, a.glibc_floors, release, a.commit, a.toolchain, rust_version.group(1), version_doi),
         "## Cite",
         f"Porter M, Borkowski R. vep-rs, version {v}. {date[:4]}. doi:[{cite_doi}](https://doi.org/{cite_doi})",
         f"**Full changelog**: [CHANGELOG]({REPO_URL}/blob/{tag}/CHANGELOG.md) · "

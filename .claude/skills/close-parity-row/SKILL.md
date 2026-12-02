@@ -123,9 +123,9 @@ Edit the row:
 Find every hand-written page that states the item's old behaviour with `grep -rnw -- '<flag or
 item>' docs/` (`-w` keeps `--gff` from matching `--gff3`) and bring it in line; `docs/cli-reference.md` and `docs/cli/` are generated in step 4. A
 `documented_subset` exclusion is stated on its page in the sentences Test 1 asserts. Add a
-`CHANGELOG.md` entry under Unreleased when the change is visible to a user; the admission check asks
-every crate code or manifest change for a changelog line, and a maintainer's `admission-override`
-label holds the close for a refactor.
+changelog entry file under `changelog.d/`, as its README gives, when the change is visible to a
+user; the admission check asks every crate code or manifest change for an entry file, and a
+maintainer's `admission-override` label holds the close for a refactor.
 
 Done when `python3 scripts/parity/check_parity_matrix.py` and `cargo test -p vep-cli --test
 parity_matrix` pass.

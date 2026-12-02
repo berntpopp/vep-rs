@@ -11,12 +11,14 @@
 //!
 //! # File Format
 //!
-//! **Index file (`.vpdi`)**: small, loaded into memory at init:
+//! **Index file (`.vpdi`)**: memory-mapped at init and searched in place:
 //! - Header: magic `VPDI`, version `u32`, the layout `(chr_col: u16, start_col:
 //!   u16, end_col: u16, ref_col: u16, zero_based: u8)` with `u16::MAX` for an
-//!   absent column, the identity `(source_sha256: [u8; 32], source_length: u64,
-//!   data_sha256: [u8; 32], data_length: u64)` of the complete table the store
-//!   was built from and of the `.vpd` file, chromosome count `u32`
+//!   absent column, the identity `(sha256: [u8; 32], length: u64, sampled:
+//!   [u8; 32])` of the complete table the store was built from and then of the
+//!   `.vpd` file, `sha256` the file's chunked SHA256 (`chunked_sha256`,
+//!   which is not its `sha256sum`) and `sampled` the SHA256 of its first and
+//!   last MiB ([`SAMPLE_BYTES`]), chromosome count `u32`
 //! - Chromosome table: one entry per chromosome, `(name_len: u16, name: [u8],
 //!   longest_span: u64, position_count: u64)`, each followed inline by that
 //!   chromosome's position index; `longest_span` is the largest `end - start`
@@ -24,7 +26,9 @@
 //!   by its start can lie and still reach into the query
 //! - Per-chromosome position index: sorted array of `(position: u64, data_offset: u64, record_count: u32)`,
 //!   one entry per distinct position, `data_offset` into the `.vpd` file
-//! - Digest: the SHA256 of every byte before it, the file's last 32 bytes
+//! - Trailer: the chunked SHA256 of every byte before it, their count `u64`,
+//!   and their sampled digest, the file's last 72 bytes (a version 5 index
+//!   ends with their plain SHA256 alone, and records its files' plain SHA256)
 //!
 //! **Data file (`.vpd`)**: large, memory-mapped:
 //! - Header: magic `VPDA`, version `u32`, column count `u16`
@@ -41,24 +45,35 @@
 //! layout is refused naming the flags that rebuild it. A position's records
 //! lie in the table's order, the order `tabix` prints them in.
 //!
-//! A store answers for one table's content: the index records the SHA256 and
-//! the length of the complete table and of the data file, and
-//! [`BinaryAnnotator::open`] reads both files whole and refuses a store whose
-//! table or data differs from the record, naming which. A table replaced
-//! under its name, or an index beside another store's data, therefore leaves
-//! the plugin reading the table.
+//! A store answers for one table's content: the index records the length, the
+//! chunked SHA256 and the sampled digest of the complete table and of the data file,
+//! and [`BinaryAnnotator::open`] refuses a store whose table or data differs
+//! from the record in length or in the bytes of its first or last MiB, naming
+//! which, reading those bytes alone. A table replaced under its name, or an
+//! index beside another store's data, therefore leaves the plugin reading the
+//! table. A change of the same length confined to the bytes between the two
+//! sampled MiB is not seen by an open; [`BinaryAnnotator::verify`]
+//! (`vep-cache-converter verify`) reads both files whole and refuses it. An
+//! index of version 5, which records no sampled digest, is held to the whole
+//! files' SHA256 on every open.
 //!
-//! The index answers for its own bytes as well: it ends with the SHA256 of
-//! every byte before that digest, and an index whose bytes differ from it is
-//! refused before any of its counts is read. An index naming one chromosome
-//! twice, or holding a chromosome's positions out of ascending order, is
-//! refused naming the chromosome.
+//! The index answers for its own bytes as well: every open holds the bytes
+//! before its trailer to the count and the sampled digest the trailer
+//! records before any of its counts is read, and [`BinaryAnnotator::verify`]
+//! holds them to its chunked SHA256 too, as every open holds a version 5
+//! index to its SHA256. A
+//! change of the same length between the index's first and last MiB is seen
+//! by `verify` alone. An index naming one chromosome
+//! twice is refused naming the chromosome, and one holding a chromosome's
+//! positions out of ascending order is refused by `verify` and by an open of
+//! a version 5 index; an open of a version 6 index trusts the writer's order
+//! check and its fingerprint, and its queries stay in bounds on any order.
 //!
-//! A store of any index version but the current one is refused with the
-//! reconversion named, a later version as an earlier one: version 1 carries
-//! neither layout nor span, version 2 may hold a position's records sorted
-//! by their ends, version 3 records neither identity, and version 4 carries
-//! no digest of its own bytes. A refused store leaves the plugin reading the
+//! A store of any index version but the current one and version 5 is refused
+//! with the reconversion named, a later version as an earlier one: version 1
+//! carries neither layout nor span, version 2 may hold a position's records
+//! sorted by their ends, version 3 records neither identity, and version 4
+//! carries no digest of its own bytes. A refused store leaves the plugin reading the
 //! table through tabix, which needs the table's `.tbi` beside it
 //! (`crate::annotation_store::open_backend`).
 
@@ -68,9 +83,11 @@ use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read as IoRead, Seek, Write as IoWrite};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
 use memmap2::Mmap;
+use rayon::prelude::*;
 use vep_core::assembly::Assembly;
 use vep_core::cache_manifest::{Digest, HashingReader, HashingWriter};
 
@@ -85,10 +102,172 @@ const DATA_FORMAT_VERSION: u32 = 1;
 /// The index file's version: 2 adds the layout and each chromosome's longest
 /// span; 3, the same bytes, marks a store holding a position's records in the
 /// table's order; 4 adds the identity of the table and of the data file; 5
-/// ends the index with the SHA256 of every byte before it, which 4 lacks.
-const INDEX_FORMAT_VERSION: u32 = 5;
+/// ends the index with the SHA256 of every byte before it, which 4 lacks; 6
+/// adds each identity's sampled digest.
+const INDEX_FORMAT_VERSION: u32 = 6;
+/// The earlier index version still read: it records no sampled digest, so an
+/// open holds its files to their whole SHA256.
+const UNSAMPLED_INDEX_VERSION: u32 = 5;
+/// The bytes one read of a file being hashed takes.
+const READ_BYTES: usize = 1 << 20;
+/// The bytes at each end of a file its sampled digest reads.
+pub const SAMPLE_BYTES: u64 = 1 << 20;
 /// The bytes of the SHA256 digest an index ends with.
 const INDEX_DIGEST_BYTES: usize = 32;
+/// The bytes a version 6 index ends with: the SHA256 of the bytes before
+/// them, their count, and their sampled digest ([`sampled_digest`]).
+const INDEX_TRAILER_BYTES: usize = INDEX_DIGEST_BYTES + 8 + 32;
+/// The bytes of one chunk of a chunked SHA256 ([`chunked_sha256`]).
+const CHUNK_BYTES: usize = 64 << 20;
+/// What a chunked SHA256 hashes before the chunks' digests, so that it never
+/// equals the SHA256 of the same bytes.
+const CHUNKED_PREFIX: &[u8; 8] = b"VPDTREE1";
+/// The chunks a [`ChunkedSha256`] has hashing at once, beside the one it
+/// fills.
+const CHUNKS_HASHING: usize = 3;
+
+/// The digest a version 6 index records of a whole file: the SHA256 of
+/// `VPDTREE1`, the chunk size of 64 MiB as a little-endian `u64`, then the
+/// SHA256 of each 64 MiB chunk of the bytes in order, the last chunk shorter.
+/// The chunks are hashed side by side, so it is not the bytes' `sha256sum`.
+#[doc(hidden)]
+pub fn chunked_sha256(bytes: &[u8]) -> Digest {
+    chunked_sha256_in(bytes, CHUNK_BYTES)
+}
+
+/// [`chunked_sha256`] over chunks of `chunk_bytes`.
+fn chunked_sha256_in(bytes: &[u8], chunk_bytes: usize) -> Digest {
+    let chunks: Vec<Digest> = bytes.par_chunks(chunk_bytes).map(sha256).collect();
+    chunk_root(&chunks, chunk_bytes)
+}
+
+/// The SHA256 of `bytes`.
+fn sha256(bytes: &[u8]) -> Digest {
+    let mut hashed = HashingWriter::new(io::sink());
+    let _ = hashed.write_all(bytes);
+    hashed.finish().1
+}
+
+/// The chunked SHA256 whose chunks have the digests `chunks`.
+fn chunk_root(chunks: &[Digest], chunk_bytes: usize) -> Digest {
+    let mut hashed = HashingWriter::new(io::sink());
+    let _ = hashed.write_all(CHUNKED_PREFIX);
+    let _ = hashed.write_all(&(chunk_bytes as u64).to_le_bytes());
+    for chunk in chunks {
+        let _ = hashed.write_all(chunk);
+    }
+    hashed.finish().1
+}
+
+/// A writer that takes the [`chunked_sha256`] of every byte its inner writer
+/// accepts, each full chunk hashed on the rayon pool while the next fills;
+/// [`Self::finish`] hands the inner writer back with the digest.
+#[doc(hidden)]
+pub struct ChunkedSha256<W> {
+    inner: W,
+    chunk_bytes: usize,
+    chunk: Vec<u8>,
+    /// The chunks being hashed, in order, each handed back with its digest.
+    hashing: std::collections::VecDeque<Receiver<(Digest, Vec<u8>)>>,
+    hashed: Vec<Digest>,
+    /// A chunk hashed and emptied, for the next to fill.
+    spare: Option<Vec<u8>>,
+}
+
+impl<W: IoWrite> ChunkedSha256<W> {
+    pub fn new(inner: W) -> Self {
+        Self::with_chunks(inner, CHUNK_BYTES)
+    }
+
+    fn with_chunks(inner: W, chunk_bytes: usize) -> Self {
+        Self {
+            inner,
+            chunk_bytes,
+            chunk: Vec::with_capacity(chunk_bytes),
+            hashing: Default::default(),
+            hashed: Vec::new(),
+            spare: None,
+        }
+    }
+
+    /// Hands the full chunk to the pool, waiting for the oldest chunk once
+    /// more than [`CHUNKS_HASHING`] are hashing.
+    fn hand_over(&mut self) {
+        let next = self
+            .spare
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(self.chunk_bytes));
+        let chunk = std::mem::replace(&mut self.chunk, next);
+        let (digest, received) = mpsc::sync_channel(1);
+        let hash = move || {
+            let _ = digest.send((sha256(&chunk), chunk));
+        };
+        // A writer on a pool thread hashes in place: waiting there for a job
+        // of the same pool could wait for itself.
+        match rayon::current_thread_index() {
+            Some(_) => hash(),
+            None => rayon::spawn(hash),
+        }
+        self.hashing.push_back(received);
+        while self.hashing.len() > CHUNKS_HASHING {
+            self.take_oldest();
+        }
+    }
+
+    fn take_oldest(&mut self) {
+        if let Some(received) = self.hashing.pop_front() {
+            // A hashing job that never answered panicked, which aborts.
+            let (digest, mut chunk) = received.recv().unwrap_or_default();
+            self.hashed.push(digest);
+            chunk.clear();
+            self.spare = Some(chunk);
+        }
+    }
+
+    /// The inner writer and the chunked SHA256 of every byte written.
+    pub fn finish(mut self) -> (W, Digest) {
+        if !self.chunk.is_empty() {
+            self.hand_over();
+        }
+        while !self.hashing.is_empty() {
+            self.take_oldest();
+        }
+        let root = chunk_root(&self.hashed, self.chunk_bytes);
+        (self.inner, root)
+    }
+}
+
+impl<W: IoWrite> IoWrite for ChunkedSha256<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        let mut taken = &buf[..written];
+        while !taken.is_empty() {
+            let room = self.chunk_bytes - self.chunk.len();
+            let (now, rest) = taken.split_at(room.min(taken.len()));
+            self.chunk.extend_from_slice(now);
+            if self.chunk.len() == self.chunk_bytes {
+                self.hand_over();
+            }
+            taken = rest;
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// The digest an index of `version` records of the whole of `bytes`: their
+/// SHA256 in a version 5 index, their [`chunked_sha256`] otherwise.
+fn whole_digest(version: u32, bytes: &[u8]) -> Digest {
+    if version == UNSAMPLED_INDEX_VERSION {
+        sha256(bytes)
+    } else {
+        chunked_sha256(bytes)
+    }
+}
+
 /// The conversion that rebuilds a store, as a store's refusals name it.
 const RECONVERT: &str = "convert the table again with vep-cache-converter convert-plugin-data";
 
@@ -101,25 +280,45 @@ pub(crate) fn names_the_conversion(refusal: &PluginError) -> bool {
     refusal.detail().contains(RECONVERT)
 }
 
-/// The content of a file as a store's index records it: the SHA256 digest of
-/// all its bytes and their count.
+/// The content of a file as a store's index records it: the digest of all
+/// its bytes, their count, and the SHA256 of its first and last
+/// [`SAMPLE_BYTES`] ([`ContentIdentity::sampled_of_file`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ContentIdentity {
-    /// The SHA256 digest of the whole file.
+    /// The digest of the whole file: in a version 6 index the chunked SHA256
+    /// (`chunked_sha256`), which is not the file's `sha256sum`, and in a
+    /// version 5 index its SHA256.
     pub sha256: Digest,
     /// The file's length in bytes.
     pub length: u64,
+    /// The SHA256 digest of the file's first and last [`SAMPLE_BYTES`],
+    /// which every open checks; zero in an identity a version 5 index reads.
+    pub sampled: Digest,
 }
 
 impl ContentIdentity {
-    /// The identity of a file whose bytes have the digest `sha256` and count
-    /// `length`.
+    /// The identity of a file whose bytes have the SHA256 digest `sha256` and
+    /// count `length`, as a version 5 index records it: its sampled digest
+    /// is zero. A store written with it as its source is refused at open;
+    /// the source of a written store is built with [`ContentIdentity::of_file`]
+    /// or [`ContentIdentity::with_sampled`].
     pub fn new(sha256: Digest, length: u64) -> Self {
-        Self { sha256, length }
+        Self::with_sampled(sha256, length, [0; 32])
     }
 
-    /// The identity of the file at `path`, read once to its end.
+    /// The identity of a file whose bytes have the digest `sha256`, count
+    /// `length` and have the sampled digest `sampled`.
+    pub fn with_sampled(sha256: Digest, length: u64, sampled: Digest) -> Self {
+        Self {
+            sha256,
+            length,
+            sampled,
+        }
+    }
+
+    /// The identity of the file at `path` as a version 6 index records it,
+    /// read once to its end.
     pub fn of_file(path: &Path) -> io::Result<Self> {
         Self::of_handle(&File::open(path)?)
     }
@@ -127,11 +326,24 @@ impl ContentIdentity {
     /// The identity of the open `file`, read once from its start to its end.
     fn of_handle(mut file: &File) -> io::Result<Self> {
         file.seek(io::SeekFrom::Start(0))?;
-        let sha256 = HashingReader::new(file).digest_to_end()?;
+        let mut hashed = ChunkedSha256::new(io::sink());
+        io::copy(&mut BufReader::with_capacity(READ_BYTES, file), &mut hashed)?;
+        let sha256 = hashed.finish().1;
+        let length = file.stream_position()?;
         Ok(Self {
             sha256,
-            length: file.stream_position()?,
+            length,
+            sampled: sampled_digest(file, length)?,
         })
+    }
+
+    /// The SHA256 of the first [`SAMPLE_BYTES`] of the file at `path` and
+    /// then of its last [`SAMPLE_BYTES`] (the two overlap in a file shorter
+    /// than twice that, and are the whole file in one shorter than it).
+    pub fn sampled_of_file(path: &Path) -> io::Result<Digest> {
+        let file = File::open(path)?;
+        let length = file.metadata()?.len();
+        sampled_digest(&file, length)
     }
 
     /// The digest in the lower-case hexadecimal spelling `sha256sum` prints.
@@ -141,16 +353,39 @@ impl ContentIdentity {
 
     fn write_to(&self, writer: &mut impl IoWrite) -> io::Result<()> {
         writer.write_all(&self.sha256)?;
-        writer.write_all(&self.length.to_le_bytes())
+        writer.write_all(&self.length.to_le_bytes())?;
+        writer.write_all(&self.sampled)
     }
 
-    fn read_from(cursor: &mut io::Cursor<&[u8]>) -> Result<Self, PluginError> {
+    /// The identity as an index of `version` records it; a version 5 index
+    /// records no sampled digest.
+    fn read_from(cursor: &mut io::Cursor<&[u8]>, version: u32) -> Result<Self, PluginError> {
         let mut sha256 = [0u8; 32];
         cursor.read_exact(&mut sha256).map_err(read_err)?;
+        let length = read_u64(cursor)?;
+        let mut sampled = [0u8; 32];
+        if version != UNSAMPLED_INDEX_VERSION {
+            cursor.read_exact(&mut sampled).map_err(read_err)?;
+        }
         Ok(Self {
             sha256,
-            length: read_u64(cursor)?,
+            length,
+            sampled,
         })
+    }
+
+    /// Refuses a file whose sampled digest is `sampled` when the record holds
+    /// another.
+    fn same_sample(&self, sampled: &Digest, binding: &Binding) -> Result<(), PluginError> {
+        if *sampled == self.sampled {
+            return Ok(());
+        }
+        Err(binding.refusal(format_args!(
+            "has SHA256 {} over its first and last MiB and {} {}",
+            hex(sampled),
+            binding.recorder,
+            hex(&self.sampled)
+        )))
     }
 
     /// Refuses a file of `length` bytes when the record counts another.
@@ -298,22 +533,18 @@ impl Layout {
     }
 }
 
-/// Per-chromosome position index entry.
-#[derive(Debug, Clone)]
-struct PosIndexEntry {
-    /// 1-based genomic position.
-    position: u64,
-    /// Byte offset into the `.vpd` data file where this position's records start.
-    data_offset: u64,
-    /// Number of records at this position.
-    record_count: u32,
-}
+/// The bytes of one position entry of an index: the 1-based position, the
+/// offset in the `.vpd` data file where its records start, and their count.
+const POSITION_ENTRY_BYTES: usize = 8 + 8 + 4;
 
 /// Per-chromosome metadata.
 #[derive(Debug, Clone)]
 struct ChrIndex {
-    /// Sorted position index for binary search.
-    positions: Vec<PosIndexEntry>,
+    /// Where the chromosome's position entries start in the mapped index,
+    /// ascending by position.
+    entries_at: usize,
+    /// The number of its position entries.
+    count: usize,
     /// The largest `end - start` of the chromosome's records.
     longest_span: u64,
 }
@@ -321,6 +552,9 @@ struct ChrIndex {
 /// In-memory index loaded from a `.vpdi` file.
 #[derive(Debug)]
 struct VpdIndex {
+    /// The index's version: [`UNSAMPLED_INDEX_VERSION`] holds its files to
+    /// their whole SHA256 on every open.
+    version: u32,
     /// The columns the records were placed and spanned by.
     layout: Layout,
     /// The table the store was built from.
@@ -331,13 +565,102 @@ struct VpdIndex {
     chromosomes: HashMap<String, ChrIndex>,
 }
 
-/// A store's two files as one read took them: the index's bytes and the data
-/// file's mapping. [`BinaryAnnotator::checked`] reads nothing else of the
-/// store, so the bytes it verifies are the bytes the queries answer from,
-/// whatever is renamed over the paths afterwards.
+impl VpdIndex {
+    /// Refuses a data file `data`, or a table at `table`, whose length or,
+    /// in an index that records it, sampled digest is not the one the index
+    /// records, naming which. The lengths are compared first.
+    fn check_sampled(&self, vpd_path: &Path, data: &[u8], table: &Path) -> Result<(), PluginError> {
+        let (data_binding, source_binding) = bindings(vpd_path, table);
+        let unreadable = |e| unreadable_table(table, e);
+        self.data.same_length(data.len() as u64, &data_binding)?;
+        let table_length = std::fs::metadata(table).map_err(unreadable)?.len();
+        self.source.same_length(table_length, &source_binding)?;
+        if self.version == UNSAMPLED_INDEX_VERSION {
+            return Ok(());
+        }
+        let data_sample =
+            sampled_digest(io::Cursor::new(data), data.len() as u64).map_err(read_err)?;
+        self.data.same_sample(&data_sample, &data_binding)?;
+        let table_sample = ContentIdentity::sampled_of_file(table).map_err(unreadable)?;
+        self.source.same_sample(&table_sample, &source_binding)
+    }
+
+    /// Refuses a data file `data`, or a table at `table`, whose whole digest
+    /// ([`whole_digest`]) is not the one the index records, naming which;
+    /// both are read whole, the chunks of a version 6 index hashed side by
+    /// side. The data file is read through `data`, the handle its mapping
+    /// was made from, so its pages stay out of the process's mapping.
+    fn check_whole(&self, vpd_path: &Path, data: &File, table: &Path) -> Result<(), PluginError> {
+        let (data_binding, source_binding) = bindings(vpd_path, table);
+        let data_digest = if self.version == UNSAMPLED_INDEX_VERSION {
+            (&*data)
+                .seek(io::SeekFrom::Start(0))
+                .and_then(|_| HashingReader::new(data).digest_to_end())
+        } else {
+            ContentIdentity::of_handle(data).map(|identity| identity.sha256)
+        }
+        .map_err(read_err)?;
+        self.data.same_digest(&data_digest, &data_binding)?;
+        let unreadable = |e| unreadable_table(table, e);
+        let found = if self.version == UNSAMPLED_INDEX_VERSION {
+            let file = File::open(table).map_err(unreadable)?;
+            let sha256 = HashingReader::new(&file)
+                .digest_to_end()
+                .map_err(unreadable)?;
+            let length = file.metadata().map_err(unreadable)?.len();
+            ContentIdentity::new(sha256, length)
+        } else {
+            ContentIdentity::of_file(table).map_err(unreadable)?
+        };
+        self.source.same_length(found.length, &source_binding)?;
+        self.source.same_digest(&found.sha256, &source_binding)
+    }
+}
+
+/// [`ContentIdentity::sampled_of_file`] over `file`, which holds `length` bytes.
+fn sampled_digest(mut file: impl IoRead + Seek, length: u64) -> io::Result<Digest> {
+    let mut hashed = HashingWriter::new(io::sink());
+    for at in [0, length.saturating_sub(SAMPLE_BYTES)] {
+        file.seek(io::SeekFrom::Start(at))?;
+        io::copy(&mut (&mut file).take(SAMPLE_BYTES), &mut hashed)?;
+    }
+    Ok(hashed.finish().1)
+}
+
+/// What a refusal of the store at `vpd_path` names for its data file and for
+/// its table at `table`.
+fn bindings(vpd_path: &Path, table: &Path) -> (Binding, Binding) {
+    (
+        Binding {
+            broken: "store data differs from its index",
+            file: format!("the data file {}", vpd_path.display()),
+            recorder: "its index records",
+        },
+        Binding {
+            broken: "store source differs",
+            file: format!("the table {}", table.display()),
+            recorder: "its store's index records",
+        },
+    )
+}
+
+fn unreadable_table(table: &Path, e: io::Error) -> PluginError {
+    PluginError::Init(format!(
+        "store source cannot be read: the table {}: {e}",
+        table.display()
+    ))
+}
+
+/// A store's two files as one open mapped them. [`BinaryAnnotator::checked`]
+/// reads nothing else of the store, so the bytes it checks are the bytes the
+/// queries answer from, whatever is renamed over the paths afterwards.
 struct StoreFiles {
-    index: Vec<u8>,
+    index: Mmap,
     data: Mmap,
+    /// The handle `data` was mapped from.
+    data_file: File,
+    /// The handle `index` was mapped from.
+    index_file: File,
 }
 
 impl StoreFiles {
@@ -355,7 +678,23 @@ impl StoreFiles {
                 vpdi_path.display()
             )));
         }
-        let index = std::fs::read(&vpdi_path).map_err(|e| {
+        let index = std::fs::File::open(&vpdi_path).map_err(|e| {
+            PluginError::Init(format!(
+                "failed to read index file {}: {e}",
+                vpdi_path.display()
+            ))
+        })?;
+        // A read first refuses a path that is no file in the words a read of
+        // it gives, where a mapping names no cause.
+        (&index).read(&mut [0u8; 1]).map_err(|e| {
+            PluginError::Init(format!(
+                "failed to read index file {}: {e}",
+                vpdi_path.display()
+            ))
+        })?;
+        let index_file = index;
+        // SAFETY: file is not modified while mapped.
+        let index = unsafe { Mmap::map(&index_file) }.map_err(|e| {
             PluginError::Init(format!(
                 "failed to read index file {}: {e}",
                 vpdi_path.display()
@@ -374,24 +713,27 @@ impl StoreFiles {
                 vpd_path.display()
             ))
         })?;
-        Ok(Self { index, data })
+        Ok(Self {
+            index,
+            data,
+            data_file: file,
+            index_file,
+        })
     }
 }
 
 /// Memory-mapped binary annotation store.
 ///
 /// Provides the same query interface as [`TabixAnnotator`](crate::TabixAnnotator)
-/// but backed by a preprocessed binary format. Records are accessed via
-/// binary search on an in-memory position index and reads from
-/// the memory-mapped data file.
+/// but backed by a preprocessed binary format. Records are found by binary
+/// search over the memory-mapped `.vpdi` position entries and read from the
+/// memory-mapped data file.
 pub struct BinaryAnnotator {
     /// Memory-mapped `.vpd` data file.
-    _mmap: Mmap,
-    /// Raw pointer to the mmap data for record parsing.
-    data: *const u8,
-    /// Total length of the mmap.
-    data_len: usize,
-    /// In-memory index loaded from `.vpdi`.
+    data: Mmap,
+    /// Memory-mapped `.vpdi` index file, which `index` points into.
+    index_bytes: Mmap,
+    /// Per-chromosome places of the index's position entries.
     index: VpdIndex,
     /// Column header names from the data file (shared across all records).
     column_names: Arc<Vec<String>>,
@@ -406,11 +748,6 @@ pub struct BinaryAnnotator {
     frame: MitochondrialFrame,
 }
 
-// SAFETY: The Mmap is immutable and lives as long as the BinaryAnnotator.
-// The raw pointer `data` is derived from the Mmap and only used for reads.
-unsafe impl Send for BinaryAnnotator {}
-unsafe impl Sync for BinaryAnnotator {}
-
 impl BinaryAnnotator {
     /// Open a binary annotation store from a `.vpd` file for a table read by
     /// `config`'s columns.
@@ -423,13 +760,46 @@ impl BinaryAnnotator {
     /// before any of its counts is read, and an index naming one chromosome
     /// twice, or a chromosome's positions out of ascending order, is refused.
     ///
-    /// The store is bound to its table by content: the data file and the
-    /// table at `config.file_path` are each read whole, and a store whose
-    /// data, or whose table, differs in length or SHA256 from what the index
-    /// records is refused, naming which. The lengths are compared before
-    /// either file is hashed.
+    /// A store whose data file, or whose table at `config.file_path`,
+    /// differs from what the index records in length or in its sampled
+    /// digest is refused, naming which; only the first and last
+    /// [`SAMPLE_BYTES`] of each file are read. [`Self::verify`] holds both to
+    /// the SHA256 the index records, which a version 5 index, recording no
+    /// sampled digest, is held to on every open.
     pub fn open(vpd_path: &Path, config: &TabixConfig) -> Result<Self, PluginError> {
         Self::checked(vpd_path, StoreFiles::read(vpd_path)?, config)
+    }
+
+    /// Whether the store at `vpd_path` answers for `table`: its index is
+    /// held to its own digest, and the data file and the table each to the
+    /// length and the SHA256 the index records, both files read whole. A
+    /// store that differs is refused naming which file, in the words of
+    /// [`Self::open`]'s refusals.
+    pub fn verify(vpd_path: &Path, table: &Path) -> Result<(), PluginError> {
+        let files = StoreFiles::read(vpd_path)?;
+        let index_path = vpd_path.with_extension("vpdi");
+        let opening = files
+            .index
+            .first_chunk::<8>()
+            .ok_or_else(|| read_err(io::ErrorKind::UnexpectedEof.into()))?;
+        index_magic(&opening[..4])?;
+        let version = u32::from_le_bytes(opening[4..].try_into().unwrap_or_default());
+        index_version(version)?;
+        let v5 = version == UNSAMPLED_INDEX_VERSION;
+        // A version 6 index is held to its trailer by `load_index`, then
+        // read whole for its digest and its order.
+        let unordered = if v5 {
+            None
+        } else {
+            index_body(&files.index, &index_path, INDEX_FORMAT_VERSION, false)?;
+            check_index_whole(&files.index, &files.index_file, &index_path)?
+        };
+        let index = Self::load_index(&files.index, &index_path, v5)?;
+        if let Some(unordered) = unordered {
+            return Err(unordered);
+        }
+        index.check_sampled(vpd_path, &files.data, table)?;
+        index.check_whole(vpd_path, &files.data_file, table)
     }
 
     /// Whether the store at `vpd_path` has both its files and an index of
@@ -536,7 +906,7 @@ impl BinaryAnnotator {
         files: StoreFiles,
         config: &TabixConfig,
     ) -> Result<Self, PluginError> {
-        let index = Self::load_index(&files.index, &vpd_path.with_extension("vpdi"))?;
+        let index = Self::load_index(&files.index, &vpd_path.with_extension("vpdi"), false)?;
         let layout = Layout::of(config)?;
         if index.layout != layout {
             return Err(PluginError::Init(format!(
@@ -547,45 +917,18 @@ impl BinaryAnnotator {
             )));
         }
 
-        let mmap = files.data;
         let table = &config.file_path;
-        let data_binding = Binding {
-            broken: "store data differs from its index",
-            file: format!("the data file {}", vpd_path.display()),
-            recorder: "its index records",
-        };
-        let source_binding = Binding {
-            broken: "store source differs",
-            file: format!("the table {}", table.display()),
-            recorder: "its store's index records",
-        };
-        let unreadable = |e: io::Error| {
-            PluginError::Init(format!(
-                "store source cannot be read: the table {}: {e}",
-                table.display()
-            ))
-        };
-        index.data.same_length(mmap.len() as u64, &data_binding)?;
-        let table_length = std::fs::metadata(table).map_err(unreadable)?.len();
-        index.source.same_length(table_length, &source_binding)?;
-        let data_digest = HashingReader::new(&mmap[..])
-            .digest_to_end()
-            .map_err(read_err)?;
-        index.data.same_digest(&data_digest, &data_binding)?;
-        let found = ContentIdentity::of_file(table).map_err(unreadable)?;
-        index.source.same_length(found.length, &source_binding)?;
-        index.source.same_digest(&found.sha256, &source_binding)?;
+        index.check_sampled(vpd_path, &files.data, table)?;
+        if index.version == UNSAMPLED_INDEX_VERSION {
+            index.check_whole(vpd_path, &files.data_file, table)?;
+        }
 
-        let (column_names, _header_end) = Self::parse_data_header(&mmap)?;
+        let (column_names, _header_end) = Self::parse_data_header(&files.data)?;
         let column_names = Arc::new(column_names);
 
-        let data = mmap.as_ptr();
-        let data_len = mmap.len();
-
         Ok(Self {
-            _mmap: mmap,
-            data,
-            data_len,
+            data: files.data,
+            index_bytes: files.index,
             index,
             column_names,
             assembly: None,
@@ -624,19 +967,20 @@ impl BinaryAnnotator {
     /// a refusal: the magic, then the version, then the digest the index ends
     /// with, held to the bytes before it, and only then the counts and the
     /// entries, which lie before that digest.
-    fn load_index(bytes: &[u8], index_path: &Path) -> Result<VpdIndex, PluginError> {
+    fn load_index(bytes: &[u8], index_path: &Path, whole: bool) -> Result<VpdIndex, PluginError> {
         let mut cursor = io::Cursor::new(bytes);
 
         let mut magic = [0u8; 4];
         cursor.read_exact(&mut magic).map_err(read_err)?;
         index_magic(&magic)?;
-        index_version(read_u32(&mut cursor)?)?;
+        let version = read_u32(&mut cursor)?;
+        index_version(version)?;
 
-        let mut cursor = io::Cursor::new(index_body(bytes, index_path)?);
+        let mut cursor = io::Cursor::new(index_body(bytes, index_path, version, whole)?);
         cursor.set_position(4 + 4);
         let layout = Layout::read_from(&mut cursor)?;
-        let source = ContentIdentity::read_from(&mut cursor)?;
-        let data = ContentIdentity::read_from(&mut cursor)?;
+        let source = ContentIdentity::read_from(&mut cursor, version)?;
+        let data = ContentIdentity::read_from(&mut cursor, version)?;
 
         // Each count is checked against the bytes left before the digest,
         // before anything is allocated for it: a chromosome entry is at least
@@ -672,37 +1016,38 @@ impl BinaryAnnotator {
                 ))
             })?;
 
-            let mut positions: Vec<PosIndexEntry> = Vec::with_capacity(pos_count);
-            for _ in 0..pos_count {
+            let entries_at = cursor.position() as usize;
+            let mut previous: Option<u64> = None;
+            // An open of a version 6 index trusts its fingerprint for the
+            // order the writer checked; `verify` and version 5 walk it.
+            let walked = if whole || version == UNSAMPLED_INDEX_VERSION {
+                pos_count
+            } else {
+                cursor.set_position((entries_at + pos_count * POSITION_ENTRY_BYTES) as u64);
+                0
+            };
+            for _ in 0..walked {
                 let position = read_u64(&mut cursor)?;
-                let data_offset = read_u64(&mut cursor)?;
-                let record_count = read_u32(&mut cursor)?;
+                cursor.set_position(cursor.position() + (POSITION_ENTRY_BYTES - 8) as u64);
                 // A query finds a chromosome's entries by binary search.
-                if let Some(previous) = positions.last().map(|entry| entry.position) {
-                    if position <= previous {
-                        return Err(PluginError::Init(format!(
-                            "index positions of chromosome {name:.32} do not ascend: {position} \
-                             follows {previous}; {RECONVERT}"
-                        )));
-                    }
+                if let Some(previous) = previous.filter(|&previous| position <= previous) {
+                    return Err(unordered(&name, position, previous));
                 }
-                positions.push(PosIndexEntry {
-                    position,
-                    data_offset,
-                    record_count,
-                });
+                previous = Some(position);
             }
 
             chromosomes.insert(
                 name,
                 ChrIndex {
-                    positions,
+                    entries_at,
+                    count: pos_count,
                     longest_span,
                 },
             );
         }
 
         Ok(VpdIndex {
+            version,
             layout,
             source,
             data,
@@ -765,7 +1110,7 @@ impl BinaryAnnotator {
         offset: u64,
         reaches: u64,
     ) -> Result<(Option<TabixRecord>, usize), PluginError> {
-        let data = unsafe { std::slice::from_raw_parts(self.data, self.data_len) };
+        let data = &self.data[..];
         let offset = match usize::try_from(offset) {
             Ok(offset) if offset.checked_add(18).is_some_and(|end| end <= data.len()) => offset,
             _ => return Err(PluginError::Run("record offset out of bounds".into())),
@@ -785,12 +1130,12 @@ impl BinaryAnnotator {
         let wanted = end_position >= reaches;
         let mut columns = Vec::with_capacity(if wanted { field_count } else { 0 });
         for _ in 0..field_count {
-            if pos + 2 > self.data_len {
+            if pos + 2 > data.len() {
                 return Err(PluginError::Run("truncated field in record".into()));
             }
             let value_len = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
             pos += 2;
-            if pos + value_len > self.data_len {
+            if pos + value_len > data.len() {
                 return Err(PluginError::Run("truncated field value".into()));
             }
             if wanted {
@@ -882,19 +1227,25 @@ impl BinaryAnnotator {
         end: u64,
         limit: usize,
     ) -> Result<Vec<TabixRecord>, PluginError> {
-        let positions = &chr_index.positions;
-        if positions.is_empty() {
-            return Ok(Vec::new());
-        }
-
+        let entries = &self.index_bytes[chr_index.entries_at..]
+            [..chr_index.count * POSITION_ENTRY_BYTES]
+            .as_chunks::<POSITION_ENTRY_BYTES>()
+            .0;
+        let position =
+            |entry: &[u8; POSITION_ENTRY_BYTES]| u64::from_le_bytes(entry[..8].try_into().unwrap());
         let reach = start.saturating_sub(chr_index.longest_span);
-        let lo = positions.partition_point(|e| e.position < reach);
-        let hi = positions.partition_point(|e| e.position <= end);
+        let lo = entries.partition_point(|entry| position(entry) < reach);
+        // Entries out of order, which only `verify` refuses, can place `hi`
+        // below `lo`; the slice stays in bounds, the rows found are its own.
+        let hi = entries
+            .partition_point(|entry| position(entry) <= end)
+            .max(lo);
 
         let mut records = Vec::new();
-        for entry in &positions[lo..hi] {
-            let mut offset = entry.data_offset;
-            for _ in 0..entry.record_count {
+        for entry in &entries[lo..hi] {
+            let mut offset = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+            let record_count = u32::from_le_bytes(entry[16..].try_into().unwrap());
+            for _ in 0..record_count {
                 let (record, next_offset) = self.read_record_at(offset, start)?;
                 offset = next_offset as u64;
                 if let Some(mut record) = record {
@@ -1619,7 +1970,7 @@ impl BinaryStoreStream {
             ))
         })?;
 
-        let mut idx_writer = BufWriter::new(HashingWriter::new(&self.scratch.index));
+        let mut idx_writer = BufWriter::new(ChunkedSha256::new(&self.scratch.index));
         idx_writer.write_all(VPDI_MAGIC).map_err(write_err)?;
         idx_writer
             .write_all(&INDEX_FORMAT_VERSION.to_le_bytes())
@@ -1691,7 +2042,12 @@ impl BinaryStoreStream {
             .into_inner()
             .map_err(|e| write_err(e.into_error()))?;
         let (mut index_file, digest) = hashed.finish();
-        index_file.write_all(&digest).map_err(write_err)?;
+        let body_length = index_file.stream_position().map_err(write_err)?;
+        let sampled = sampled_digest(index_file, body_length).map_err(write_err)?;
+        index_file.seek(io::SeekFrom::End(0)).map_err(write_err)?;
+        for field in [&digest[..], &body_length.to_le_bytes(), &sampled] {
+            index_file.write_all(field).map_err(write_err)?;
+        }
         let index_size = self.scratch.index.metadata().map(|m| m.len()).unwrap_or(0);
 
         // A numbered scratch file is another conversion's to remove once the
@@ -2274,31 +2630,191 @@ fn merge_intervals(intervals: &[(u64, u64)]) -> Vec<(u64, u64)> {
     merged
 }
 
-/// The bytes of an index before the digest it ends with, once they hash to
-/// that digest; the refusal names `index_path` otherwise.
-fn index_body<'a>(bytes: &'a [u8], index_path: &Path) -> Result<&'a [u8], PluginError> {
-    let refusal = |difference: std::fmt::Arguments| {
-        PluginError::Init(format!(
-            "store index differs from its own digest: the index file {} {difference}; {RECONVERT}",
-            index_path.display()
-        ))
-    };
+/// The bytes of an index before the trailer it ends with, once they match it:
+/// in a version 6 index their count and sampled digest, and their SHA256 too
+/// where `whole` asks or the index is of version 5, which ends with that
+/// digest alone. The refusal names `index_path` otherwise.
+fn index_body<'a>(
+    bytes: &'a [u8],
+    index_path: &Path,
+    version: u32,
+    whole: bool,
+) -> Result<&'a [u8], PluginError> {
+    let refusal = |difference: std::fmt::Arguments| index_refusal(index_path, difference);
     let Some((body, recorded)) = bytes.split_last_chunk::<INDEX_DIGEST_BYTES>() else {
         return Err(refusal(format_args!(
             "holds {} bytes, fewer than the {INDEX_DIGEST_BYTES} of the digest it ends with",
             bytes.len()
         )));
     };
-    let found = HashingReader::new(body).digest_to_end().map_err(read_err)?;
+    let (body, recorded) = if version == UNSAMPLED_INDEX_VERSION {
+        (body, recorded)
+    } else {
+        let Some((body, trailer)) = bytes.split_last_chunk::<INDEX_TRAILER_BYTES>() else {
+            return Err(refusal(format_args!(
+                "holds {} bytes, fewer than the {INDEX_TRAILER_BYTES} of the trailer it ends with",
+                bytes.len()
+            )));
+        };
+        let (recorded, rest) = trailer.split_first_chunk::<INDEX_DIGEST_BYTES>().unwrap();
+        let (length, sampled) = rest.split_first_chunk::<8>().unwrap();
+        let sampled: &Digest = sampled.try_into().unwrap();
+        let length = u64::from_le_bytes(*length);
+        if length != body.len() as u64 {
+            return Err(refusal(format_args!(
+                "holds {} bytes before its trailer, which records {length}",
+                body.len()
+            )));
+        }
+        let found = sampled_digest(io::Cursor::new(body), length).map_err(read_err)?;
+        if found != *sampled {
+            return Err(refusal(format_args!(
+                "has SHA256 {} over its first and last MiB, which its trailer records {}",
+                hex(&found),
+                hex(sampled)
+            )));
+        }
+        if !whole {
+            return Ok(body);
+        }
+        (body, recorded)
+    };
+    let found = whole_digest(version, body);
     if found != *recorded {
-        return Err(refusal(format_args!(
-            "has SHA256 {} before its last {INDEX_DIGEST_BYTES} bytes, which record {}",
-            hex(&found),
-            hex(recorded)
-        )));
+        return Err(digest_refusal(
+            index_path,
+            &found,
+            bytes.len() - body.len(),
+            recorded,
+        ));
     }
     Ok(body)
 }
+
+/// The refusal of the index at `index_path` for `difference` from its own
+/// trailer.
+fn index_refusal(index_path: &Path, difference: std::fmt::Arguments) -> PluginError {
+    PluginError::Init(format!(
+        "store index differs from its own digest: the index file {} {difference}; {RECONVERT}",
+        index_path.display()
+    ))
+}
+
+/// The refusal of an index whose bytes before its last `trailer` bytes have
+/// the digest `found` where those bytes record `recorded`.
+fn digest_refusal(
+    index_path: &Path,
+    found: &Digest,
+    trailer: usize,
+    recorded: &Digest,
+) -> PluginError {
+    index_refusal(
+        index_path,
+        format_args!(
+            "has SHA256 {} before its last {trailer} bytes, which record {}",
+            hex(found),
+            hex(recorded)
+        ),
+    )
+}
+
+/// The refusal of an index whose positions of chromosome `name` hold
+/// `position` after `previous`.
+fn unordered(name: &str, position: u64, previous: u64) -> PluginError {
+    PluginError::Init(format!(
+        "index positions of chromosome {name:.32} do not ascend: {position} follows \
+         {previous}; {RECONVERT}"
+    ))
+}
+
+/// `verify`'s whole check of a version 6 index, `mapped` the bytes an open
+/// checked by their trailer, read once in order through `file`, the handle
+/// they were mapped from, so its pages stay out of the process's mapping:
+/// the bytes before the trailer are refused unless they have the chunked
+/// SHA256 it records, and otherwise the first position found below or at
+/// the one before it in its chromosome is returned, as the refusal
+/// `load_index` words for it. A table the walk cannot read is left to
+/// `load_index`, which refuses it.
+fn check_index_whole(
+    mapped: &[u8],
+    file: &File,
+    index_path: &Path,
+) -> Result<Option<PluginError>, PluginError> {
+    let body_length = mapped.len().saturating_sub(INDEX_TRAILER_BYTES);
+    let recorded: Digest = mapped[body_length..]
+        .first_chunk::<INDEX_DIGEST_BYTES>()
+        .copied()
+        .unwrap_or_default();
+    (&*file).seek(io::SeekFrom::Start(0)).map_err(read_err)?;
+    let mut read = Hashed {
+        inner: BufReader::with_capacity(READ_BYTES, file).take(body_length as u64),
+        hashed: ChunkedSha256::new(io::sink()),
+    };
+    let first_unordered = unordered_entry(&mut read).unwrap_or(None);
+    io::copy(&mut read, &mut io::sink()).map_err(read_err)?;
+    let found = read.hashed.finish().1;
+    if found != recorded {
+        return Err(digest_refusal(
+            index_path,
+            &found,
+            INDEX_TRAILER_BYTES,
+            &recorded,
+        ));
+    }
+    Ok(first_unordered.map(|(name, position, previous)| unordered(&name, position, previous)))
+}
+
+/// The first position of a version 6 index's chromosome table read from
+/// `read` that lies at or below the one before it, with its chromosome and
+/// that one.
+fn unordered_entry(read: &mut impl IoRead) -> io::Result<Option<(String, u64, u64)>> {
+    let mut head = [0u8; 4 + 4 + Layout::BYTES + 2 * (32 + 8 + 32) + 4];
+    read.read_exact(&mut head)?;
+    let chromosomes = u32::from_le_bytes(head[head.len() - 4..].try_into().unwrap_or_default());
+    let mut entries = vec![0u8; ENTRIES_READ * POSITION_ENTRY_BYTES];
+    for _ in 0..chromosomes {
+        let mut length = [0u8; 2];
+        read.read_exact(&mut length)?;
+        let mut name = vec![0u8; usize::from(u16::from_le_bytes(length))];
+        read.read_exact(&mut name)?;
+        let mut counts = [0u8; 16];
+        read.read_exact(&mut counts)?;
+        let mut left = u64::from_le_bytes(counts[8..].try_into().unwrap_or_default());
+        let mut previous: Option<u64> = None;
+        while left > 0 {
+            let taken = left.min(ENTRIES_READ as u64);
+            let batch = &mut entries[..taken as usize * POSITION_ENTRY_BYTES];
+            read.read_exact(batch)?;
+            for entry in batch.chunks_exact(POSITION_ENTRY_BYTES) {
+                let position = u64::from_le_bytes(entry[..8].try_into().unwrap_or_default());
+                if let Some(previous) = previous.filter(|&previous| position <= previous) {
+                    let name = String::from_utf8_lossy(&name).into_owned();
+                    return Ok(Some((name, position, previous)));
+                }
+                previous = Some(position);
+            }
+            left -= taken;
+        }
+    }
+    Ok(None)
+}
+
+/// A reader taking the chunked SHA256 of every byte it reads.
+struct Hashed<R> {
+    inner: R,
+    hashed: ChunkedSha256<io::Sink>,
+}
+
+impl<R: IoRead> IoRead for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.hashed.write_all(&buf[..read])?;
+        Ok(read)
+    }
+}
+
+/// The position entries one read of [`check_index_whole`] takes.
+const ENTRIES_READ: usize = READ_BYTES / POSITION_ENTRY_BYTES;
 
 /// `count` of `unit`s as the `u16` a store's length or count field records, or
 /// the refusal naming `what` with the count.
@@ -2354,10 +2870,11 @@ fn index_magic(magic: &[u8]) -> Result<(), PluginError> {
     }
 }
 
-/// Refuses an index of any version but the current one, an earlier version
-/// as a later one, naming the conversion that writes the current one.
+/// Refuses an index of any version but the current one and
+/// [`UNSAMPLED_INDEX_VERSION`], an earlier version as a later one, naming the
+/// conversion that writes the current one.
 fn index_version(version: u32) -> Result<(), PluginError> {
-    if version == INDEX_FORMAT_VERSION {
+    if version == INDEX_FORMAT_VERSION || version == UNSAMPLED_INDEX_VERSION {
         Ok(())
     } else {
         Err(PluginError::Init(format!(
@@ -2394,15 +2911,39 @@ mod tests {
     /// the layout's four columns and 0-based flag.
     const IDENTITY_AT: usize = 4 + 4 + 4 * 2 + 1;
     /// The bytes of one identity: a SHA256 digest and a length.
-    const IDENTITY_BYTES: usize = 32 + 8;
-    /// The bytes of the SHA256 digest an index ends with.
-    const DIGEST_BYTES: usize = INDEX_DIGEST_BYTES;
+    const IDENTITY_BYTES: usize = 32 + 8 + 32;
+    /// The bytes of the trailer an index ends with.
+    const DIGEST_BYTES: usize = INDEX_TRAILER_BYTES;
 
-    /// `body` followed by the SHA256 of its bytes, as the writer ends an
-    /// index.
+    /// `body` followed by the trailer the writer ends an index with: the
+    /// chunked SHA256 of its bytes, their count and their sampled digest.
     fn sealed(body: &[u8]) -> Vec<u8> {
-        let digest = HashingReader::new(body).digest_to_end().unwrap();
-        [body, &digest[..]].concat()
+        let digest = chunked_sha256(body);
+        let length = body.len() as u64;
+        let sampled = sampled_digest(io::Cursor::new(body), length).unwrap();
+        [body, &digest[..], &length.to_le_bytes(), &sampled[..]].concat()
+    }
+
+    /// `ContentIdentity::new` builds the identity a version 5 index records,
+    /// whose sampled digest is zero, and `ContentIdentity::with_sampled`
+    /// keeps the sampled digest it is given.
+    #[test]
+    fn the_two_identity_constructors_differ_in_the_sampled_digest_alone() {
+        let (sha256, sampled) = ([7u8; 32], [9u8; 32]);
+        let unsampled = ContentIdentity::new(sha256, 42);
+        assert_eq!(
+            (unsampled.sha256, unsampled.length, unsampled.sampled),
+            (sha256, 42, [0u8; 32])
+        );
+        let with_sample = ContentIdentity::with_sampled(sha256, 42, sampled);
+        assert_eq!(
+            (with_sample.sha256, with_sample.length, with_sample.sampled),
+            (sha256, 42, sampled)
+        );
+        assert_eq!(
+            unsampled,
+            ContentIdentity::with_sampled(sha256, 42, [0; 32])
+        );
     }
 
     /// `index` with the digest it ends with replaced by the SHA256 of the
@@ -2449,6 +2990,69 @@ mod tests {
             },
             source,
         )
+    }
+
+    /// The chunked SHA256 by its definition, computed one chunk after
+    /// another: the SHA256 of the prefix, the chunk size and each chunk's
+    /// SHA256 in order.
+    fn serial_chunked(bytes: &[u8], chunk_bytes: usize) -> Digest {
+        let sha = |bytes: &[u8]| HashingReader::new(bytes).digest_to_end().unwrap();
+        let mut root = CHUNKED_PREFIX.to_vec();
+        root.extend_from_slice(&(chunk_bytes as u64).to_le_bytes());
+        for chunk in bytes.chunks(chunk_bytes) {
+            root.extend_from_slice(&sha(chunk));
+        }
+        sha(&root)
+    }
+
+    /// A chunked SHA256 equals its serial definition at every chunk
+    /// boundary: no byte, one byte, exactly one chunk, one byte over it and
+    /// several chunks, whether taken of bytes in memory or written in pieces
+    /// that straddle the chunks. It is not the bytes' SHA256, and a change in
+    /// a middle chunk changes it.
+    #[test]
+    fn a_chunked_sha256_equals_its_serial_definition_at_every_chunk_boundary() {
+        const CHUNK: usize = 64;
+        let bytes: Vec<u8> = (0..10 * CHUNK + 7).map(|i| (i * 31 % 251) as u8).collect();
+        for length in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK, 10 * CHUNK + 7] {
+            let bytes = &bytes[..length];
+            let expected = serial_chunked(bytes, CHUNK);
+            assert_eq!(chunked_sha256_in(bytes, CHUNK), expected, "{length} bytes");
+            for piece in [1, 5, CHUNK, 3 * CHUNK + 2] {
+                let mut written = ChunkedSha256::with_chunks(Vec::new(), CHUNK);
+                for part in bytes.chunks(piece) {
+                    written.write_all(part).unwrap();
+                }
+                let (inner, digest) = written.finish();
+                assert_eq!(inner, bytes, "{length} bytes in pieces of {piece}");
+                assert_eq!(digest, expected, "{length} bytes in pieces of {piece}");
+            }
+            let plain = HashingReader::new(bytes).digest_to_end().unwrap();
+            assert_ne!(expected, plain, "{length} bytes");
+        }
+        let mut changed = bytes.clone();
+        changed[5 * CHUNK + 3] ^= 1;
+        assert_ne!(
+            chunked_sha256_in(&changed, CHUNK),
+            chunked_sha256_in(&bytes, CHUNK)
+        );
+        // A writer on the only thread of a pool hashes there, where waiting
+        // for a job of that pool would never end.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let on_pool = pool.install(|| {
+            let mut written = ChunkedSha256::with_chunks(io::sink(), CHUNK);
+            written.write_all(&bytes).unwrap();
+            written.finish().1
+        });
+        assert_eq!(on_pool, serial_chunked(&bytes, CHUNK));
+        // The store's own chunks: no byte and one byte, which lie in no chunk
+        // and in one chunk shorter than the rest.
+        for bytes in [&b""[..], &b"x"[..]] {
+            assert_eq!(chunked_sha256(bytes), serial_chunked(bytes, CHUNK_BYTES));
+        }
     }
 
     #[test]
@@ -2648,7 +3252,7 @@ mod tests {
             };
             assert!(
                 error.contains(&format!(
-                    "unsupported index version: {earlier} (expected 5); convert the table again"
+                    "unsupported index version: {earlier} (expected 6); convert the table again"
                 )),
                 "{error}"
             );
@@ -2694,11 +3298,11 @@ mod tests {
         for (bytes, refusal) in [
             (
                 of_version(4),
-                format!("unsupported index version: 4 (expected 5); {RECONVERT_ALL}"),
+                format!("unsupported index version: 4 (expected 6); {RECONVERT_ALL}"),
             ),
             (
-                of_version(6),
-                format!("unsupported index version: 6 (expected 5); {RECONVERT_ALL}"),
+                of_version(7),
+                format!("unsupported index version: 7 (expected 6); {RECONVERT_ALL}"),
             ),
             (
                 another_magic,
@@ -3282,11 +3886,12 @@ mod tests {
         assert_eq!(entries(dir.path()), ["live.table", "live.vpd", "live.vpdi"]);
     }
 
-    /// The index binds the store to its table and to its data by content, and
-    /// each refusal names which binding broke, the file, what was found and
-    /// what the index records: a table of another length, a table of the same
-    /// length and other bytes, a table that is gone, a data file of another
-    /// length, and a data file of the same length and other bytes.
+    /// The index binds the store to its table and to its data, and each
+    /// refusal names which binding broke, the file, what was found and what
+    /// the index records. Every open, and `verify`, refuses a table of
+    /// another length, a table that is gone, a data file of another length,
+    /// and a table or a data file of the same length whose first or last MiB
+    /// differs.
     #[test]
     fn a_store_whose_table_or_data_differs_from_its_index_is_refused_naming_which() {
         let dir = tempfile::tempdir().unwrap();
@@ -3301,9 +3906,16 @@ mod tests {
             Ok(_) => "the store opened".to_string(),
         };
         let table = config.file_path.clone();
+        let verified = || match BinaryAnnotator::verify(&vpd_path, &table) {
+            Err(error) => error.to_string(),
+            Ok(()) => "the store verified".to_string(),
+        };
         let table_bytes = std::fs::read(&table).unwrap();
         let data_bytes = std::fs::read(&vpd_path).unwrap();
-        let digest = |bytes: &[u8]| hex(&HashingReader::new(bytes).digest_to_end().unwrap());
+        let digest = |bytes: &[u8]| hex(&chunked_sha256(bytes));
+        let sample = |bytes: &[u8]| {
+            hex(&sampled_digest(io::Cursor::new(bytes), bytes.len() as u64).unwrap())
+        };
         let store = BinaryAnnotator::open(&vpd_path, &config).unwrap();
         assert_eq!(store.source(), &source);
         assert_eq!(store.source().sha256_hex(), digest(&table_bytes));
@@ -3324,19 +3936,22 @@ mod tests {
             )
         );
 
+        assert_eq!(verified(), refusal());
+
+        // A change of the same length inside the sampled bytes is refused
+        // by every open.
         let mut altered = table_bytes.clone();
         altered[0] ^= 1;
         std::fs::write(&table, &altered).unwrap();
-        assert_eq!(
-            refusal(),
-            format!(
-                "plugin initialization failed: store source differs: the table {} has SHA256 {} \
-                 and its store's index records {}; {RECONVERT}",
-                table.display(),
-                digest(&altered),
-                digest(&table_bytes)
-            )
+        let in_window = format!(
+            "plugin initialization failed: store source differs: the table {} has SHA256 {} \
+             over its first and last MiB and its store's index records {}; {RECONVERT}",
+            table.display(),
+            sample(&altered),
+            sample(&table_bytes)
         );
+        assert_eq!(refusal(), in_window);
+        assert_eq!(verified(), in_window);
 
         std::fs::remove_file(&table).unwrap();
         let gone = refusal();
@@ -3349,6 +3964,7 @@ mod tests {
         );
         std::fs::write(&table, &table_bytes).unwrap();
         assert!(BinaryAnnotator::open(&vpd_path, &config).is_ok());
+        assert_eq!(verified(), "the store verified");
 
         let mut longer = data_bytes.clone();
         longer.push(0);
@@ -3364,23 +3980,165 @@ mod tests {
             )
         );
 
+        assert_eq!(verified(), refusal());
+
         let mut altered = data_bytes.clone();
         *altered.last_mut().unwrap() ^= 1;
         std::fs::write(&vpd_path, &altered).unwrap();
-        assert_eq!(
-            refusal(),
-            format!(
-                "plugin initialization failed: store data differs from its index: the data file \
-                 {} has SHA256 {} and its index records {}; {RECONVERT}",
-                vpd_path.display(),
-                digest(&altered),
-                digest(&data_bytes)
-            )
+        let in_window = format!(
+            "plugin initialization failed: store data differs from its index: the data file \
+             {} has SHA256 {} over its first and last MiB and its index records {}; {RECONVERT}",
+            vpd_path.display(),
+            sample(&altered),
+            sample(&data_bytes)
+        );
+        assert_eq!(refusal(), in_window);
+        assert_eq!(verified(), in_window);
+    }
+
+    /// The sampled digest reads a file's first and last MiB alone: a table of
+    /// three MiB changed at the same length between them opens, as the
+    /// module documentation states, and `verify`, which reads the whole
+    /// table, refuses it by its SHA256. A version 5 index, which records no
+    /// sampled digest, is held to that SHA256 by every open.
+    #[test]
+    fn a_same_length_change_between_the_sampled_bytes_is_refused_by_verify_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let vpd_path = dir.path().join("large.vpd");
+        let table = vpd_path.with_extension("table");
+        let bytes: Vec<u8> = (0..3 * SAMPLE_BYTES)
+            .map(|i| b'a' + (i % 26) as u8)
+            .collect();
+        std::fs::write(&table, &bytes).unwrap();
+        let source = ContentIdentity::of_file(&table).unwrap();
+        let config = TabixConfig {
+            file_path: table.clone(),
+            ..TabixConfig::default()
+        };
+        let (column_names, records) = one_row(200, "LARGE");
+        BinaryStoreWriter::new(vpd_path.clone())
+            .write(&column_names, &records, &config, &source)
+            .unwrap();
+
+        let mut middle = bytes.clone();
+        middle[(SAMPLE_BYTES + SAMPLE_BYTES / 2) as usize] ^= 1;
+        std::fs::write(&table, &middle).unwrap();
+        assert!(BinaryAnnotator::open(&vpd_path, &config).is_ok());
+        let refused = BinaryAnnotator::verify(&vpd_path, &table)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.starts_with(&format!(
+                "plugin initialization failed: store source differs: the table {} has SHA256 ",
+                table.display()
+            )) && !refused.contains("first and last MiB"),
+            "{refused}"
+        );
+
+        let mut last = bytes.clone();
+        *last.last_mut().unwrap() ^= 1;
+        std::fs::write(&table, &last).unwrap();
+        assert!(BinaryAnnotator::open(&vpd_path, &config).is_err());
+
+        // The same index as version 5 writes it, without the two sampled
+        // digests and with the plain SHA256 of each file, is held to the
+        // whole table's SHA256 on every open, and `verify` holds it to the
+        // plain SHA256 of both files.
+        let vpdi_path = vpd_path.with_extension("vpdi");
+        let index = std::fs::read(&vpdi_path).unwrap();
+        let body = &index[..index.len() - DIGEST_BYTES];
+        let mut v5 = body[..IDENTITY_AT].to_vec();
+        v5[4..8].copy_from_slice(&5u32.to_le_bytes());
+        for file in [&bytes, &std::fs::read(&vpd_path).unwrap()] {
+            v5.extend_from_slice(&HashingReader::new(&file[..]).digest_to_end().unwrap());
+            v5.extend_from_slice(&(file.len() as u64).to_le_bytes());
+        }
+        v5.extend_from_slice(&body[IDENTITY_AT + 2 * IDENTITY_BYTES..]);
+        let v5_digest = HashingReader::new(&v5[..]).digest_to_end().unwrap();
+        std::fs::write(&vpdi_path, [&v5[..], &v5_digest[..]].concat()).unwrap();
+        std::fs::write(&table, &bytes).unwrap();
+        let store = BinaryAnnotator::open(&vpd_path, &config).unwrap();
+        assert_eq!(store.query("21", 200, 200).unwrap().len(), 1);
+        BinaryAnnotator::verify(&vpd_path, &table).unwrap();
+        std::fs::write(&table, &middle).unwrap();
+        let refused = BinaryAnnotator::open(&vpd_path, &config)
+            .err()
+            .map_or_else(|| "the store opened".to_string(), |e| e.to_string());
+        assert!(
+            refused.contains("store source differs: the table")
+                && !refused.contains("first and last MiB"),
+            "{refused}"
         );
     }
 
+    /// An index of more than two MiB is held at open to its length and the
+    /// digest of its first and last MiB: a byte altered in either is refused
+    /// by every open, and one altered between them opens and is refused by
+    /// `verify` alone, which holds the whole index to its SHA256.
+    #[test]
+    fn an_index_is_held_to_its_sampled_bytes_at_open_and_to_its_whole_digest_by_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let vpd_path = dir.path().join("wide.vpd");
+        let vpdi_path = vpd_path.with_extension("vpdi");
+        let (config, source) = with_source(&vpd_path, TabixConfig::default());
+        let column_names: Vec<String> = ["chr", "pos", "score"].map(String::from).to_vec();
+        let records: Vec<TabixRecord> = (1..=150_000u64)
+            .map(|position| TabixRecord {
+                chr: "21".to_string(),
+                start: position,
+                end: position,
+                columns: vec!["21".into(), position.to_string(), "1".into()],
+                header: Some(Arc::new(column_names.clone())),
+            })
+            .collect();
+        BinaryStoreWriter::new(vpd_path.clone())
+            .write(
+                &column_names,
+                &[("21".to_string(), records)],
+                &config,
+                &source,
+            )
+            .unwrap();
+        let index = std::fs::read(&vpdi_path).unwrap();
+        assert!(index.len() as u64 > 2 * SAMPLE_BYTES);
+        let opened = |patched: &[u8]| {
+            std::fs::write(&vpdi_path, patched).unwrap();
+            BinaryAnnotator::open(&vpd_path, &config)
+                .err()
+                .map_or_else(|| "the store opened".to_string(), |e| e.to_string())
+        };
+        let verified = || match BinaryAnnotator::verify(&vpd_path, &config.file_path) {
+            Err(error) => error.to_string(),
+            Ok(()) => "the store verified".to_string(),
+        };
+        let by_its_digest = format!(
+            "plugin initialization failed: store index differs from its own digest: the index \
+             file {} ",
+            vpdi_path.display()
+        );
+        // A data offset's byte inside each sampled MiB, and one between them.
+        let entry_byte = |near: usize| {
+            let first_entry = IDENTITY_AT + 2 * IDENTITY_BYTES + 4 + 2 + 2 + 8 + 8;
+            first_entry + (near - first_entry) / 20 * 20 + 8
+        };
+        for at in [entry_byte(1000), entry_byte(index.len() - 1000)] {
+            let mut patched = index.clone();
+            patched[at] ^= 1;
+            let refused = opened(&patched);
+            assert!(refused.starts_with(&by_its_digest), "byte {at}: {refused}");
+        }
+        let mut middle = index.clone();
+        middle[entry_byte(index.len() / 2)] ^= 1;
+        assert_eq!(opened(&middle), "the store opened");
+        let refused = verified();
+        assert!(refused.starts_with(&by_its_digest), "{refused}");
+        assert_eq!(opened(&index), "the store opened");
+        assert_eq!(verified(), "the store verified");
+    }
+
     /// The identity lies in the index after the layout, and a byte altered in
-    /// any of its four fields refuses the store by the field's binding: the
+    /// any of its four fields fails `verify` by the field's binding, and an
+    /// open by the two lengths alone: the
     /// table's digest and length as a source that differs, the data file's as
     /// data that differs from its index. An index cut short inside the
     /// identity is refused as unreadable. Each altered index is sealed again,
@@ -3403,9 +4161,10 @@ mod tests {
         );
         let refusal = |patched: &[u8]| {
             std::fs::write(&vpdi_path, patched).unwrap();
-            match BinaryAnnotator::open(&vpd_path, &config) {
-                Err(error) => error.to_string(),
-                Ok(_) => "the store opened".to_string(),
+            let opened = BinaryAnnotator::open(&vpd_path, &config).map(|_| ());
+            match BinaryAnnotator::verify(&vpd_path, &config.file_path) {
+                Err(error) => (opened.is_ok(), error.to_string()),
+                Ok(()) => (opened.is_ok(), "the store verified".to_string()),
             }
         };
         let refusal_past_the_digest = |patched: &[u8]| refusal(&resealed(patched));
@@ -3433,18 +4192,24 @@ mod tests {
         ] {
             let mut patched = index.clone();
             patched[at] ^= 1;
-            let refused = refusal_past_the_digest(&patched);
+            let (opened, refused) = refusal_past_the_digest(&patched);
             assert!(
                 refused.starts_with(&format!("plugin initialization failed: {broken}"))
                     && refused.ends_with(RECONVERT),
                 "{field}: {refused}"
             );
+            // An open checks the lengths alone.
+            assert_eq!(opened, field.ends_with("digest"), "{field}");
         }
         assert_eq!(
             refusal(&sealed(&index[..IDENTITY_AT + IDENTITY_BYTES + 3])),
-            "plugin initialization failed: failed to read binary store: failed to fill whole buffer"
+            (
+                false,
+                "plugin initialization failed: failed to read binary store: failed to fill whole buffer"
+                    .to_string()
+            )
         );
-        assert_eq!(refusal(&index), "the store opened");
+        assert_eq!(refusal(&index), (true, "the store verified".to_string()));
     }
 
     /// A store is checked on the bytes it answers from: the index's bytes and
@@ -3814,7 +4579,7 @@ mod tests {
     /// bytes are built by hand and sealed, and the same bytes holding one
     /// entry in order open.
     #[test]
-    fn an_index_naming_a_chromosome_twice_or_out_of_order_is_refused() {
+    fn an_index_naming_a_chromosome_twice_or_out_of_order_is_refused_by_its_check() {
         let dir = tempfile::tempdir().unwrap();
         let vpd_path = dir.path().join("table.vpd");
         let vpdi_path = dir.path().join("table.vpdi");
@@ -3867,18 +4632,75 @@ mod tests {
             ]),
             format!("plugin initialization failed: index names chromosome 21 twice; {RECONVERT}")
         );
+        // An open of a version 6 index trusts its fingerprint and does not
+        // walk the entries, so a disordered one opens and answers without a
+        // panic, whatever rows it finds; `verify` walks them and refuses it.
         for (positions, follows) in [
             (&[200u64, 100][..], "100 follows 200"),
             (&[100, 200, 200], "200 follows 200"),
+            (&[300, 200, 100], "200 follows 300"),
         ] {
+            let opened = opened(&[chromosome("21", positions)]);
+            assert!(opened.starts_with("opened, "), "{positions:?}: {opened}");
+            let store = BinaryAnnotator::open(&vpd_path, &config).unwrap();
+            for (start, end) in [(1, 1000), (150, 150), (250, 90), (0, u64::MAX)] {
+                let _ = store.query("21", start, end);
+            }
             assert_eq!(
-                opened(&[chromosome("21", positions)]),
-                format!(
+                BinaryAnnotator::verify(&vpd_path, &config.file_path)
+                    .err()
+                    .map(|e| e.to_string()),
+                Some(format!(
                     "plugin initialization failed: index positions of chromosome 21 do not \
                      ascend: {follows}; {RECONVERT}"
-                )
+                ))
+            );
+            // An index whose digest is wrong as well is refused by its digest,
+            // which `verify` holds it to before its order.
+            let mut index = std::fs::read(&vpdi_path).unwrap();
+            let digest_at = index.len() - DIGEST_BYTES;
+            index[digest_at] ^= 1;
+            std::fs::write(&vpdi_path, &index).unwrap();
+            let refused = BinaryAnnotator::verify(&vpd_path, &config.file_path)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.starts_with(
+                    "plugin initialization failed: store index differs from its own digest"
+                ),
+                "{positions:?}: {refused}"
             );
         }
+    }
+
+    /// `verify`'s order walk reads a chromosome's entries in batches and
+    /// finds a position out of order past the first batch, in a later
+    /// chromosome, naming it and the position before it; an ordered table has
+    /// none.
+    #[test]
+    fn the_order_walk_finds_a_position_out_of_order_past_its_first_batch() {
+        let table = |unordered_at: Option<u64>| {
+            let mut bytes = vec![0u8; 4 + 4 + Layout::BYTES + 2 * (32 + 8 + 32)];
+            bytes.extend(2u32.to_le_bytes());
+            for (name, count) in [("1", 3u64), ("22", ENTRIES_READ as u64 + 2)] {
+                bytes.extend((name.len() as u16).to_le_bytes());
+                bytes.extend(name.as_bytes());
+                bytes.extend(0u64.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                for i in 0..count {
+                    let position = match unordered_at {
+                        Some(at) if name == "22" && i == at => 5,
+                        _ => 10 + i,
+                    };
+                    bytes.extend(position.to_le_bytes());
+                    bytes.extend([0u8; 12]);
+                }
+            }
+            unordered_entry(&mut &bytes[..]).unwrap()
+        };
+        assert_eq!(table(None), None);
+        let at = ENTRIES_READ as u64 + 1;
+        assert_eq!(table(Some(at)), Some(("22".to_string(), 5, 10 + at - 1)));
     }
 
     /// Both scratch files are created before the earlier store's index is

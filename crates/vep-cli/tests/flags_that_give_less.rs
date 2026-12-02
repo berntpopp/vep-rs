@@ -1193,9 +1193,14 @@ mod version_short {
         the version here, where Ensembl VEP reads it as -v (--verbose) and runs; write -v for a \
         verbose run, or --version for the version\n";
 
-    /// The line the version prints.
+    /// The two lines the version prints: the name and the version, then the
+    /// build.
     fn version_line() -> String {
-        format!("vep {}\n", env!("CARGO_PKG_VERSION"))
+        format!(
+            "vep {}\n{}\n",
+            env!("CARGO_PKG_VERSION"),
+            vep_core::cpu_floor::BUILD.line()
+        )
     }
 
     /// The GRCh38 golden corpus of release 116: its input records and its cache.

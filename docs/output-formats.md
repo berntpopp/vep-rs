@@ -187,13 +187,13 @@ Under `--process_ref_homs` the codon path rotates nothing, because the reference
 
 ## Engine identity
 
-The Ensembl-shaped header lines stay as Ensembl VEP writes them, so a parser written for Ensembl VEP output reads vep-rs output unchanged. Each format adds one item naming the vep-rs version: the release, `1.0.0` in the examples below, read from the crate version `vep --version` prints.
+The Ensembl-shaped header lines stay as Ensembl VEP writes them, so a parser written for Ensembl VEP output reads vep-rs output unchanged. Each format adds one item naming the vep-rs version: the release, `1.1.0` in the examples below, read from the crate version `vep --version` prints.
 
 | Format           | Where                                                                                                                                | Form                         |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------- |
-| default, `--tab` | the second header line, after the `## ENSEMBL VARIANT EFFECT PREDICTOR` banner                                                       | `## vep-rs 1.0.0`            |
-| `--vcf`          | the meta line after `##VEP=`, in the `##key=value` form VCF 4.3 section 1.4 defines (a bare `## vep-rs` line is not valid VCF)        | `##vep-rs=1.0.0`             |
-| `--json`         | a key of every object, an unannotated record's input-only object included                                                            | `"vep_rs_version": "1.0.0"`  |
+| default, `--tab` | the second header line, after the `## ENSEMBL VARIANT EFFECT PREDICTOR` banner                                                       | `## vep-rs 1.1.0`            |
+| `--vcf`          | the meta line after `##VEP=`, in the `##key=value` form VCF 4.3 section 1.4 defines (a bare `## vep-rs` line is not valid VCF)        | `##vep-rs=1.1.0`             |
+| `--json`         | a key of every object, an unannotated record's input-only object included                                                            | `"vep_rs_version": "1.1.0"`  |
 | Parquet          | the key-value metadata of every part's footer, and the manifest                                                                      | `vep_rs_version`             |
 
 `--no_headers` drops the default, tab and VCF lines with the rest of the header. Re-annotating a VCF that vep-rs wrote replaces its `##vep-rs=` line along with the earlier `##VEP` lines, as a re-annotation by Ensembl VEP replaces its own. The golden-corpus comparators (`crates/vep-cli/tests/common/mod.rs`) set aside exactly one identity line or key of the version under test. They report a missing, repeated or differently versioned one as a header difference.

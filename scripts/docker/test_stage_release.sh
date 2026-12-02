@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests for stage_release.sh: a stub `gh` serves a fabricated release with two
-# Linux archives, the target argument picks the archive, and each fail-closed
+# Tests for stage_release.sh: a stub `gh` serves a fabricated release with
+# three Linux archives, the target argument picks the archive, and each fail-closed
 # gate (tag shape, target shape, existing destination, download, checksum line,
 # checksum value, attestation) is shown to stop the run with nothing staged.
 #
@@ -24,18 +24,24 @@ STAGE="$HERE/stage_release.sh"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-ARCHIVE=vep-9.9.9-x86_64-unknown-linux-gnu.tar.gz
+# BARE is an archive named by its triple alone, as a release without build
+# names publishes one.
+ARCHIVE=vep-9.9.9-x86_64-unknown-linux-gnu-avx2.tar.gz
 GENERIC=vep-9.9.9-aarch64-unknown-linux-gnu-generic.tar.gz
+BARE=vep-9.9.9-aarch64-unknown-linux-gnu.tar.gz
 RELEASE="$TMP/release"
 STUBS="$TMP/bin"
-mkdir -p "$RELEASE" "$STUBS" "$TMP/src/vep-9.9.9-x86_64-unknown-linux-gnu" "$TMP/src/vep-9.9.9-aarch64-unknown-linux-gnu-generic"
+mkdir -p "$RELEASE" "$STUBS" "$TMP/src/vep-9.9.9-x86_64-unknown-linux-gnu-avx2" "$TMP/src/vep-9.9.9-aarch64-unknown-linux-gnu-generic" \
+    "$TMP/src/vep-9.9.9-aarch64-unknown-linux-gnu"
 for bin in vep vep-cache-builder vep-cache-converter; do
-    echo "$bin" >"$TMP/src/vep-9.9.9-x86_64-unknown-linux-gnu/$bin"
+    echo "$bin" >"$TMP/src/vep-9.9.9-x86_64-unknown-linux-gnu-avx2/$bin"
     echo "$bin generic" >"$TMP/src/vep-9.9.9-aarch64-unknown-linux-gnu-generic/$bin"
+    echo "$bin bare" >"$TMP/src/vep-9.9.9-aarch64-unknown-linux-gnu/$bin"
 done
-tar -czf "$RELEASE/$ARCHIVE" -C "$TMP/src" vep-9.9.9-x86_64-unknown-linux-gnu
+tar -czf "$RELEASE/$ARCHIVE" -C "$TMP/src" vep-9.9.9-x86_64-unknown-linux-gnu-avx2
 tar -czf "$RELEASE/$GENERIC" -C "$TMP/src" vep-9.9.9-aarch64-unknown-linux-gnu-generic
-sum() { (cd "$RELEASE" && sha256sum "$ARCHIVE" "$GENERIC"); }
+tar -czf "$RELEASE/$BARE" -C "$TMP/src" vep-9.9.9-aarch64-unknown-linux-gnu
+sum() { (cd "$RELEASE" && sha256sum "$ARCHIVE" "$GENERIC" "$BARE"); }
 good_sums() { { echo "$(printf '0%.0s' {1..64})  vep-rs-9.9.9.tar.gz"; sum; } >"$RELEASE/SHA256SUMS"; }
 good_sums
 
@@ -65,7 +71,7 @@ run() { # run <dest> [VAR=value ...]; TAG and TARGET in the caller's env overrid
     local dest="$1"
     shift
     env PATH="$STUBS:$PATH" STUB_RELEASE="$RELEASE" STUB_LOG="$TMP/gh.log" "$@" \
-        bash "$STAGE" "${TAG:-v9.9.9}" "${TARGET:-x86_64-unknown-linux-gnu}" "$dest"
+        bash "$STAGE" "${TAG:-v9.9.9}" "${TARGET:-x86_64-unknown-linux-gnu-avx2}" "$dest"
 }
 
 expect_fail() { # expect_fail <name> <stderr substring> [VAR=value ...]
@@ -108,6 +114,12 @@ fi
 grep -q -- "--pattern $GENERIC" "$TMP/gh.log" &&
     ok "only the named archive and SHA256SUMS are downloaded" ||
     bad "the generic archive was not the download pattern: $(cat "$TMP/gh.log")"
+dest="$TMP/ctx-bare"
+if TARGET=aarch64-unknown-linux-gnu run "$dest" >/dev/null 2>&1 && [[ "$(cat "$dest/vep")" == "vep bare" ]]; then
+    ok "an archive a release names by its triple alone is staged by that name"
+else
+    bad "the archive named by its triple alone was not staged: $(cat "$dest/vep" 2>&1)"
+fi
 
 TAG=0.2.0 expect_fail "a tag without the v prefix fails" "is not vX.Y.Z"
 TAG=v1.0 expect_fail "a two-part tag fails" "is not vX.Y.Z"
@@ -126,8 +138,8 @@ expect_fail "a checksum mismatch fails" "does not match SHA256SUMS"
 good_sums
 expect_fail "a missing attestation fails" "has no attestation" STUB_ATTEST_RC=1
 
-rm "$TMP/src/vep-9.9.9-x86_64-unknown-linux-gnu/vep-cache-converter"
-tar -czf "$RELEASE/$ARCHIVE" -C "$TMP/src" vep-9.9.9-x86_64-unknown-linux-gnu
+rm "$TMP/src/vep-9.9.9-x86_64-unknown-linux-gnu-avx2/vep-cache-converter"
+tar -czf "$RELEASE/$ARCHIVE" -C "$TMP/src" vep-9.9.9-x86_64-unknown-linux-gnu-avx2
 good_sums
 dest="$TMP/ctx-partial"
 err=$(run "$dest" 2>&1 >/dev/null) && bad "an archive without vep-cache-converter was staged" ||

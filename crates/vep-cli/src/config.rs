@@ -984,7 +984,8 @@ pub struct Config {
     /// pool's built-in width.
     pub parse_threads: Option<usize>,
     /// How far ahead of the reader the prewarm helper loads chromosomes
-    /// (`--prewarm_ahead`).
+    /// (`--prewarm_ahead`), as given: `auto` is resolved for the input file's
+    /// size when the run opens it.
     pub prewarm_ahead: PrewarmAhead,
     /// Whether the reader thread gets a physical core of its own on a host
     /// with hardware threads (`--reader_core`); `reserve_reader_core` decides
@@ -2480,10 +2481,46 @@ pub enum PrewarmAhead {
     /// starts, so the helper loads the whole file's chromosomes in index order
     /// however far the reader has got.
     All,
+    /// `auto`: `all` for an input file of at least
+    /// `PREWARM_ALL_FROM_COMPRESSED_BYTES` bytes, and one chromosome ahead for
+    /// a smaller file and for an input that is not a regular file.
+    Auto,
 }
 
-/// The chromosomes an absent `--prewarm_ahead` warms ahead of the reader: one.
-pub(crate) const PREWARM_AHEAD_DEFAULT: PrewarmAhead = PrewarmAhead::Chromosomes(1);
+/// The chromosomes an absent `--prewarm_ahead` warms ahead of the reader:
+/// `auto`, which the input file's size decides.
+pub(crate) const PREWARM_AHEAD_DEFAULT: PrewarmAhead = PrewarmAhead::Auto;
+
+/// The size in bytes of a bgzipped input file from which `auto` warms every
+/// indexed contig ahead. On genome-wide ClinVar GRCh38 thinned evenly over its
+/// chromosomes, at 16 threads on aarch64 and on x86_64, a file of 22,634 bytes
+/// annotates no slower with every contig warmed ahead than with one and a file
+/// of 4,604 bytes annotates slower; the value is the larger size rounded up to
+/// a power of two, so that a size between the two takes the lighter path.
+pub(crate) const PREWARM_ALL_FROM_COMPRESSED_BYTES: u64 = 32 * 1024;
+
+impl PrewarmAhead {
+    /// The value in effect for an input file of `compressed_bytes`, `None` for
+    /// an input that is not a regular file: `auto` is `all` from
+    /// `PREWARM_ALL_FROM_COMPRESSED_BYTES` bytes and one chromosome ahead
+    /// below that size or without one; `all` and a count are themselves.
+    pub(crate) fn for_compressed_bytes(self, compressed_bytes: Option<u64>) -> PrewarmAhead {
+        match self {
+            PrewarmAhead::Auto => match compressed_bytes {
+                Some(bytes) if bytes >= PREWARM_ALL_FROM_COMPRESSED_BYTES => PrewarmAhead::All,
+                _ => PrewarmAhead::Chromosomes(1),
+            },
+            given => given,
+        }
+    }
+}
+
+/// The size in bytes of the regular file at `path`, read through a symbolic
+/// link; `None` for a pipe, a directory or a path that cannot be read.
+pub(crate) fn regular_file_bytes(path: &str) -> Option<u64> {
+    let metadata = std::fs::metadata(path).ok()?;
+    metadata.is_file().then_some(metadata.len())
+}
 
 impl Default for PrewarmAhead {
     /// `PREWARM_AHEAD_DEFAULT`.
@@ -2495,15 +2532,20 @@ impl Default for PrewarmAhead {
 impl FromStr for PrewarmAhead {
     type Err = String;
 
-    /// Accepts exactly `all` and a count written in digits alone.
+    /// Accepts exactly `auto`, `all` and a count written in digits alone.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "auto" {
+            return Ok(PrewarmAhead::Auto);
+        }
         if s == "all" {
             return Ok(PrewarmAhead::All);
         }
         let digits_only = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         match s.parse::<usize>() {
             Ok(count) if digits_only => Ok(PrewarmAhead::Chromosomes(count)),
-            _ => Err(format!("'{s}' is not all or a whole number of chromosomes")),
+            _ => Err(format!(
+                "'{s}' is not auto, all or a whole number of chromosomes"
+            )),
         }
     }
 }
@@ -2514,6 +2556,7 @@ impl fmt::Display for PrewarmAhead {
         match self {
             PrewarmAhead::Chromosomes(count) => write!(f, "{count}"),
             PrewarmAhead::All => f.write_str("all"),
+            PrewarmAhead::Auto => f.write_str("auto"),
         }
     }
 }
@@ -2850,8 +2893,8 @@ mod tests {
 
     /// `--parse_threads` and `--prewarm_ahead` reach the configuration: `0`
     /// parse threads is the pool's built-in width, a count pins it and the
-    /// flag's bound refuses more; `--prewarm_ahead` takes a count or `all`, one
-    /// chromosome without the flag.
+    /// flag's bound refuses more; `--prewarm_ahead` takes a count, `all` or
+    /// `auto`, and is `auto` without the flag.
     #[test]
     fn parse_pool_is_bounded() {
         assert_eq!(resolve_parse_threads(0), None);
@@ -2877,13 +2920,14 @@ mod tests {
             }
         }
 
-        assert_eq!(config(&["vep"]).prewarm_ahead, PrewarmAhead::Chromosomes(1));
+        assert_eq!(config(&["vep"]).prewarm_ahead, PrewarmAhead::Auto);
         assert_eq!(config(&["vep"]).prewarm_ahead, PrewarmAhead::default());
         for (text, value) in [
             ("0", PrewarmAhead::Chromosomes(0)),
             ("1", PrewarmAhead::Chromosomes(1)),
             ("2", PrewarmAhead::Chromosomes(2)),
             ("all", PrewarmAhead::All),
+            ("auto", PrewarmAhead::Auto),
         ] {
             assert_eq!(text.parse::<PrewarmAhead>().unwrap(), value, "{text}");
             assert_eq!(prewarm_ahead_text(text).unwrap(), text);
@@ -2894,7 +2938,7 @@ mod tests {
                 "{text}"
             );
         }
-        for text in ["-1", "ALL", "", "+1", "1.5", "every"] {
+        for text in ["-1", "ALL", "AUTO", "", "+1", "1.5", "every"] {
             assert!(text.parse::<PrewarmAhead>().is_err(), "{text}");
             assert!(prewarm_ahead_text(text).is_err(), "{text}");
             match Config::from_argv(["vep", "--prewarm_ahead", text]).unwrap_err() {
@@ -2908,6 +2952,69 @@ mod tests {
                 ),
                 ParseFailure::Refused(e) => panic!("{text} refused instead: {e}"),
             }
+        }
+    }
+
+    /// `auto` follows the input file's size: every indexed contig ahead from
+    /// `PREWARM_ALL_FROM_COMPRESSED_BYTES` bytes, one chromosome ahead one
+    /// byte below it, for an empty file and for an input with no size (not a
+    /// regular file). `all` and a count are themselves at every size.
+    #[test]
+    fn prewarm_ahead_auto_follows_the_input_files_size() {
+        let threshold = PREWARM_ALL_FROM_COMPRESSED_BYTES;
+        assert!(threshold > 0);
+        let auto = PrewarmAhead::Auto;
+        assert_eq!(
+            auto.for_compressed_bytes(Some(threshold)),
+            PrewarmAhead::All
+        );
+        assert_eq!(
+            auto.for_compressed_bytes(Some(threshold + 1)),
+            PrewarmAhead::All
+        );
+        assert_eq!(auto.for_compressed_bytes(Some(u64::MAX)), PrewarmAhead::All);
+        for below in [Some(threshold - 1), Some(0), None] {
+            assert_eq!(
+                auto.for_compressed_bytes(below),
+                PrewarmAhead::Chromosomes(1),
+                "{below:?}"
+            );
+        }
+        for given in [
+            PrewarmAhead::All,
+            PrewarmAhead::Chromosomes(0),
+            PrewarmAhead::Chromosomes(1),
+            PrewarmAhead::Chromosomes(3),
+        ] {
+            for bytes in [Some(threshold), Some(threshold - 1), Some(0), None] {
+                assert_eq!(
+                    given.for_compressed_bytes(bytes),
+                    given,
+                    "{given} {bytes:?}"
+                );
+            }
+        }
+    }
+
+    /// The size `auto` reads is a regular file's length, through a symbolic
+    /// link too; a directory and a path that does not exist have none.
+    #[test]
+    fn regular_file_bytes_is_the_length_of_a_regular_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input.vcf.gz");
+        std::fs::write(&file, [0u8; 37]).unwrap();
+        assert_eq!(regular_file_bytes(file.to_str().unwrap()), Some(37));
+        std::fs::write(&file, []).unwrap();
+        assert_eq!(regular_file_bytes(file.to_str().unwrap()), Some(0));
+        assert_eq!(regular_file_bytes(dir.path().to_str().unwrap()), None);
+        let missing = dir.path().join("missing.vcf.gz");
+        assert_eq!(regular_file_bytes(missing.to_str().unwrap()), None);
+        #[cfg(unix)]
+        {
+            std::fs::write(&file, [0u8; 5]).unwrap();
+            let link = dir.path().join("link.vcf.gz");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(regular_file_bytes(link.to_str().unwrap()), Some(5));
         }
     }
 

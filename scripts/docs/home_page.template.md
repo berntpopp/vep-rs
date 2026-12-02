@@ -62,7 +62,7 @@ target/release/vep \
 - [Quick start](getting-started/quick-start.md): a transcript cache, your own data and plugins.
 - [Coming from Ensembl VEP](getting-started/coming-from-ensembl-vep.md): what stays the same and what changes.
 - [CLI reference](cli-reference.md): every flag, output format and plugin.
-- [Benchmarks](benchmarks/current-release.md): the release's speed and concordance tables.
+- [Benchmarks](benchmarks/current-release.md): the release's results, with the [plugin results](benchmarks/plugins.md), the [method](benchmarks/method.md) and the [provenance of each number](benchmarks/provenance.md).
 - [Intended divergences](intended-divergences.md): where the two engines differ, and why.
 - [What vep-rs does not do](getting-started/what-vep-rs-does-not-do.md): the Ensembl VEP features it lacks.
 

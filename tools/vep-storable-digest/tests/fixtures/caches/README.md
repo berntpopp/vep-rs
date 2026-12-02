@@ -8,8 +8,8 @@ and `tools/vep-storable-dump` test on them.
 A transcript of these caches has the shape a cache stores one in: a hash blessed into
 `Bio::EnsEMBL::Transcript` with its exons under `_trans_exon_array`, the same exon objects again
 under the translation's `start_exon` and `end_exon` and under the `sorted_exons` and the introns of
-`_variation_effect_feature_cache`, a translation whose `transcript` is a weak reference back to the
-transcript, attributes, protein features with their analysis, a prediction matrix of 256 byte
+`_variation_effect_feature_cache`. It has a translation whose `transcript` is a weak reference back
+to the transcript, attributes, protein features with their analysis, a prediction matrix of 256 byte
 values, and `dbID`, `adaptor`, `created_date` and `modified_date` keys at several depths. Integers
 are stored both as numbers and as strings of digits.
 

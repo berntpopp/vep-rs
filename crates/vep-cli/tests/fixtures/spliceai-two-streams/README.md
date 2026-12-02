@@ -39,7 +39,8 @@ vep -i variants.vcf -o <out> --offline --cache --dir_cache <cache> \
   --cache_version 116 --species homo_sapiens --assembly GRCh38 --format vcf \
   --buffer_size 5000 --fork 1 --fasta <reference> --no_stats --quiet \
   --force_overwrite --dir_plugins <plugins> --no_headers \
-  --plugin SpliceAI,snv=/work/corpus/scores_two_streams.synthetic.vcf.gz,indel=<indel>
+  --plugin \
+  SpliceAI,snv=/work/corpus/scores_two_streams.synthetic.vcf.gz,indel=<indel>
 ```
 
 `<reference>` is the corpus's reference, `<indel>` its indel score file, a

@@ -4,10 +4,11 @@ name: Docker
 # image `IMAGE` names. Publishing a release pushes a multi-platform image
 # under X.Y.Z, plus X.Y and latest when it is the newest
 # (scripts/docker/image_tags.sh), joined from the matrix rows of role
-# `platform`: the generic archives, built for a CPU floor almost every 64-bit
-# host of their architecture meets. The measured archives, the binaries the
-# release page's figures were taken on, go out as the single-platform tags of
-# the rows of role `tag`. Each platform builds on a runner of its own
+# `platform`: the `generic` archives, built for a CPU floor almost every 64-bit
+# host of their architecture meets. The other archives, each built for the
+# processors its name states, go out as the single-platform tags of the rows
+# of role `tag`: `X.Y.Z-avx2` and `X.Y.Z-avx512` (linux/amd64), `X.Y.Z-sve`
+# and `X.Y.Z-sve2` (linux/arm64). Each platform builds on a runner of its own
 # architecture, never under emulation. `workflow_dispatch` packages a
 # published tag that carries every archive of the matrix and pushes only when
 # asked, from main; a tag older than the first release this image fits is
@@ -17,11 +18,14 @@ name: Docker
 # only one that packages a release and the only one whose rows push. A pull
 # request touching the image runs in the job `tree`, which can read the
 # repository and nothing else: it builds the three binaries from its own tree
-# for every row by release.yml's recipe, glibc floor included
-# (scripts/docker/stage_tree.sh), and builds and smoke-tests the image around
-# them, which holds the tree's Dockerfile and smoke test to the binaries a
-# release of that tree ships. Every image is pushed by digest alone
-# and smoke-tested as pulled; the tags are created last, by the publish job,
+# for every row by release.yml's recipe, glibc floor included and training
+# profile left out (scripts/docker/stage_tree.sh), and builds and smoke-tests
+# the image around them, which holds the tree's Dockerfile and smoke test to
+# an untrained build of the binaries a release of that tree ships. An image is
+# smoke-tested where the runner's processor meets its archive's build
+# (scripts/release/build_start.sh); on a processor below the build its `vep`
+# is held to the one-line refusal instead. Every image is pushed by digest
+# alone and smoke-tested as pulled; the tags are created last, by the publish job,
 # once every row has passed, so a tag never names an image that failed its
 # smoke test and a failed row leaves the release untagged. The platform
 # members of the multi-platform tags stay untagged by design, so "delete every
@@ -43,6 +47,7 @@ on:
     paths:
       - docker/**
       - scripts/docker/**
+      - scripts/release/build_start.sh
       - .github/workflows/docker.yml
 
 permissions:
@@ -61,7 +66,7 @@ env:
   HADOLINT_IMAGE: hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
   # The archives the matrix rows of both image jobs package, one per row: a
   # release or dispatch run needs them all before any row pushes.
-  ARCHIVES: x86_64-unknown-linux-gnu-v2 x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu-generic aarch64-unknown-linux-gnu
+  ARCHIVES: x86_64-unknown-linux-gnu-generic x86_64-unknown-linux-gnu-avx2 x86_64-unknown-linux-gnu-avx512 aarch64-unknown-linux-gnu-generic aarch64-unknown-linux-gnu-sve aarch64-unknown-linux-gnu-sve2
 
 jobs:
   # A pull request's rows: the code it brings is compiled and run here, where
@@ -76,16 +81,22 @@ jobs:
       # The rows of the job `image`: archive, platform and runner.
       matrix:
         include:
-          - archive: x86_64-unknown-linux-gnu-v2
+          - archive: x86_64-unknown-linux-gnu-generic
             platform: linux/amd64
             os: ubuntu-latest
-          - archive: x86_64-unknown-linux-gnu
+          - archive: x86_64-unknown-linux-gnu-avx2
+            platform: linux/amd64
+            os: ubuntu-latest
+          - archive: x86_64-unknown-linux-gnu-avx512
             platform: linux/amd64
             os: ubuntu-latest
           - archive: aarch64-unknown-linux-gnu-generic
             platform: linux/arm64
             os: ubuntu-24.04-arm
-          - archive: aarch64-unknown-linux-gnu
+          - archive: aarch64-unknown-linux-gnu-sve
+            platform: linux/arm64
+            os: ubuntu-24.04-arm
+          - archive: aarch64-unknown-linux-gnu-sve2
             platform: linux/arm64
             os: ubuntu-24.04-arm
     permissions:
@@ -106,7 +117,9 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: scripts/docker/image_source.sh >> "$GITHUB_OUTPUT"
 
-      # The toolchain and target release.yml builds the row's archive with.
+      # The toolchain and target release.yml builds the row's archive with. The
+      # recipe also names the training profile a release compiles the archive's
+      # `vep` with; the build below takes none.
       - name: Read the release recipe of the archive
         id: recipe
         run: scripts/docker/release_recipe.sh "${{ matrix.archive }}" >> "$GITHUB_OUTPUT"
@@ -116,7 +129,7 @@ jobs:
           toolchain: ${{ steps.recipe.outputs.toolchain }}
           targets: ${{ steps.recipe.outputs.target }}
 
-      - name: Build the tree's binaries as a release builds them and stage them
+      - name: Build the tree's binaries by the release recipe, without a training profile, and stage them
         run: scripts/docker/stage_tree.sh "${{ matrix.archive }}" "$RUNNER_TEMP/context" "$RUNNER_TEMP/tools"
 
       # Release directories coexist while an older release is kept; the newest
@@ -144,9 +157,16 @@ jobs:
           docker buildx build "${args[@]}" --load --tag vep-rs:smoke
 
       # The tree carries the corpus and the example every check reads, so a
-      # check the smoke test skips fails the row.
+      # check the smoke test skips fails the row. On a runner whose processor
+      # is below the row's build nothing in the image can run, and its `vep`
+      # is held to the refusal.
       - name: Smoke test
         run: |
+          meets="$(scripts/release/build_start.sh meets "${{ matrix.archive }}")"
+          if [[ "$meets" != true ]]; then
+            scripts/release/build_start.sh refuses docker run --rm vep-rs:smoke vep --version
+            exit 0
+          fi
           docker run --rm \
             -v "$PWD/scripts/docker:/smoke:ro" \
             -v "$PWD/${{ steps.corpus.outputs.path }}:/corpus:ro" \
@@ -171,24 +191,34 @@ jobs:
       # tag `X.Y.Z-<tag>`.
       matrix:
         include:
-          - archive: x86_64-unknown-linux-gnu-v2
+          - archive: x86_64-unknown-linux-gnu-generic
             platform: linux/amd64
             os: ubuntu-latest
             role: platform
-          - archive: x86_64-unknown-linux-gnu
+          - archive: x86_64-unknown-linux-gnu-avx2
             platform: linux/amd64
             os: ubuntu-latest
             role: tag
-            tag: x86-64-v3
+            tag: avx2
+          - archive: x86_64-unknown-linux-gnu-avx512
+            platform: linux/amd64
+            os: ubuntu-latest
+            role: tag
+            tag: avx512
           - archive: aarch64-unknown-linux-gnu-generic
             platform: linux/arm64
             os: ubuntu-24.04-arm
             role: platform
-          - archive: aarch64-unknown-linux-gnu
+          - archive: aarch64-unknown-linux-gnu-sve
             platform: linux/arm64
             os: ubuntu-24.04-arm
             role: tag
-            tag: neoverse-v1
+            tag: sve
+          - archive: aarch64-unknown-linux-gnu-sve2
+            platform: linux/arm64
+            os: ubuntu-24.04-arm
+            role: tag
+            tag: sve2
     permissions:
       contents: read
       packages: write
@@ -305,8 +335,16 @@ jobs:
           fi
           { echo "ref=$ref"; echo "digest=$digest"; } >> "$GITHUB_OUTPUT"
 
+      # On a runner whose processor is below the row's build the image's `vep`
+      # is held to the refusal, and the image goes out on the archive's
+      # checksum and attestation alone.
       - name: Smoke test
         run: |
+          meets="$(scripts/release/build_start.sh meets "${{ matrix.archive }}")"
+          if [[ "$meets" != true ]]; then
+            scripts/release/build_start.sh refuses docker run --rm "${{ steps.build.outputs.ref }}" vep --version
+            exit 0
+          fi
           mkdir -p release-src/examples
           docker run --rm \
             -v "$PWD/scripts/docker:/smoke:ro" \
@@ -433,8 +471,8 @@ jobs:
               *) echo "ERROR: [docker] $archive recorded the role '$role'" >&2; exit 1 ;;
             esac
           done
-          [[ "${#members[@]}" -eq 2 && "${#single[@]}" -eq 2 ]] ||
-            { echo "ERROR: [docker] ${#members[@]} platform members and ${#single[@]} single-platform tags recorded; two of each expected" >&2; exit 1; }
+          [[ "${#members[@]}" -eq 2 && "${#single[@]}" -eq 4 ]] ||
+            { echo "ERROR: [docker] ${#members[@]} platform members and ${#single[@]} single-platform tags recorded; two members and four tags expected" >&2; exit 1; }
           gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
             --limit 1000 --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/published.txt"
           scripts/docker/image_tags.sh "$IMAGE" "$TAG" < "$RUNNER_TEMP/published.txt" > "$RUNNER_TEMP/tags.txt"

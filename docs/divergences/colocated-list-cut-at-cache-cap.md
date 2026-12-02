@@ -117,7 +117,7 @@ A list at the cap whose last item cannot be told from a whole one loses that ite
 
 A cut id that is the only id of its source group takes its source with it, in the row formats and in JSON alike. vep-rs writes no source name without an id and no source with an empty list: Ensembl VEP never prints a source without an id from a whole list, and a reader of the field expects the pair. Three GRCh38 `var_synonyms` values have this shape and no GRCh37 value does. A value left with no whole id writes no field; no cache of release 116 stores one.
 
-The cache holds no more than 1,024 characters of a list, so neither engine can print the rest. vep-rs leaves the cache as it is: a converted cache carries the stored value whole, and the reading is applied as a row is written. A cache `vep-cache-builder` installs stores such a list at its whole items within the length. A reader who needs the stored value reads the `pubmed` or `var_synonyms` column of the variant's row in the cache's variation file. A reader who needs the whole list reads the source database: Ensembl's variation database, or the database a synonym's source name refers to.
+The cache holds no more than 1,024 bytes of a list, so neither engine can print the rest. vep-rs leaves the cache as it is: a converted cache carries the stored value whole, and the reading is applied as a row is written. A cache `vep-cache-builder` installs stores such a list at its whole items within the length. A reader who needs the stored value reads the `pubmed` or `var_synonyms` column of the variant's row in the cache's variation file. A reader who needs the whole list reads the source database: Ensembl's variation database, or the database a synonym's source name refers to.
 
 ### 1.6 Try it yourself
 

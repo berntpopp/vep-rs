@@ -5,12 +5,16 @@ six-dataset shape that the tests build under the same version, on the instance c
 test names; and the repository's own 0.4.0 inputs, whose rendering states the published 0.4.0 page's
 concordance figures in the six-dataset page's shape. The scratch release-notes file keeps the repository
 file's Upgrade notes under an opener within the renderer's budget; the tests of the page by area write their
-own notes file over the same scratch repository."""
+own notes file over the same scratch repository. The tests of the list a page from 1.1.0 opens with render
+the same scratch inputs under the version 1.1.0, and one holds the repository's own notes files from 1.1.0
+to the list's rules. The tests of the Install table render that version over a SHA256SUMS of the eight
+downloads a version from 1.1.0 carries, each Linux one under its build's name."""
 
 from __future__ import annotations
 
 import copy
 import hashlib
+import importlib.util
 import json
 import re
 import shutil
@@ -129,8 +133,8 @@ def write_changelog(repo: Path, section: str) -> None:
     )
 
 
-def edit_record(repo: Path, kind: str, edit) -> None:
-    path = next((repo / "docs" / "concordance-provenance").glob(f"*-{kind}-v{VERSION}.json"))
+def edit_record(repo: Path, kind: str, edit, version: str = VERSION) -> None:
+    path = next((repo / "docs" / "concordance-provenance").glob(f"*-{kind}-v{version}.json"))
     record = json.loads(path.read_text())
     edit(record)
     path.write_text(json.dumps(record))
@@ -575,6 +579,354 @@ def test_a_page_by_area_is_refused_for_each_fault_by_its_line(tmp_path: Path, se
     assert error(repo) == f"{ERR}{expected.format(notes=notes(repo))}\n"
 
 
+PLAIN_VERSION = "1.1.0"
+PLAIN = ("--version", PLAIN_VERSION, "--previous", "v1.0.0")
+PLAIN_LIST = (
+    "- **Faster plugins than 1.0.0:** CADD (+12%), SpliceAI (+8%) and LoFTEE.\n"
+    "- **Same results, drop-in upgrade:** the same commands, output formats and caches as 1.0.0."
+)
+PLAIN_FIGURES = {"CADD": "+12%", "SpliceAI": "+8%"}  # the figures of PLAIN_LIST, each under the words it follows
+PLAIN_BULLET = "- **Faster plugins:** CADD and LoFTEE."
+NOT_A_FIGURE = (
+    "carries a number; the list's numbers are version numbers and whole percentages in parentheses after a word, "
+    "as (+12%)"
+)
+
+
+NAMED_BUILDS = {  # the downloads of a version from 1.1.0 in the Install table's order, each with its digest
+    f"vep-{PLAIN_VERSION}-x86_64-unknown-linux-gnu-generic.tar.gz": "1" * 64,
+    f"vep-{PLAIN_VERSION}-x86_64-unknown-linux-gnu-avx2.tar.gz": "2" * 64,
+    f"vep-{PLAIN_VERSION}-x86_64-unknown-linux-gnu-avx512.tar.gz": "3" * 64,
+    f"vep-{PLAIN_VERSION}-aarch64-unknown-linux-gnu-generic.tar.gz": "4" * 64,
+    f"vep-{PLAIN_VERSION}-aarch64-unknown-linux-gnu-sve.tar.gz": "5" * 64,
+    f"vep-{PLAIN_VERSION}-aarch64-unknown-linux-gnu-sve2.tar.gz": "6" * 64,
+    f"vep-{PLAIN_VERSION}-aarch64-apple-darwin.tar.gz": "7" * 64,
+    f"vep-{PLAIN_VERSION}-x86_64-apple-darwin.tar.gz": "8" * 64,
+}
+NAMED_SOURCE = {f"vep-rs-{PLAIN_VERSION}.tar.gz": "9" * 64}
+NAMED_LINUX = [n for n in NAMED_BUILDS if "linux-gnu" in n]
+
+
+def write_named_sums(repo: Path, digests: dict[str, str]) -> None:
+    """SHA256SUMS over `digests`, last file first: the Install table follows the renderer's own order."""
+    (repo / "SHA256SUMS").write_text("".join(f"{d}  {n}\n" for n, d in reversed(digests.items())))
+
+
+def state_figures(record: dict, figures: dict[str, str]) -> None:
+    """Give a release record the `highlight_figures` block that states `figures`, each under the words it
+    follows, among keys the renderer does not read."""
+    record["highlight_figures"] = {
+        "release": f"v{PLAIN_VERSION}", "previous_release": "v1.0.0", "rule": "A fixture.",
+        "figures": [{"after": after, "figure": figure, "kind": "plugin", "measures": "A fixture."} for after, figure in figures.items()],
+    }
+
+
+def plain_repo(tmp_path: Path) -> Path:
+    """The scratch repository under PLAIN_VERSION, whose page opens with `## Highlights`: the 0.3.2 records
+    under that version's names, the release record stating the figures of PLAIN_LIST, the eight downloads of
+    NAMED_BUILDS and the source archive in SHA256SUMS with a glibc floor for each Linux one, a CHANGELOG
+    section of one change, and no notes file."""
+    repo = fixture_repo(tmp_path)
+    notes(repo).unlink()
+    edit_record(repo, "release", lambda r: state_figures(r, PLAIN_FIGURES))
+    provenance = repo / "docs" / "concordance-provenance"
+    for record in list(provenance.glob(f"*-v{VERSION}.json")):
+        record.rename(record.with_name(record.name.replace(f"-v{VERSION}.json", f"-v{PLAIN_VERSION}.json")))
+    write_changelog(repo, "### Changed\n\n- One change. (#N)")
+    changelog = repo / "CHANGELOG.md"
+    changelog.write_text(changelog.read_text().replace(f"[{VERSION}]", f"[{PLAIN_VERSION}]"))
+    write_named_sums(repo, {**NAMED_BUILDS, **NAMED_SOURCE})
+    write_floors(repo, {n: "2.17" for n in NAMED_LINUX})
+    return repo
+
+
+def plain_notes(repo: Path) -> Path:
+    return repo / ".github" / "release-notes" / f"v{PLAIN_VERSION}.md"
+
+
+def write_plain_notes(repo: Path, *sections: str, above: str = "") -> None:
+    plain_notes(repo).write_text(f"# vep-rs {PLAIN_VERSION}\n\n{above}" + "".join(f"\n## {s}\n" for s in sections))
+
+
+def test_a_page_from_1_1_0_opens_with_highlights_and_nothing_above_it(tmp_path: Path) -> None:
+    """A page from 1.1.0 opens with its notes file's `## Highlights`, on the flat page over a CHANGELOG section
+    of one change and on the page by area, whatever the file's order. Text above the first section, a notes
+    file without the section and a missing notes file are each refused."""
+    repo = plain_repo(tmp_path)
+    write_plain_notes(repo, f"Highlights\n\n{PLAIN_LIST}")
+    body = page(repo, *PLAIN)
+    assert body.startswith(f"## Highlights\n\n{PLAIN_LIST}\n\n## Changed\n\n- One change. (#N)\n\n## Concordance and wall time\n\n")
+    write_plain_notes(repo, f"What changed, by area\n\n{AREAS}", f"Highlights\n\n{PLAIN_LIST}")
+    body = page(repo, *PLAIN)
+    assert body.startswith(f"## Highlights\n\n{PLAIN_LIST}\n\n## What changed, by area\n\n{AREAS}\n\n## Concordance and wall time\n\n")
+    assert [l for l in body.splitlines() if l.startswith("#")] == [
+        "## Highlights", "## What changed, by area", "## Concordance and wall time", "## Install", "## Cite",
+    ]
+    write_plain_notes(repo, f"Highlights\n\n{PLAIN_LIST}", above="A release.\n")
+    assert error(repo, *PLAIN) == (
+        f"{ERR}{plain_notes(repo)} carries text above its first section; the page of 1.1.0 opens with '## Highlights'\n"
+    )
+    missing = f"{ERR}'## Highlights' is missing from {plain_notes(repo)}; the page of 1.1.0 opens with it\n"
+    write_plain_notes(repo, ONE_AREA)
+    assert error(repo, *PLAIN) == missing
+    plain_notes(repo).unlink()
+    assert error(repo, *PLAIN) == missing
+    assert error(repo, "--version", "next", "--changelog-section", PLAIN_VERSION) == f"{ERR}--version 'next' does not begin X.Y.Z\n"
+
+
+def test_the_list_takes_eight_bullets_of_25_words_under_bold_lead_ins_with_figures_in_parentheses(tmp_path: Path) -> None:
+    """Eight bullets are within the list's bounds, each under a bold lead-in of two to seven words; a wrapped
+    bullet is one bullet on one line; a figure in parentheses, in a lead-in or after a name, is no word of
+    the 25; a version number and a name that carries digits are no number."""
+    repo = plain_repo(tmp_path)
+    bullets = [
+        "- **Faster runs than 1.0.0:** default use with no plugins (+9%).",
+        "- **Faster plugins than 1.0.0:** CADD (+12%), SpliceAI (+8%), gnomADc and LoFTEE (+110%).",
+        "- **Much lower memory use (-30%):** a run loads only the parts of the cache its variants need.",
+        "- **A long bullet:** " + " ".join(["word"] * 22) + " (+5%)",
+        "- **A wrapped bullet:** one wrapped over two lines is one bullet.",
+        "- **Same results, drop-in upgrade:** the same commands, output formats and caches as 1.0.0.",
+        "- **Names that carry digits:** GRCh37, GRCh38, x86-64 hosts and 64-bit Arm hosts.",
+        "- **One thing to know before upgrading:** plugin data stores written by 1.1.0 are for 1.1.0.",
+    ]
+    written = "\n".join(bullets).replace("one wrapped over", "one wrapped\n  over")
+    figures = {"default use with no plugins": "+9%", **PLAIN_FIGURES, "LoFTEE": "+110%", "Much lower memory use": "-30%", "word": "+5%"}
+    edit_record(repo, "release", lambda r: state_figures(r, figures), PLAIN_VERSION)
+    write_plain_notes(repo, f"Highlights\n\n{written}")
+    assert page(repo, *PLAIN).startswith("## Highlights\n\n" + "\n".join(bullets) + "\n\n## Changed\n")
+
+
+def test_the_list_takes_a_version_of_ensembl_vep_or_rust_and_a_figure_after_a_lead_in(tmp_path: Path) -> None:
+    """A version of Ensembl VEP, as `116` or `116.3`, and one of Rust, as `1.89`, each read after the tool's
+    name, are no number; a figure in parentheses may follow a lead-in's closing `**`."""
+    repo = plain_repo(tmp_path)
+    bullets = [
+        "- **Reads Ensembl VEP 116 caches:** and the caches of Ensembl VEP 116.3.",
+        "- **Builds with Rust 1.89:** and with every later version.",
+        "- **Much lower memory use** (-30%): a run loads only the parts of the cache its variants need.",
+        "- **Faster plugins:** (+12%) for CADD and LoFTEE.",
+    ]
+    edit_record(repo, "release", lambda r: state_figures(r, {"Much lower memory use": "-30%", "Faster plugins": "+12%"}), PLAIN_VERSION)
+    write_plain_notes(repo, "Highlights\n\n" + "\n".join(bullets))
+    assert page(repo, *PLAIN).startswith("## Highlights\n\n" + "\n".join(bullets) + "\n\n## Changed\n")
+
+
+@pytest.mark.parametrize(
+    ("highlights", "expected"),
+    [
+        (PLAIN_BULLET, "'## Highlights' in {notes} has 1 bullets; 2 to 8"),
+        ("\n".join([PLAIN_BULLET] * 9), "'## Highlights' in {notes} has 9 bullets; 2 to 8"),
+        (f"{PLAIN_BULLET}\n  - **Under it:** a bullet.\n{PLAIN_BULLET}", "'## Highlights' in {notes} nests a bullet; its bullets are flat"),
+        (f"Prose first.\n{PLAIN_BULLET}\n{PLAIN_BULLET}", "'## Highlights' in {notes} is bullets only, each a '-' bullet"),
+        (f"{PLAIN_BULLET}\n* **Faster plugins:** CADD and LoFTEE.", "'## Highlights' in {notes} is bullets only, each a '-' bullet"),
+        (f"{PLAIN_BULLET}\n-  \n{PLAIN_BULLET}", "'## Highlights' in {notes} has a bullet with no text"),
+        (f"{PLAIN_BULLET}\n- Plugins run faster.", "the '## Highlights' bullet beginning 'Plugins run faster.' in {notes} opens with no bold lead-in; a lead-in is 2 to 7 words"),
+        (f"{PLAIN_BULLET}\n- Plugins run **much** faster.", "the '## Highlights' bullet beginning 'Plugins run **much** faster.' in {notes} opens with no bold lead-in; a lead-in is 2 to 7 words"),
+        (f"{PLAIN_BULLET}\n- ** Faster plugins:** every one.", "the '## Highlights' bullet beginning '** Faster plugins:** every' in {notes} opens with no bold lead-in; a lead-in is 2 to 7 words"),
+        (f"{PLAIN_BULLET}\n- **Faster plugins: ** every one.", "the '## Highlights' bullet beginning '**Faster plugins: ** every' in {notes} opens with no bold lead-in; a lead-in is 2 to 7 words"),
+        (f"{PLAIN_BULLET}\n- **Faster:** every plugin.", "the '## Highlights' bullet beginning '**Faster:** every plugin.' in {notes} opens with a bold lead-in of 1 words; 2 to 7"),
+        (f"{PLAIN_BULLET}\n- **Every plugin of the support table runs faster:** all of them.", "the '## Highlights' bullet beginning '**Every plugin of the' in {notes} opens with a bold lead-in of 8 words; 2 to 7"),
+        (f"{PLAIN_BULLET}\n- **A long bullet:** " + " ".join(["word"] * 23), "the '## Highlights' bullet beginning '**A long bullet:** word' in {notes} is 26 words; at most 25"),
+        (f"{PLAIN_BULLET}\n- **Faster tables:** reads `CADD` tables faster.", "the '## Highlights' bullet beginning '**Faster tables:** reads `CADD`' in {notes} carries inline code; the list is plain words"),
+        (f"{PLAIN_BULLET}\n- **Plugin page:** see [the plugin page](docs/plugins.md) for each one.", "the '## Highlights' bullet beginning '**Plugin page:** see [the' in {notes} carries a link; the list is plain words"),
+        (f"{PLAIN_BULLET}\n- **Plugin page:** read https://example.org/plugins for each one.", "the '## Highlights' bullet beginning '**Plugin page:** read https://example.org/plugins' in {notes} carries a link; the list is plain words"),
+        (f"{PLAIN_BULLET}\n- **Plugin page:** read www.example.org for each one.", "the '## Highlights' bullet beginning '**Plugin page:** read www.example.org' in {notes} carries a link; the list is plain words"),
+        (f'{PLAIN_BULLET}\n- **Plugin page:** see <a href="docs/plugins.md">the plugin page</a> for each one.', "the '## Highlights' bullet beginning '**Plugin page:** see <a' in {notes} carries a link; the list is plain words"),
+        (f"{PLAIN_BULLET}\n- **Plugin page:** see [the plugin page][plugins] for each one.", "the '## Highlights' bullet beginning '**Plugin page:** see [the' in {notes} carries a link; the list is plain words"),
+        (f"{PLAIN_BULLET}\n- **Safer cache tools:** corrects the defect of #12.", "the '## Highlights' bullet beginning '**Safer cache tools:** corrects' in {notes} carries an issue or pull request number; the list is plain words"),
+        (f"{PLAIN_BULLET}\n- **Faster wide hosts:** runs faster under --fork.", "the '## Highlights' bullet beginning '**Faster wide hosts:** runs' in {notes} carries a flag; the list is plain words"),
+        (f"{PLAIN_BULLET}\n- **Thanks to a contributor:** @login wrote most of it.", "the '## Highlights' bullet beginning '**Thanks to a contributor:**' in {notes} carries a login or an e-mail address; the list is plain words"),
+        (f"{PLAIN_BULLET}\n- **Security reports:** write to security@example.org with the details.", "the '## Highlights' bullet beginning '**Security reports:** write to' in {notes} carries a login or an e-mail address; the list is plain words"),
+        (f"{PLAIN_BULLET}\n- **Faster plugins:** they run 2x faster.", "the '## Highlights' bullet beginning '**Faster plugins:** they run' in {notes} " + NOT_A_FIGURE),
+        (f"{PLAIN_BULLET}\n- **Lower memory use:** 40% lower on a whole genome.", "the '## Highlights' bullet beginning '**Lower memory use:** 40%' in {notes} " + NOT_A_FIGURE),
+        (f"{PLAIN_BULLET}\n- **Lower memory use:** under 4 GB on a whole genome.", "the '## Highlights' bullet beginning '**Lower memory use:** under' in {notes} " + NOT_A_FIGURE),
+        (f"{PLAIN_BULLET}\n- **Faster runs:** a whole genome annotates in 90 seconds.", "the '## Highlights' bullet beginning '**Faster runs:** a whole' in {notes} " + NOT_A_FIGURE),
+        (f"{PLAIN_BULLET}\n- **Faster plugins:** LoFTEE runs on 16 threads.", "the '## Highlights' bullet beginning '**Faster plugins:** LoFTEE runs' in {notes} " + NOT_A_FIGURE),
+        (f"{PLAIN_BULLET}\n- **Lower memory use:** a change of -30 on a whole genome.", "the '## Highlights' bullet beginning '**Lower memory use:** a' in {notes} " + NOT_A_FIGURE),
+        (f"{PLAIN_BULLET}\n- **Faster plugins:** they read 10-20 tables at once.", "the '## Highlights' bullet beginning '**Faster plugins:** they read' in {notes} " + NOT_A_FIGURE),
+        (f"{PLAIN_BULLET}\n- **Faster plugins:** CADD (+12.5%) and LoFTEE.", "the '## Highlights' bullet beginning '**Faster plugins:** CADD (+12.5%)' in {notes} " + NOT_A_FIGURE),
+        (f"{PLAIN_BULLET}\n- **Faster plugins:** CADD (12%) and LoFTEE.", "the '## Highlights' bullet beginning '**Faster plugins:** CADD (12%)' in {notes} " + NOT_A_FIGURE),
+        (f"{PLAIN_BULLET}\n- **Faster plugins:** CADD (up to +12%) and LoFTEE.", "the '## Highlights' bullet beginning '**Faster plugins:** CADD (up' in {notes} " + NOT_A_FIGURE),
+        (f"{PLAIN_BULLET}\n- **Faster plugins:** CADD, (+12%) and LoFTEE.", "the '## Highlights' bullet beginning '**Faster plugins:** CADD, (+12%)' in {notes} " + NOT_A_FIGURE),
+        (f"{PLAIN_BULLET}\n- **Faster builds:** compiling with Rust 2.5 times faster.", "the '## Highlights' bullet beginning '**Faster builds:** compiling with' in {notes} " + NOT_A_FIGURE),
+    ],
+)
+def test_the_list_is_refused_for_each_fault_by_its_line(tmp_path: Path, highlights: str, expected: str) -> None:
+    repo = plain_repo(tmp_path)
+    write_plain_notes(repo, f"Highlights\n\n{highlights}")
+    assert error(repo, *PLAIN) == f"{ERR}{expected.format(notes=plain_notes(repo))}\n"
+
+
+def test_every_notes_file_of_the_repository_from_1_1_0_passes_the_rules_of_the_list() -> None:
+    """Each `.github/release-notes/vX.Y.Z.md` of the repository whose page opens with `## Highlights` passes
+    the checks of the hand-written lines, so a list outside the rules fails here and not when a release
+    renders its page."""
+    spec = importlib.util.spec_from_file_location("render_release_notes", SCRIPT)
+    renderer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(renderer)
+    checked = []
+    for path in sorted((ROOT / ".github" / "release-notes").glob("v*.md")):
+        version = path.stem[1:]
+        if renderer.opens_with_highlights(version):
+            renderer.check_hand_written(renderer.hand_written(path), "", path, version)
+            checked.append(version)
+    assert PLAIN_VERSION in checked
+
+
+LIST_FIGURES = "the release record's highlight_figures"
+NO_FIGURES = "- **Faster plugins than 1.0.0:** CADD, SpliceAI and LoFTEE.\n- **Same results, drop-in upgrade:** every command as in 1.0.0."
+
+
+def test_each_figure_of_the_list_is_the_one_the_release_record_states_after_the_words_it_follows(tmp_path: Path) -> None:
+    """A figure of the list is held to the release record's `highlight_figures`: the words before it in its
+    bullet, bold marks and a closing colon set aside and case ignored, end with an entry's `after` words, and
+    the figure is that entry's. Of two entries whose words both stand there the longer is read, and an entry
+    the list does not show is no fault. A list with no figure is held to nothing, whatever the record holds
+    under the key."""
+    repo = plain_repo(tmp_path)
+    figures = {
+        "default use with no plugins": "+9%",
+        "no plugins": "+1%",  # these words end the same bullet's: the longer entry is the one read
+        "GNOMADC": "+12%",  # the list writes gnomADc
+        "Much  lower\nmemory use": "-30%",  # each run of white space reads as one space
+        "Faster plugins": "+7%",  # the list writes these words in bold, before a colon
+        "LoFTEE": "+110%",  # the list shows no figure for it
+    }
+    bullets = [
+        "- **Faster runs than 1.0.0:** Default use with no plugins (+9%).",
+        "- **Faster plugins:** (+7%) on the whole, gnomADc (+12%) and LoFTEE.",
+        "- **Much lower memory use (-30%):** a run loads only the parts of the cache its variants need.",
+    ]
+    edit_record(repo, "release", lambda r: state_figures(r, figures), PLAIN_VERSION)
+    write_plain_notes(repo, "Highlights\n\n" + "\n".join(bullets))
+    assert page(repo, *PLAIN).startswith("## Highlights\n\n" + "\n".join(bullets) + "\n\n## Changed\n")
+
+    # The shorter entry's figure is not the one read where the longer entry's words stand.
+    write_plain_notes(repo, "Highlights\n\n" + "\n".join(bullets).replace("(+9%)", "(+1%)"))
+    assert error(repo, *PLAIN) == (
+        f"{ERR}the '## Highlights' bullet beginning '**Faster runs than 1.0.0:**' in {plain_notes(repo)} carries the figure "
+        f"(+1%) after 'default use with no plugins'; {LIST_FIGURES} states (+9%) after those words\n"
+    )
+    # It is read where its own words stand alone.
+    write_plain_notes(repo, "Highlights\n\n" + "\n".join(bullets).replace("Default use with no plugins (+9%)", "runs with no plugins (+1%)"))
+    assert page(repo, *PLAIN).startswith("## Highlights\n\n- **Faster runs than 1.0.0:** runs with no plugins (+1%).\n")
+
+    # A list with no figure renders over a record without the block and over a block off its shape.
+    write_plain_notes(repo, f"Highlights\n\n{NO_FIGURES}")
+    held_to_nothing = page(repo, *PLAIN)
+    assert held_to_nothing.startswith(f"## Highlights\n\n{NO_FIGURES}\n\n## Changed\n")
+    for block in (None, "not a block", {"figures": [{"after": "CADD", "figure": "fast"}]}):
+        edit_record(repo, "release", lambda r, block=block: r.update(highlight_figures=block), PLAIN_VERSION)
+        assert page(repo, *PLAIN) == held_to_nothing
+    edit_record(repo, "release", lambda r: drop_keys(r, "highlight_figures"), PLAIN_VERSION)
+    assert page(repo, *PLAIN) == held_to_nothing
+
+
+def figure_entries(record: dict) -> list:
+    return record["highlight_figures"]["figures"]
+
+
+IN_PLAIN_LIST = "the '## Highlights' bullet beginning '**Faster plugins than 1.0.0:**' in {notes} carries the figure "
+NO_BLOCK = "and the release record holds no highlight_figures block, which states every figure of the list"
+FIGURE_PROBES = [  # the release record's edit over the block that states PLAIN_FIGURES, then the exact ERROR line under PLAIN_LIST
+    pytest.param(
+        lambda r: drop_keys(r, "highlight_figures"),
+        IN_PLAIN_LIST + f"(+12%) after 'plugins than 1.0.0: CADD', {NO_BLOCK}", id="a-figure-over-a-record-without-the-block",
+    ),
+    pytest.param(
+        lambda r: r.update(highlight_figures=None),
+        IN_PLAIN_LIST + f"(+12%) after 'plugins than 1.0.0: CADD', {NO_BLOCK}", id="a-figure-over-a-null-block",
+    ),
+    pytest.param(
+        lambda r: figure_entries(r).pop(),
+        IN_PLAIN_LIST + f"(+8%) after 'SpliceAI'; {LIST_FIGURES} states no figure after those words",
+        id="a-figure-the-block-does-not-state",
+    ),
+    pytest.param(
+        lambda r: figure_entries(r).clear(),
+        IN_PLAIN_LIST + f"(+12%) after 'plugins than 1.0.0: CADD'; {LIST_FIGURES} states no figure after those words",
+        id="a-figure-over-a-block-that-states-none",
+    ),
+    pytest.param(
+        lambda r: figure_entries(r)[0].update(after="ADD"),
+        IN_PLAIN_LIST + f"(+12%) after 'plugins than 1.0.0: CADD'; {LIST_FIGURES} states no figure after those words",
+        id="words-that-end-inside-a-word-of-the-list",
+    ),
+    pytest.param(
+        lambda r: figure_entries(r)[0].update(after="CADD,"),
+        IN_PLAIN_LIST + f"(+12%) after 'plugins than 1.0.0: CADD'; {LIST_FIGURES} states no figure after those words",
+        id="words-the-list-does-not-end-with",
+    ),
+    pytest.param(
+        lambda r: figure_entries(r)[1].update(figure="+9%"),
+        IN_PLAIN_LIST + f"(+8%) after 'SpliceAI'; {LIST_FIGURES} states (+9%) after those words",
+        id="another-figure-than-the-one-stated",
+    ),
+    pytest.param(
+        lambda r: figure_entries(r)[0].update(after="than 1.0.0: cadd", figure="-12%"),
+        IN_PLAIN_LIST + f"(+12%) after 'than 1.0.0: cadd'; {LIST_FIGURES} states (-12%) after those words",
+        id="the-stated-figure-under-the-other-sign",
+    ),
+    pytest.param(lambda r: r.update(highlight_figures=[1]), f"{LIST_FIGURES} is not an object", id="a-block-that-is-a-list"),
+    pytest.param(
+        lambda r: drop_keys(r["highlight_figures"], "figures"), f"{LIST_FIGURES} carries no figures", id="a-block-without-figures",
+    ),
+    pytest.param(
+        lambda r: r["highlight_figures"].update(figures={"CADD": "+12%"}),
+        f"{LIST_FIGURES}.figures is not a list", id="figures-that-are-not-a-list",
+    ),
+    pytest.param(
+        lambda r: figure_entries(r).append("LoFTEE (+110%)"),
+        f"{LIST_FIGURES}.figures[2] carries no after, figure", id="an-entry-that-is-not-an-object",
+    ),
+    pytest.param(
+        lambda r: drop_keys(figure_entries(r)[1], "after"), f"{LIST_FIGURES}.figures[1] carries no after", id="an-entry-without-after",
+    ),
+    pytest.param(
+        lambda r: drop_keys(figure_entries(r)[0], "figure"), f"{LIST_FIGURES}.figures[0] carries no figure", id="an-entry-without-figure",
+    ),
+    pytest.param(
+        lambda r: figure_entries(r)[1].update(after="  "),
+        f"{LIST_FIGURES}.figures[1] carries after that is not a non-empty string: '  '", id="an-after-of-white-space",
+    ),
+    pytest.param(
+        lambda r: figure_entries(r)[1].update(after="**:**"),
+        f"{LIST_FIGURES}.figures[1] carries after that is not a non-empty string: '**:**'", id="an-after-of-marks-alone",
+    ),
+    pytest.param(
+        lambda r: figure_entries(r)[0].update(after=["CADD"]),
+        f"{LIST_FIGURES}.figures[0] carries after that is not a non-empty string: ['CADD']", id="an-after-that-is-not-a-string",
+    ),
+    *(
+        pytest.param(
+            lambda r, figure=figure: figure_entries(r).append({"after": "LoFTEE", "figure": figure}),
+            f"{LIST_FIGURES}.figures[2] carries the figure {figure!r}; one of the form +N% or -N% is read",
+            id=f"a-figure-written-{name}",
+        )
+        for name, figure in (
+            ("without-a-sign", "12%"), ("with-a-decimal", "+12.5%"), ("as-zero", "+0%"), ("with-a-leading-zero", "+012%"),
+            ("in-parentheses", "(+12%)"), ("without-the-percent-sign", "+12"), ("as-a-number", 12), ("as-nothing", ""),
+            ("in-a-digit-of-another-script", "+1\N{ARABIC-INDIC DIGIT TWO}%"),
+        )
+    ),
+    pytest.param(
+        lambda r: figure_entries(r).append({"after": " cadd ", "figure": "+12%"}),
+        f"{LIST_FIGURES}.figures states a figure after 'cadd' twice", id="two-entries-of-the-same-words-in-another-case",
+    ),
+]
+
+
+@pytest.mark.parametrize("edit, expected", FIGURE_PROBES)
+def test_a_figure_the_release_record_does_not_state_is_refused_by_name_before_anything_is_printed(tmp_path: Path, edit, expected: str) -> None:
+    """Each refusal names the bullet, the figure and the words it follows, or the block's own fault: the block
+    is read whole once the list carries a figure, an entry the list does not show included."""
+    repo = plain_repo(tmp_path)
+    write_plain_notes(repo, f"Highlights\n\n{PLAIN_LIST}")
+    edit_record(repo, "release", edit, PLAIN_VERSION)
+    out = render(repo, *PLAIN)
+    assert (out.returncode, out.stdout, out.stderr) == (1, "", f"{ERR}{expected.format(notes=plain_notes(repo))}\n")
+
+
 def test_a_nested_changelog_keeps_every_bullet_on_the_flat_page_and_counts_its_changes(tmp_path: Path) -> None:
     """A CHANGELOG kind whose bullets are grouped by area (`- <Area>` with `  - ` entries) renders every line
     on the flat page, each entry's wrapped lines joined; the Highlights rule counts the entries, not the groups."""
@@ -780,15 +1132,23 @@ def test_x86_64_apple_darwin_archive_renders_its_bullet(tmp_path: Path) -> None:
     assert "SHA256SUMS lacks the archive for ['aarch64-apple-darwin']" in error(repo)
 
 
+MEASURED_BEFORE_1_1_0 = {  # a release record's own statement of the measured builds of a version before 1.1.0
+    "arm64": {"build_name": "sve", "target_cpu": "neoverse-v1"},
+    "x86_64": {"build_name": "avx2", "target_cpu": "x86-64-v3"},
+}
+
+
 def generic_cells(record: dict) -> None:
     """The campaign's generic-build cells: ClinVar GRCh38 on each architecture, named by `target_cpu`, beside the
-    measured build's cells; the measured build's own cells may name their CPU too."""
+    measured build's cells. The measured build's arm64 cell names its CPU too, the one the record's
+    `measured_builds` states: a cell that names a CPU is the measured build's by that block alone."""
     s02 = {a["arch"]: a for a in record["per_cell_aggregates"] if a["suite_id"] == "s02"}
     record["per_cell_aggregates"] += [
         {**s02["arm64"], "target_cpu": "generic", "median_sec": 14.0},  # 14.0 / 12.5
         {**s02["x86_64"], "target_cpu": "x86-64-v2", "median_sec": 24.05},  # 24.05 / 21.2
     ]
     s02["arm64"]["target_cpu"] = "neoverse-v1"
+    record["measured_builds"] = copy.deepcopy(MEASURED_BEFORE_1_1_0)
 
 
 def test_generic_archives_state_their_wall_time_against_the_measured_build_from_the_record(tmp_path: Path) -> None:
@@ -810,6 +1170,350 @@ def test_generic_archives_state_their_wall_time_against_the_measured_build_from_
     edit_record(repo, "release", lambda r: aggregate(r, "s02", "arm64").update(median_sec=12.5))
     edit_record(repo, "release", lambda r: next(a for a in r["per_cell_aggregates"] if a.get("target_cpu") == "generic").update(median_sec="slow"))
     assert "the per_cell_aggregates entry for s02 on arm64 of the generic build carries a median_sec that is not a number: 'slow'" in error(repo)
+
+
+PLAIN_DOWNLOAD = f"{REPO_URL}/releases/download/v{PLAIN_VERSION}"
+INSTALL_HEADER = ["| File | For | Needs | On a processor without it | SHA-256 |", "| --- | --- | --- | --- | --- |"]
+# Each download's cells between its file and its digest: who it is for, what it needs, what it does on a
+# processor without it. `{timed}` is a Linux build's wall time against the measured build of its architecture.
+INSTALL_CELLS = (
+    (
+        "Any x86 machine with SSE4.2: laptops, desktops, older servers, virtual machines that hide newer "
+        "instructions; {timed} | "
+        "SSE4.2, POPCNT (`x86-64-v2`): Intel from Nehalem (2008), AMD from Bulldozer (2011); glibc 2.17 or later | "
+        "Stops with one line that names a build from source; no download runs on an x86 processor without SSE4.2"
+    ),
+    (
+        "Machines with AVX2; {timed} | "
+        "AVX2, BMI2, FMA (`x86-64-v3`): Intel from Haswell (2013), AMD from Zen; glibc 2.17 or later | "
+        "Stops with one line that names the `generic` file"
+    ),
+    (
+        "Servers with AVX-512; the measured build | "
+        "AVX-512 F, BW, CD, DQ, VL (`x86-64-v4`): Intel Xeon from Skylake-SP (2017), AMD from Zen 4; glibc 2.17 or later | "
+        "Stops with one line that names the `avx2` file and the `generic` build; Intel laptop and desktop chips from Alder Lake "
+        "on, Intel E-core Xeons and AMD Zen 1 to 3 have no AVX-512"
+    ),
+    (
+        "Any 64-bit Arm machine: Linux containers on Apple-silicon Macs, older Arm servers, small boards; {timed} | "
+        "NEON (`generic`): AWS Graviton2, Ampere Altra, Raspberry Pi; glibc 2.17 or later | "
+        "No such processor: every 64-bit Arm processor has NEON"
+    ),
+    (
+        "Arm servers with SVE; {timed} | "
+        "SVE (`neoverse-v1`): AWS Graviton3 and newer; glibc 2.17 or later | "
+        "Stops with one line that names the `generic` file; AWS Graviton2, Ampere Altra and Apple M1 to M4 have no SVE"
+    ),
+    (
+        "Arm servers with SVE2; the measured build | "
+        "SVE2 (`neoverse-v2`): AWS Graviton4 and newer, Google Axion, Azure Cobalt 200; Azure Cobalt 100 by its "
+        "published feature list and a start under emulation, not a run on one; glibc 2.17 or later | "
+        "Stops with one line that names the `sve` file and the `generic` build; AWS Graviton3 has SVE and no SVE2"
+    ),
+    "Apple-silicon Macs on macOS 11 or later | Any Apple M-series (`apple-m1`) | No such Mac: every Apple-silicon Mac runs it",
+    "Intel Macs | AVX2, BMI2, FMA (`x86-64-v3`): every Intel Mac macOS 26 supports | An Intel Mac without AVX2 is not supported",
+)
+NOT_TIMED = {"x86_64": "wall time against the `avx512` build not measured", "aarch64": "wall time against the `sve2` build not measured"}
+PROFILES = f"vep-{PLAIN_VERSION}-training-profiles.tar.zst"
+PROFILES_ROW = (
+    f"| [`{PROFILES}`]({PLAIN_DOWNLOAD}/{PROFILES}) | Anyone rebuilding the Linux builds from the tag: the six profiles "
+    f"they are compiled with. Not needed to run `vep` | Nothing: it holds no program | Does not apply | `{'a' * 64}` |"
+)
+PROFILES_BULLET = (
+    "- Each of the six Linux builds is compiled with profile-guided optimisation from its own profile in "
+    f"`{PROFILES}`. The macOS builds, the Bioconda package and `cargo install` are compiled without one."
+)
+
+
+def install_rows(timed: dict[str, str] | None = None) -> list[str]:
+    """The table's eight rows over NAMED_BUILDS; `timed` gives a build's wall-time clause by its archive, and a
+    Linux build without one says its wall time against the measured build was not measured."""
+    rows = []
+    for (name, digest), cells in zip(NAMED_BUILDS.items(), INSTALL_CELLS, strict=True):
+        clause = (timed or {}).get(name, NOT_TIMED[name.split("-")[2]] if "linux-gnu" in name else "")
+        rows.append(f"| [`{name}`]({PLAIN_DOWNLOAD}/{name}) | {cells.format(timed=clause)} | `{digest}` |")
+    return rows
+
+
+def install_bullets_from_1_1_0(repo: Path) -> list[str]:
+    source, digest = next(iter(NAMED_SOURCE.items()))
+    return [
+        (
+            "- The `avx512` and `sve2` builds are the measured builds: the wall times on this page are theirs. Every other "
+            "build writes the same bytes."
+        ),
+        (
+            "- Not sure which to take: the `generic` build runs on every 64-bit Arm machine and on every x86 machine with "
+            "SSE4.2. A Linux build started on a processor that lacks what it needs stops with one line that says what to "
+            "use instead."
+        ),
+        (
+            "- Each archive unpacks to a folder of its own name holding `vep`, `vep-cache-builder` and `vep-cache-converter`. "
+            f"To compile for the machine at hand, build from source (Rust {declared_msrv(repo)} or later): "
+            '`RUSTFLAGS="-C target-cpu=native" cargo build --release --locked`'
+        ),
+        (
+            f"- Container image: `docker pull ghcr.io/natera-open-source/vep-rs:{PLAIN_VERSION}` (linux/amd64 and linux/arm64, "
+            "the `generic` build of each; the single-platform tags `1.1.0-avx2` and `1.1.0-avx512` (linux/amd64) and "
+            "`1.1.0-sve` and `1.1.0-sve2` (linux/arm64) hold the build each names; every image adds `bgzip`, `tabix` and `ps`)"
+        ),
+        (
+            f"- Built by the [release workflow]({REPO_URL}/actions/workflows/release.yml) from tag `v{PLAIN_VERSION}` "
+            f"(commit `{COMMIT}`) with Rust {TOOLCHAIN}; every file in [`SHA256SUMS`]({PLAIN_DOWNLOAD}/SHA256SUMS) carries a "
+            "GitHub build-provenance attestation: `gh attestation verify <file> --repo natera-open-source/vep-rs`"
+        ),
+        (
+            f"- [`{source}`]({PLAIN_DOWNLOAD}/{source}) is `git archive --format=tar.gz --prefix=vep-rs-{PLAIN_VERSION}/ "
+            f"v{PLAIN_VERSION}`; sha256 `{digest}`"
+        ),
+    ]
+
+
+def plain_page(repo: Path) -> str:
+    write_plain_notes(repo, f"Highlights\n\n{PLAIN_LIST}")
+    return page(repo, *PLAIN)
+
+
+def install_section(body: str) -> str:
+    return body.split("## Install\n\n")[1].split("\n\n## Cite")[0]
+
+
+def test_install_from_1_1_0_is_one_table_a_row_per_download_then_the_bullets(tmp_path: Path) -> None:
+    """A page from 1.1.0 lists its downloads in one table, in the renderer's order whatever SHA256SUMS': the
+    three Linux builds of x86_64, the three of aarch64, then the two macOS builds, each with who it is for,
+    what it needs (the instruction set, the compiler's target name, the processors, a Linux build's measured
+    glibc floor), what it does on a processor without it, and its digest. The `avx512` and `sve2` rows are the
+    measured builds, and each other Linux row states its wall time against the measured build of its
+    architecture, here not measured. Six bullets follow, and no line of the section speaks of a fault."""
+    repo = plain_repo(tmp_path)
+    floors = {n: "2.17" for n in NAMED_LINUX} | {NAMED_LINUX[4]: "2.28"}
+    write_floors(repo, floors)
+    section = install_section(plain_page(repo))
+    table, bullets = section.split("\n\n")
+    rows = install_rows()
+    rows[4] = rows[4].replace("glibc 2.17 or later", "glibc 2.28 or later")
+    assert table.splitlines() == INSTALL_HEADER + rows
+    assert bullets.splitlines() == install_bullets_from_1_1_0(repo)
+    assert "illegal-instruction" not in section and "CPU floor" not in section
+    assert [row.split("`")[1] for row in table.splitlines()[2:]] == list(NAMED_BUILDS)
+    assert "glibc" not in "".join(table.splitlines()[-2:])
+
+
+def test_install_from_1_1_0_lists_the_training_profiles_when_sha256sums_carries_them(tmp_path: Path) -> None:
+    """A SHA256SUMS that lists the training profiles adds their row after the eight downloads, saying they are
+    not needed to run `vep`, and the bullet that says which builds are compiled with one; the page changes by
+    those two lines alone, and a release without the file renders neither."""
+    repo = plain_repo(tmp_path)
+    without = plain_page(repo)
+    assert "training-profiles" not in without and "profile-guided" not in without
+    write_named_sums(repo, {**NAMED_BUILDS, **NAMED_SOURCE, PROFILES: "a" * 64})
+    body = plain_page(repo)
+    table, bullets = install_section(body).split("\n\n")
+    assert table.splitlines() == INSTALL_HEADER + install_rows() + [PROFILES_ROW]
+    expected = install_bullets_from_1_1_0(repo)
+    assert bullets.splitlines() == expected[:2] + [PROFILES_BULLET] + expected[2:]
+    assert body.replace(f"{PROFILES_ROW}\n", "").replace(f"{PROFILES_BULLET}\n", "") == without
+
+
+def test_install_from_1_1_0_needs_all_eight_downloads_under_their_build_names(tmp_path: Path) -> None:
+    """Every download of the table is required; an archive under a name release 1.0.0 gave it is an archive of
+    no known target, and each Linux build needs its measured glibc floor."""
+    repo = plain_repo(tmp_path)
+    write_plain_notes(repo, f"Highlights\n\n{PLAIN_LIST}")
+    everything = {**NAMED_BUILDS, **NAMED_SOURCE}
+    for name in NAMED_BUILDS:
+        write_named_sums(repo, {n: d for n, d in everything.items() if n != name})
+        target = name.removeprefix(f"vep-{PLAIN_VERSION}-").removesuffix(".tar.gz")
+        assert error(repo, *PLAIN) == f"{ERR}SHA256SUMS lacks the archive for ['{target}']\n"
+    for old in ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu-v2", "aarch64-unknown-linux-gnu"):
+        name = f"vep-{PLAIN_VERSION}-{old}.tar.gz"
+        write_named_sums(repo, {**everything, name: "b" * 64})
+        assert error(repo, *PLAIN) == f"{ERR}SHA256SUMS lists ['{name}'], archives of no known target\n"
+    write_named_sums(repo, {n: d for n, d in everything.items() if n not in NAMED_SOURCE})
+    assert error(repo, *PLAIN) == f"{ERR}SHA256SUMS lacks vep-rs-{PLAIN_VERSION}.tar.gz\n"
+    write_named_sums(repo, everything)
+    write_floors(repo, {n: "2.17" for n in NAMED_LINUX[:-1]})
+    assert f"has no glibc floor for ['{NAMED_LINUX[-1]}']" in error(repo, *PLAIN)
+
+
+def named_build_cells(record: dict) -> None:
+    """ClinVar GRCh38 cells of three builds beside the measured ones, each named by its `target_cpu`; the
+    measured build's cell names its own on arm64 and none on x86_64, and the record states its measured
+    builds, by which alone a cell that names a `target_cpu` is the measured build's."""
+    s02 = {a["arch"]: a for a in record["per_cell_aggregates"] if a["suite_id"] == "s02"}
+    record["per_cell_aggregates"] += [
+        {**s02["arm64"], "target_cpu": "generic", "median_sec": 14.0},  # 14.0 / 12.5
+        {**s02["x86_64"], "target_cpu": "x86-64-v2", "median_sec": 24.05},  # 24.05 / 21.2
+        {**s02["x86_64"], "target_cpu": "x86-64-v3", "median_sec": 21.73},  # 21.73 / 21.2
+    ]
+    s02["arm64"]["target_cpu"] = "neoverse-v2"
+    record["measured_builds"] = copy.deepcopy(MEASURED_BUILDS)
+
+
+def test_install_from_1_1_0_states_each_other_build_against_the_measured_build_from_the_record(tmp_path: Path) -> None:
+    """From 1.1.0 the measured builds are `avx512` and `sve2`: a record cell without `target_cpu`, or naming
+    `x86-64-v4` or `neoverse-v2` in a record whose `measured_builds` states them, is theirs, and a cell naming
+    another build's `target_cpu` gives that build's row its wall time as a multiple of the measured build's on
+    ClinVar GRCh38. A build the record does not time says so, the concordance section reads as before, and a
+    cell naming `neoverse-v1`, the measured build of a version before 1.1.0, is the `sve` build's."""
+    repo = plain_repo(tmp_path)
+    records = repo / "docs" / "concordance-provenance"
+    for old in records.glob(f"*-v{PLAIN_VERSION}.json"):
+        old.unlink()
+    release, population = six_dataset_records()
+    state_figures(release, PLAIN_FIGURES)
+    (records / f"six-dataset-release-v{PLAIN_VERSION}.json").write_text(json.dumps(release))
+    (records / f"six-dataset-population-v{PLAIN_VERSION}.json").write_text(json.dumps(population))
+
+    def edit(change) -> None:
+        path = records / f"six-dataset-release-v{PLAIN_VERSION}.json"
+        record = json.loads(path.read_text())
+        change(record)
+        path.write_text(json.dumps(record))
+
+    before = plain_page(repo)
+    assert install_section(before).split("\n\n")[0].splitlines() == INSTALL_HEADER + install_rows()
+    edit(named_build_cells)
+    body = plain_page(repo)
+    x86_generic, avx2, _, arm_generic, _, _, _, _ = NAMED_BUILDS
+    timed = {
+        x86_generic: "1.13 times the `avx512` build's wall time on ClinVar GRCh38",
+        avx2: "1.03 times the `avx512` build's wall time on ClinVar GRCh38",
+        arm_generic: "1.12 times the `sve2` build's wall time on ClinVar GRCh38",
+    }
+    assert install_section(body).split("\n\n")[0].splitlines() == INSTALL_HEADER + install_rows(timed)
+    assert concordance_section(body) == concordance_section(before)
+    edit(lambda r: aggregate(r, "s02", "x86_64").update(target_cpu="x86-64-v4"))
+    assert plain_page(repo) == body
+    edit(lambda r: aggregate(r, "s02", "arm64").update(target_cpu="neoverse-v1"))
+    assert error(repo, *PLAIN) == f"{ERR}the release record has 0 per_cell_aggregates entries for s02 on arm64; one is read\n"
+
+
+MEASURED_BUILDS = {  # a release record's own statement of its measured builds, as the Install table from 1.1.0 marks them
+    "arm64": {"build_name": "sve2", "target_cpu": "neoverse-v2"},
+    "x86_64": {"build_name": "avx512", "target_cpu": "x86-64-v4"},
+}
+MEASURED = "the release record's measured_builds"
+
+
+def plain_six_dataset_repo(tmp_path: Path) -> Path:
+    """`plain_repo` over records of the six-dataset shape under PLAIN_VERSION, the release record stating the
+    figures of PLAIN_LIST."""
+    repo = plain_repo(tmp_path)
+    records = repo / "docs" / "concordance-provenance"
+    for old in records.glob(f"*-v{PLAIN_VERSION}.json"):
+        old.unlink()
+    release, population = six_dataset_records()
+    state_figures(release, PLAIN_FIGURES)
+    (records / f"six-dataset-release-v{PLAIN_VERSION}.json").write_text(json.dumps(release))
+    (records / f"six-dataset-population-v{PLAIN_VERSION}.json").write_text(json.dumps(population))
+    return repo
+
+
+def test_a_release_record_that_names_its_measured_builds_is_held_to_the_builds_the_install_table_marks(tmp_path: Path) -> None:
+    """A release record that carries `measured_builds` states the measured build of each architecture by its
+    name and its `target_cpu`. Under 1.1.0 the two are the builds the Install table marks, `sve2` and `avx512`,
+    and the page reads as it does over a record without the block whose measured cells name no `target_cpu`;
+    in a record without the block a cell that names one is never the measured build's. A block that names
+    another build, by its name or by its `target_cpu`, or is off its shape, a null one included, is refused by
+    name on either shape of record."""
+    repo = plain_six_dataset_repo(tmp_path)
+
+    def edit(change) -> None:
+        edit_record(repo, "release", change, PLAIN_VERSION)
+
+    edit(named_build_cells)
+    stated = plain_page(repo)
+    # The record without the block, its measured cells naming no target, renders the same page.
+    edit(lambda r: drop_keys(r, "measured_builds"))
+    edit(lambda r: drop_keys(aggregate(r, "s02", "arm64"), "target_cpu"))
+    assert plain_page(repo) == stated
+    # Without the block a cell that names a target is another build's, the target of the build the table marks included.
+    edit(lambda r: aggregate(r, "s02", "arm64").update(target_cpu="neoverse-v2"))
+    assert error(repo, *PLAIN) == f"{ERR}the release record has 0 per_cell_aggregates entries for s02 on arm64; one is read\n"
+    edit(lambda r: r.update(measured_builds=copy.deepcopy(MEASURED_BUILDS)))
+    assert plain_page(repo) == stated
+    # A cell without `target_cpu` beside the one naming the block's target is a second cell of the measured build.
+    edit(lambda r: r["per_cell_aggregates"].append({k: v for k, v in aggregate(r, "s02", "arm64").items() if k != "target_cpu"}))
+    assert error(repo, *PLAIN) == f"{ERR}the release record has 2 per_cell_aggregates entries for s02 on arm64; one is read\n"
+    edit(lambda r: r["per_cell_aggregates"].pop())
+    edit(lambda r: r.update(measured_builds=None))
+    assert error(repo, *PLAIN) == f"{ERR}{MEASURED} is not an object\n"
+    marks ={arch: f"the Install table of 1.1.0 marks {b['build_name']} ({b['target_cpu']}) as the measured build" for arch, b in MEASURED_BUILDS.items()}
+    probes = (
+        (lambda b: b["arm64"].update(build_name="sve", target_cpu="neoverse-v1"), f"{MEASURED}.arm64 names the build sve (neoverse-v1); {marks['arm64']}"),
+        (lambda b: b["x86_64"].update(target_cpu="x86-64-v3"), f"{MEASURED}.x86_64 names the build avx512 (x86-64-v3); {marks['x86_64']}"),
+        (lambda b: b["x86_64"].update(build_name="avx2"), f"{MEASURED}.x86_64 names the build avx2 (x86-64-v4); {marks['x86_64']}"),
+        (lambda b: b["arm64"].update(build_name="SVE2"), f"{MEASURED}.arm64 names the build SVE2 (neoverse-v2); {marks['arm64']}"),
+        (lambda b: drop_keys(b, "x86_64"), f"{MEASURED} carries no x86_64"),
+        (lambda b: b.clear(), f"{MEASURED} carries no arm64, x86_64"),
+        (lambda b: drop_keys(b["arm64"], "build_name"), f"{MEASURED}.arm64 carries no build_name"),
+        (lambda b: b["x86_64"].update(target_cpu=None), f"{MEASURED}.x86_64 carries no target_cpu"),
+        (lambda b: b.update(arm64="sve2"), f"{MEASURED}.arm64 carries no build_name, target_cpu"),
+        (lambda b: b["x86_64"].update(target_cpu=4), f"{MEASURED}.x86_64 carries target_cpu that is not a non-empty string: 4"),
+        (lambda b: b["arm64"].update(build_name=" "), f"{MEASURED}.arm64 carries build_name that is not a non-empty string: ' '"),
+    )
+    for change, expected in probes:
+        block = copy.deepcopy(MEASURED_BUILDS)
+        change(block)
+        edit(lambda r, block=block: r.update(measured_builds=block))
+        out = render(repo, *PLAIN)
+        assert (out.returncode, out.stdout, out.stderr) == (1, "", f"{ERR}{expected}\n")
+    edit(lambda r: r.update(measured_builds=["sve2", "avx512"]))
+    assert error(repo, *PLAIN) == f"{ERR}{MEASURED} is not an object\n"
+
+    # A record of the shape with the chromosome 21 table reads the block for its Install table.
+    repo = plain_repo(tmp_path / "chromosome-21")
+    before = plain_page(repo)
+    edit_record(repo, "release", lambda r: r.update(measured_builds=copy.deepcopy(MEASURED_BUILDS)), PLAIN_VERSION)
+    assert plain_page(repo) == before
+    edit_record(repo, "release", lambda r: r["measured_builds"]["arm64"].update(build_name="sve", target_cpu="neoverse-v1"), PLAIN_VERSION)
+    assert error(repo, *PLAIN) == f"{ERR}{MEASURED}.arm64 names the build sve (neoverse-v1); {marks['arm64']}\n"
+
+
+def test_a_version_before_1_1_0_reads_the_measured_targets_a_release_record_names(tmp_path: Path) -> None:
+    """A page before 1.1.0 has no table of named builds to hold a `measured_builds` block to: the block's
+    `target_cpu` per architecture is the measured build's. A block naming `neoverse-v1` and `x86-64-v3`, the
+    measured builds of such a version, over a cell that names `neoverse-v1` renders the page of the record
+    without the block whose measured cells name no target. Without the block a cell naming `neoverse-v1` is
+    never the measured build's; once the block names another target, that cell is another build's, and a cell
+    naming the block's target is the measured build's."""
+    repo = six_dataset_repo(tmp_path)
+    with_generic_archives(repo, {n: "2.17" for n in {**DIGESTS, **GENERIC_DIGESTS} if "linux-gnu" in n})
+    edit_record(repo, "release", generic_cells)
+    stated = page(repo)
+    assert "1.12 times the neoverse-v1 build's wall time on ClinVar GRCh38" in stated
+    edit_record(repo, "release", lambda r: drop_keys(r, "measured_builds"))
+    assert error(repo) == f"{ERR}the release record has 0 per_cell_aggregates entries for s02 on arm64; one is read\n"
+    edit_record(repo, "release", lambda r: drop_keys(aggregate(r, "s02", "arm64"), "target_cpu"))
+    assert page(repo) == stated
+    block = copy.deepcopy(MEASURED_BEFORE_1_1_0)
+    edit_record(repo, "release", lambda r: r.update(measured_builds=block))
+    assert page(repo) == stated
+    edit_record(repo, "release", lambda r: aggregate(r, "s02", "arm64").update(target_cpu="neoverse-v1"))
+    assert page(repo) == stated
+    edit_record(repo, "release", lambda r: r["measured_builds"]["arm64"].update(build_name="sve2", target_cpu="neoverse-v2"))
+    assert error(repo) == f"{ERR}the release record has 0 per_cell_aggregates entries for s02 on arm64; one is read\n"
+    edit_record(repo, "release", lambda r: aggregate(r, "s02", "arm64").update(target_cpu="neoverse-v2"))
+    assert concordance_section(page(repo)) == concordance_section(stated)
+    edit_record(repo, "release", lambda r: r.update(measured_builds={"arm64": block["arm64"]}))
+    assert error(repo) == f"{ERR}{MEASURED} carries no x86_64\n"
+
+
+def test_build_names_and_the_install_table_begin_at_1_1_0() -> None:
+    """A version from 1.1.0 carries build names, with `avx512` and `sve2` measured; a version before it keeps
+    the archives without a suffix as its measured ones."""
+    spec = importlib.util.spec_from_file_location("render_release_notes", SCRIPT)
+    renderer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(renderer)
+    assert [renderer.names_builds(v) for v in ("0.3.2", "1.0.0", "1.1.0", "1.1.1", "1.10.0", "2.0.0")] == [
+        False, False, True, True, True, True,
+    ]
+    assert renderer.measured_cpu("1.0.0") == {"arm64": "neoverse-v1", "x86_64": "x86-64-v3"}
+    assert renderer.measured_cpu("1.1.0") == {"arm64": "neoverse-v2", "x86_64": "x86-64-v4"}
+    assert renderer.build_names("x86_64") == ["generic", "avx2", "avx512"]
+    assert renderer.build_names("arm64") == ["generic", "sve", "sve2"]
+    assert [name.removeprefix(f"vep-{PLAIN_VERSION}-").removesuffix(".tar.gz") for name in NAMED_BUILDS] == list(renderer.BUILDS)
 
 
 def test_cite_and_source_archive_carry_the_version_doi_when_minted(tmp_path: Path) -> None:
@@ -2016,6 +2720,389 @@ def test_a_malformed_same_day_block_is_refused_by_name_before_anything_is_printe
     assert (out.returncode, out.stdout, out.stderr) == (1, "", f"{ERR}{expected}\n")
 
 
+COMPRESSED = "the population record's compressed_output_wall_time"
+COMPRESSED_SUMS = {  # part: its summed wall time on arm64, then on x86_64; three are halves, to pin ROUND_HALF_UP
+    "vep_rs": (512.5, 733.49),
+    "previous_release": (560.0, 1_234.5),
+    "ensembl_vep": (255_393.92, 261_000.5),
+}
+COMPRESSED_SENTENCE = (
+    "gnomAD v4.1 with compressed output (`--compress_output bgzip`): each figure is the wall time summed over the "
+    "dataset's chromosomes, beside the plain-output figures of the table above."
+)
+COMPRESSED_HEADER = ["| Tool | ARM (s) | x86 (s) |", "| --- | --- | --- |"]
+# Each part's row, its sums rounded by hand: 512.5, 1,234.5 and 261,000.5 are halves and round up, where rounding
+# half to even gives 512, 1,234 and 261,000.
+COMPRESSED_ROWS = {
+    "vep_rs": "| vep-rs {version} | 513 | 733 |",
+    "previous_release": "| vep-rs {previous}, timed the same day | 560 | 1,235 |",
+    "ensembl_vep": "| Ensembl VEP 116.3 | 255,394 | 261,001 |",
+}
+NO_ROW = "fastVEP v0.6.2's documentation says that it writes no made-up compressed output, so it has no row."
+
+
+def compressed_part(engine: str, engine_version: str, sums: tuple[float, float]) -> dict:
+    """One part of a `compressed_output_wall_time` block: a tool's `per_dataset` rows of gnomAD v4.1, arm64 before
+    x86_64, among keys the renderer does not read."""
+    dataset, label, assembly, *_ = POPULATION[0]
+    return {
+        "engine": engine, "engine_version": engine_version, "instance_types": dict(COMPUTE), "n_clones_per_cell": 5, "per_cell": [],
+        "per_dataset": [
+            {"dataset": dataset, "label": label, "assembly": assembly, "arch": arch, "n_cells": 2, "sum_of_cell_medians_sec": seconds}
+            for arch, seconds in zip(("arm64", "x86_64"), sums)
+        ],
+    }
+
+
+def compressed_block(version: str = VERSION, previous: str = PREVIOUS) -> dict:
+    """A `compressed_output_wall_time` block of every part over gnomAD v4.1: the release `version`, the release
+    tagged `previous` timed the same day, Ensembl VEP 116.3 and a tool with no row. Neither stored ratio is what
+    its two sums divide to."""
+    dataset, label, assembly, *_ = POPULATION[0]
+    return {
+        "arguments": "--compress_output bgzip", "dataset": dataset, "assembly": assembly, "label": label, "note": "A fixture.",
+        "vep_rs": compressed_part("vep-rs", f"v{version}", COMPRESSED_SUMS["vep_rs"]),
+        "previous_release": compressed_part("vep-rs", previous, COMPRESSED_SUMS["previous_release"]),
+        "ensembl_vep": {
+            **compressed_part("ensembl_vep", "release_116.3", COMPRESSED_SUMS["ensembl_vep"]), "engine_extra_args": "--compress_output bgzip",
+        },
+        "ratio_release_over_previous": {"arm64": 0.111, "x86_64": 0.222},
+        "absent": [{
+            "engine": "fastvep", "name": "fastVEP", "reason": "a made-up reason",
+            "stated_by": {
+                "version": "v0.6.2", "commit": "c" * 40,
+                "statements": [{"file": "docs/MADE_UP.md", "line": 30, "words": "made-up words", "says": "it writes no made-up compressed output"}],
+            },
+        }],
+    }
+
+
+def compressed(record: dict) -> dict:
+    return record["compressed_output_wall_time"]
+
+
+def compressed_lines(parts: tuple[str, ...] = tuple(COMPRESSED_ROWS), no_row: str = NO_ROW, version: str = VERSION, previous: str = PREVIOUS[1:]) -> str:
+    """The blocks a `compressed_output_wall_time` block adds to the page: the sentence, the table with a row for
+    each of `parts`, and the sentences on the tools with no row."""
+    rows = [COMPRESSED_ROWS[part].format(version=version, previous=previous) for part in parts]
+    return "\n\n".join([COMPRESSED_SENTENCE, "\n".join(COMPRESSED_HEADER + rows), *([no_row] if no_row else [])])
+
+
+def test_compressed_output_wall_times_render_after_the_whole_genome_table_beside_its_figures(tmp_path: Path) -> None:
+    """A population record without a `compressed_output_wall_time` block renders the page as it stands; one with
+    the block gains, between the whole-genome table and the structural-variant caption, a sentence naming the
+    dataset and the arguments, a table of each part's summed wall time per architecture in whole seconds, and a
+    sentence on the tool with no row. Nothing else on the page moves: the whole-genome table and the same-day
+    sentence keep the plain-output figures, and neither stored ratio of the block is stated."""
+    repo = six_dataset_repo(tmp_path)
+    edit_record(repo, "population", lambda r: r.update(previous_release_wall_time=six_dataset_same_day_block()))
+    without = page(repo)
+    _, table, sv_caption, _ = expected_six_dataset_section()
+    assert without.count(f"{table}\n\n{sv_caption}") == 1 and "compressed" not in without
+    edit_record(repo, "population", lambda r: r.update(compressed_output_wall_time=compressed_block()))
+    body = page(repo)
+    assert body == without.replace(f"{table}\n\n{sv_caption}", f"{table}\n\n{compressed_lines()}\n\n{sv_caption}")
+    assert same_day_sentence(SAME_DAY_FIGURES) in body and "0.11" not in body and "0.22" not in body
+    assert len(body.splitlines()) == len(without.splitlines()) + 10
+
+    # Ensembl VEP's row is labelled from the block's own engine version, not the plain-output block's or the reference's.
+    assert "Ensembl VEP 116.3" not in without and "Whole genome against Ensembl VEP 116.2" in body
+    edit_record(repo, "population", lambda r: compressed(r)["ensembl_vep"].update(engine_version="117.0"))
+    assert "| Ensembl VEP 117.0 | 255,394 | 261,001 |" in page(repo)
+    edit_record(repo, "population", lambda r: compressed(r)["ensembl_vep"].update(engine_version="release_116.3"))
+
+    # The rows follow the page's order and name ARM before x86, whatever the block's order.
+    def reorder(record: dict) -> None:
+        block = compressed(record)
+        record["compressed_output_wall_time"] = {key: block[key] for key in reversed(block)}
+        for part in COMPRESSED_ROWS:
+            block[part]["per_dataset"].reverse()
+
+    edit_record(repo, "population", reorder)
+    assert page(repo) == body
+
+    # A row for each part the block carries, and a sentence for each tool with no row.
+    for dropped, kept in (
+        (("previous_release", "ratio_release_over_previous"), ("vep_rs", "ensembl_vep")),
+        (("ensembl_vep",), ("vep_rs", "previous_release")),
+        (("previous_release", "ensembl_vep"), ("vep_rs",)),
+    ):
+        edit_record(repo, "population", lambda r: r.update(compressed_output_wall_time=compressed_block()))
+        edit_record(repo, "population", lambda r, dropped=dropped: drop_keys(compressed(r), *dropped))
+        assert f"{table}\n\n{compressed_lines(kept)}\n\n{sv_caption}" in page(repo)
+    edit_record(repo, "population", lambda r: drop_keys(compressed(r), "absent"))
+    assert f"{table}\n\n{compressed_lines(('vep_rs',), '')}\n\n{sv_caption}" in page(repo)
+    edit_record(repo, "population", lambda r: compressed(r).update(absent=[]))
+    assert f"{table}\n\n{compressed_lines(('vep_rs',), '')}\n\n{sv_caption}" in page(repo)
+
+    def more_statements(record: dict) -> None:
+        record["compressed_output_wall_time"] = compressed_block()
+        entry = compressed(record)["absent"][0]
+        entry["stated_by"]["statements"] += [{"says": "it reads a made-up table "}, {"says": "its made-up output is plain text"}]
+        compressed(record)["absent"].append(
+            {"name": "otherVEP", "stated_by": {"version": "2.0", "statements": [{"says": "it has no made-up option"}]}}
+        )
+
+    edit_record(repo, "population", more_statements)
+    no_rows = (
+        "fastVEP v0.6.2's documentation says that it writes no made-up compressed output, that it reads a made-up table and "
+        "that its made-up output is plain text, so it has no row. otherVEP v2.0's documentation says that it has no made-up "
+        "option, so it has no row."
+    )
+    assert f"{table}\n\n{compressed_lines(no_row=no_rows)}\n\n{sv_caption}" in page(repo)
+
+    # A null block is an absent one.
+    edit_record(repo, "population", lambda r: r.update(compressed_output_wall_time=None))
+    assert page(repo) == without
+
+
+def test_a_record_not_of_the_six_dataset_shape_carrying_a_compressed_output_block_is_refused(tmp_path: Path) -> None:
+    repo = fixture_repo(tmp_path)
+    edit_record(repo, "population", lambda r: r.update(compressed_output_wall_time=compressed_block()))
+    assert error(repo) == (
+        f"{ERR}{COMPRESSED} is rendered before the structural-variant table, which only a record of the six-dataset shape carries\n"
+    )
+
+
+def compressed_row(record: dict, part: str, index: int) -> dict:
+    return compressed(record)[part]["per_dataset"][index]
+
+
+def stated_by(record: dict) -> dict:
+    return compressed(record)["absent"][0]["stated_by"]
+
+
+NO_STATEMENT = f"{COMPRESSED}.absent[0].stated_by.statements is not a list of statements that each say something"
+BACKTICK = "that holds a backtick, which the page reads as the edge of a code span"
+COMPRESSED_PROBES = [  # the population record's edit over the fixture block, then the exact ERROR line
+    pytest.param(lambda r: r.update(compressed_output_wall_time=[1]), f"{COMPRESSED} is not an object", id="a-block-that-is-a-list"),
+    pytest.param(lambda r: drop_keys(compressed(r), "vep_rs"), f"{COMPRESSED} carries no vep_rs", id="no-released-part"),
+    pytest.param(
+        lambda r: drop_keys(compressed(r), "label", "arguments", "dataset"),
+        f"{COMPRESSED} carries no label, arguments, dataset", id="no-label-arguments-or-dataset",
+    ),
+    pytest.param(
+        lambda r: compressed(r).update(label=41), f"{COMPRESSED} carries label that is not one line of text: 41", id="a-label-that-is-not-text",
+    ),
+    pytest.param(
+        lambda r: compressed(r).update(arguments="--compress_output\nbgzip"),
+        f"{COMPRESSED} carries arguments that is not one line of text: '--compress_output\\nbgzip'", id="arguments-on-two-lines",
+    ),
+    pytest.param(
+        lambda r: compressed(r).update(arguments=" "), f"{COMPRESSED} carries arguments that is not one line of text: ' '", id="empty-arguments",
+    ),
+    pytest.param(
+        lambda r: compressed(r).update(label="gnomAD v4.1,\rwhole genome"),
+        f"{COMPRESSED} carries label that is not one line of text: 'gnomAD v4.1,\\rwhole genome'", id="a-label-on-two-lines-by-a-carriage-return",
+    ),
+    pytest.param(
+        lambda r: compressed(r).update(label="gnomAD `v4.1, whole genome"),
+        f"{COMPRESSED} carries label {BACKTICK}: 'gnomAD `v4.1, whole genome'", id="a-label-with-a-backtick",
+    ),
+    pytest.param(
+        lambda r: compressed(r).update(arguments="--compress_output `bgzip`"),
+        f"{COMPRESSED} carries arguments {BACKTICK}: '--compress_output `bgzip`'", id="arguments-with-a-backtick",
+    ),
+    pytest.param(
+        lambda r: compressed(r).update(dataset="clinvar_grch38"),
+        f"{COMPRESSED} names the dataset 'clinvar_grch38', no population dataset of the whole-genome table",
+        id="a-dataset-the-table-does-not-carry",
+    ),
+    pytest.param(
+        lambda r: compressed(r).update(dataset=["gnomad_v4.1_genomes"]),
+        f"{COMPRESSED} names the dataset ['gnomad_v4.1_genomes'], no population dataset of the whole-genome table",
+        id="a-dataset-that-is-not-a-string",
+    ),
+    pytest.param(
+        lambda r: drop_keys(compressed(r)["vep_rs"], "engine_version"),
+        f"{COMPRESSED}.vep_rs carries no engine_version", id="a-released-part-without-its-version",
+    ),
+    pytest.param(
+        lambda r: drop_keys(compressed(r)["ensembl_vep"], "engine_version"),
+        f"{COMPRESSED}.ensembl_vep carries no engine_version", id="an-ensembl-vep-part-without-its-version",
+    ),
+    pytest.param(
+        lambda r: drop_keys(compressed(r)["previous_release"], "per_dataset"),
+        f"{COMPRESSED}.previous_release carries no per_dataset", id="a-part-without-its-rows",
+    ),
+    pytest.param(
+        lambda r: compressed(r).update(ensembl_vep="release_116.3"),
+        f"{COMPRESSED}.ensembl_vep carries no engine_version, per_dataset", id="a-part-that-is-not-an-object",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["vep_rs"].update(per_dataset={}),
+        f"{COMPRESSED}.vep_rs.per_dataset is not a list", id="rows-that-are-not-a-list",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["vep_rs"].update(per_dataset=[]),
+        f"{COMPRESSED}.vep_rs.per_dataset carries no row for arm64, x86_64", id="a-part-with-no-row",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["ensembl_vep"]["per_dataset"].pop(),
+        f"{COMPRESSED}.ensembl_vep.per_dataset carries no row for x86_64", id="a-part-on-one-architecture-only",
+    ),
+    pytest.param(
+        lambda r: compressed_row(r, "previous_release", 1).update(arch="arm64"),
+        f"{COMPRESSED}.previous_release.per_dataset carries arm64 twice", id="an-architecture-with-two-rows",
+    ),
+    pytest.param(
+        lambda r: compressed_row(r, "vep_rs", 0).update(arch="riscv64"),
+        f"{COMPRESSED}.vep_rs.per_dataset[0] names the architecture 'riscv64'; one of arm64, x86_64 is read",
+        id="an-architecture-other-than-the-two",
+    ),
+    pytest.param(
+        lambda r: compressed_row(r, "vep_rs", 1).update(arch=["x86_64"]),
+        f"{COMPRESSED}.vep_rs.per_dataset[1] names the architecture ['x86_64']; one of arm64, x86_64 is read",
+        id="an-architecture-that-is-not-a-string",
+    ),
+    pytest.param(
+        lambda r: compressed_row(r, "ensembl_vep", 0).update(dataset="gnomad_v2.1.1_genomes"),
+        f"{COMPRESSED}.ensembl_vep.per_dataset[0] names the dataset 'gnomad_v2.1.1_genomes'; the block's dataset is gnomad_v4.1_genomes",
+        id="a-row-of-another-dataset-than-the-blocks",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["previous_release"]["per_dataset"].append(
+            {"dataset": "1000g_phase3", "arch": "arm64", "sum_of_cell_medians_sec": 40.0}
+        ),
+        f"{COMPRESSED}.previous_release.per_dataset[2] names the dataset '1000g_phase3'; the block's dataset is gnomad_v4.1_genomes",
+        id="a-row-of-another-dataset-beside-the-blocks-own",
+    ),
+    pytest.param(
+        lambda r: drop_keys(compressed_row(r, "vep_rs", 1), "sum_of_cell_medians_sec", "dataset"),
+        f"{COMPRESSED}.vep_rs.per_dataset[1] carries no dataset, sum_of_cell_medians_sec", id="a-row-without-its-dataset-and-sum",
+    ),
+    *(
+        pytest.param(
+            lambda r, value=value: compressed_row(r, "ensembl_vep", 1).update(sum_of_cell_medians_sec=value),
+            f"{COMPRESSED}.ensembl_vep.per_dataset[1] carries a sum_of_cell_medians_sec that is not a positive number: {shown}",
+            id=f"a-sum-{name}",
+        )
+        for name, value, shown in (
+            ("of-zero", 0, "0"), ("below-zero", -512.5, "-512.5"), ("that-is-not-a-number", "n/a", "'n/a'"),
+            ("that-is-not-finite", float("inf"), "inf"), ("that-is-true", True, "True"),
+        )
+    ),
+    pytest.param(
+        lambda r: compressed_row(r, "vep_rs", 0).update(sum_of_cell_medians_sec=1e30),
+        "a wall time of 1E+30 seconds is too large to round to whole seconds", id="a-sum-too-large-to-round",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["vep_rs"].update(engine_version=PREVIOUS),
+        f"{COMPRESSED}.vep_rs names the version 'v0.3.1'; the version rendered is v0.3.2", id="a-released-part-of-another-version",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["vep_rs"].update(engine_version=VERSION),
+        f"{COMPRESSED}.vep_rs names the version '0.3.2'; the version rendered is v0.3.2", id="a-released-part-whose-version-is-not-a-tag",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["previous_release"].update(engine_version=TAG),
+        f"{COMPRESSED}.previous_release names v0.3.2, the version rendered, as the release timed the same day",
+        id="a-previous-release-that-is-the-version-rendered",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["previous_release"].update(engine_version="0.3.1"),
+        f"{COMPRESSED}.previous_release names the release '0.3.1'; a tag of the form vX.Y.Z is read",
+        id="a-previous-release-that-is-not-a-tag",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["previous_release"].update(engine_version=31),
+        f"{COMPRESSED}.previous_release names the release 31; a tag of the form vX.Y.Z is read",
+        id="a-previous-release-that-is-not-a-string",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["ensembl_vep"].update(engine_version=116.3),
+        f"{COMPRESSED}.ensembl_vep carries engine_version that is not the text of one table cell: 116.3",
+        id="an-ensembl-vep-version-that-is-not-text",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["ensembl_vep"].update(engine_version="release_116\r.3"),
+        f"{COMPRESSED}.ensembl_vep carries engine_version that is not one line of text: 'release_116\\r.3'",
+        id="an-ensembl-vep-version-on-two-lines-by-a-carriage-return",
+    ),
+    pytest.param(lambda r: compressed(r).update(absent={}), f"{COMPRESSED}.absent is not a list", id="an-absent-that-is-not-a-list"),
+    pytest.param(
+        lambda r: drop_keys(compressed(r)["absent"][0], "name"), f"{COMPRESSED}.absent[0] carries no name", id="an-absent-tool-without-its-name",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["absent"][0].update(name=["fastVEP"]),
+        f"{COMPRESSED}.absent[0] carries name that is not one line of text: ['fastVEP']", id="an-absent-tool-whose-name-is-not-text",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["absent"][0].update(name="fast`VEP"),
+        f"{COMPRESSED}.absent[0] carries name {BACKTICK}: 'fast`VEP'", id="an-absent-tool-whose-name-holds-a-backtick",
+    ),
+    pytest.param(
+        lambda r: compressed(r)["absent"].append("fastVEP"),
+        f"{COMPRESSED}.absent[1] carries no name, stated_by", id="an-absent-entry-that-is-not-an-object",
+    ),
+    pytest.param(
+        lambda r: drop_keys(compressed(r)["absent"][0], "stated_by"),
+        f"{COMPRESSED}.absent[0] carries no stated_by", id="an-absent-tool-with-no-statement-block",
+    ),
+    pytest.param(
+        lambda r: drop_keys(stated_by(r), "version"),
+        f"{COMPRESSED}.absent[0].stated_by carries no version", id="an-absent-tool-stated-at-no-version",
+    ),
+    pytest.param(
+        lambda r: stated_by(r).update(version=6),
+        f"{COMPRESSED}.absent[0].stated_by carries version that is not one line of text: 6", id="an-absent-tool-stated-at-a-number",
+    ),
+    pytest.param(lambda r: drop_keys(stated_by(r), "statements"), NO_STATEMENT, id="no-statements"),
+    pytest.param(lambda r: stated_by(r).update(statements=[]), NO_STATEMENT, id="an-empty-list-of-statements"),
+    pytest.param(lambda r: stated_by(r).update(statements={"says": "it writes none"}), NO_STATEMENT, id="statements-that-are-not-a-list"),
+    pytest.param(lambda r: drop_keys(stated_by(r)["statements"][0], "says"), NO_STATEMENT, id="a-statement-that-says-nothing"),
+    pytest.param(lambda r: stated_by(r)["statements"].append({"says": " "}), NO_STATEMENT, id="a-statement-that-says-white-space"),
+    pytest.param(lambda r: stated_by(r)["statements"].append("it writes none"), NO_STATEMENT, id="a-statement-that-is-not-an-object"),
+    pytest.param(
+        lambda r: stated_by(r)["statements"][0].update(says="it writes none\n\n## A made-up header"),
+        f"{COMPRESSED}.absent[0].stated_by.statements[0] carries says that is not one line of text: 'it writes none\\n\\n## A made-up header'",
+        id="a-statement-on-more-than-one-line",
+    ),
+    pytest.param(
+        lambda r: stated_by(r)["statements"].append({"says": "it has no `made-up option"}),
+        f"{COMPRESSED}.absent[0].stated_by.statements[1] carries says {BACKTICK}: 'it has no `made-up option'",
+        id="a-statement-with-a-backtick",
+    ),
+]
+
+
+@pytest.mark.parametrize("edit, expected", COMPRESSED_PROBES)
+def test_a_malformed_compressed_output_block_is_refused_by_name_before_anything_is_printed(tmp_path: Path, edit, expected: str) -> None:
+    repo = six_dataset_repo(tmp_path)
+    edit_record(repo, "population", lambda r: r.update(compressed_output_wall_time=compressed_block()))
+    edit_record(repo, "population", edit)
+    out = render(repo)
+    assert (out.returncode, out.stdout, out.stderr) == (1, "", f"{ERR}{expected}\n")
+
+
+def test_a_1_1_0_page_differs_by_its_list_figures_and_compressed_output_lines_alone_once_the_records_carry_the_three_blocks(tmp_path: Path) -> None:
+    """Under 1.1.0, records without `highlight_figures`, `measured_builds` and `compressed_output_wall_time` render,
+    under a list with no figure, the six-dataset section and the Install section over the fixture records as
+    they stand. With the three blocks, and the figures in the list, the page differs by the list's figures and
+    the compressed-output lines alone."""
+    repo = plain_six_dataset_repo(tmp_path)
+
+    def edit(kind: str, change) -> None:
+        edit_record(repo, kind, change, PLAIN_VERSION)
+
+    edit("release", lambda r: drop_keys(r, "highlight_figures"))
+    write_plain_notes(repo, f"Highlights\n\n{NO_FIGURES}")
+    without = page(repo, *PLAIN)
+    caption, table, sv_caption, sv_table = (block.replace(TAG, f"v{PLAIN_VERSION}") for block in expected_six_dataset_section())
+    assert without.startswith(f"## Highlights\n\n{NO_FIGURES}\n\n## Changed\n\n- One change. (#N)\n\n## Concordance and wall time\n\n")
+    assert concordance_section(without) == f"{caption}\n\n{table}\n\n{sv_caption}\n\n{sv_table}"
+    assert install_section(without) == "\n".join(INSTALL_HEADER + install_rows()) + "\n\n" + "\n".join(install_bullets_from_1_1_0(repo))
+
+    edit("release", lambda r: state_figures(r, PLAIN_FIGURES))
+    edit("release", lambda r: r.update(measured_builds=copy.deepcopy(MEASURED_BUILDS)))
+    edit("population", lambda r: r.update(compressed_output_wall_time=compressed_block(PLAIN_VERSION, "v1.0.0")))
+    write_plain_notes(repo, f"Highlights\n\n{PLAIN_LIST}")
+    body = page(repo, *PLAIN)
+    lines = compressed_lines(version=PLAIN_VERSION, previous="1.0.0")
+    assert body == without.replace(NO_FIGURES, PLAIN_LIST).replace(f"{table}\n\n{sv_caption}", f"{table}\n\n{lines}\n\n{sv_caption}")
+    assert "| vep-rs 1.1.0 | 513 | 733 |\n| vep-rs 1.0.0, timed the same day | 560 | 1,235 |\n| Ensembl VEP 116.3 |" in body
+
+
 REEVALUATION = "the release record's divergence_reevaluation"
 VERDICTS = ("still-present", "closed", "changed", "error")
 
@@ -2416,6 +3503,29 @@ def plugin_repo(tmp_path: Path, edit=None) -> Path:
         edit(block)
     edit_record(repo, "release", lambda r: r.update(plugin_concordance=block))
     return repo
+
+
+def test_the_sentence_on_the_plugins_not_ported_names_the_page_that_holds_them_in_the_tree_of_the_version() -> None:
+    spec = importlib.util.spec_from_file_location("render_release_notes", SCRIPT)
+    renderer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(renderer)
+    assert [renderer.has_results_pages(v) for v in ("0.3.2", "1.0.0", "1.1.0", "1.1.1", "1.10.0", "2.0.0")] == [
+        False, False, True, True, True, True]
+    block = plugin_block()
+    counted = "vep-rs supports 31 of the 87 Ensembl VEP plugins in its support table. The 56 it does not port are counted by reason below; "
+    # A version from 1.1.0 names the plugin results page, which its tree holds; a version before it the README.
+    with_pages, table = renderer.not_ported_table(block, 31, PLAIN_VERSION)
+    assert with_pages == f"{counted}the plugin results page, `docs/benchmarks/plugins.md`, names each one."
+    before, same_table = renderer.not_ported_table(block, 31, "1.0.0")
+    assert before == f"{counted}the README names each one." and same_table == table and table[-1] == "| Total | 56 |"
+    assert "README" not in with_pages and "docs/benchmarks" not in before
+    # The page carries the sentence of its version: the plugin blocks of a release record under each version.
+    release = {"plugin_concordance": block}
+    assert renderer.plugin_blocks(release, block["ensembl_vep"], PLAIN_VERSION)[2] == with_pages
+    assert renderer.plugin_blocks(release, block["ensembl_vep"], VERSION)[2] == before
+    # The page the sentence names is one the tree holds, with the section that lists the plugins by reason.
+    named = ROOT / "docs" / "benchmarks" / "plugins.md"
+    assert named.is_file() and "\n## Plugins not ported, by reason\n" in named.read_text(encoding="utf-8")
 
 
 def expected_plugin_table(block: dict) -> list[str]:

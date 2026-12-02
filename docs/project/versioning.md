@@ -44,7 +44,7 @@ The list below says what the programs of this release do when they meet a file a
 - **The transcript cache** carries no mark of its layout. Its `info.json` names the Ensembl release under `cache_version`, and a key the program does not know is passed over.
 - **A regulatory tree** carries the mark `regulatory_schema` in `info.json`. A run that reads the tree refuses one whose mark is missing or is not the one the program reads, and the message names the conversion ([Regulatory and motif features](../regulatory.md#the-cache)).
 - **A cache with no regulatory tree**, which is what the converters of releases 0.1.0 to 0.5.0 wrote, runs. Under `--regulatory` it draws one warning and no regulatory or motif row.
-- **A plugin store** (`.vpd`) carries an index version. A plugin refuses a store whose index version is not the one it reads and names the conversion that rebuilds it ([When a plugin refuses a store](../plugins/data-files.md#when-a-plugin-refuses-a-store)).
+- **A plugin store** (`.vpd`) carries an index version. A plugin reads a store of the index version this release writes and one of version 5, which release 1.0.0 wrote and every open checks whole. It refuses a store of any other index version and names the conversion that rebuilds it ([When a plugin refuses a store](../plugins/data-files.md#when-a-plugin-refuses-a-store)).
 - **A cache whose `info.json` has no `left_out` key** loads and runs. A build or a conversion lists under that key what it left out, and a run draws from the key the lines that say so; without the key it draws none of them ([What a native cache lacks](../cache-variation-data.md#what-a-native-cache-lacks)).
 
 ## The plugin interface

@@ -1,0 +1,1782 @@
+{
+ "record": "plugin-walltime",
+ "release": "v1.1.0",
+ "date": "2026-12-01",
+ "scope": "Wall time of one annotation run per plugin on the genome-wide ClinVar dataset of each assembly, Ensembl VEP and vep-rs on machines of the same classes, beside a run without a plugin and the same run under --hgvs. The plugins are those the support table of docs/plugins.md marks verified on real data; a plugin whose data cannot be redistributed and TranscriptAnnotator, which reads a table of the user's own, are not timed. Ensembl VEP's times are the ones timed for vep-rs 1.0.0, carried from plugin-walltime-v1.0.0.json. LoFTEE is timed on GRCh38 alone: on GRCh37 the support table marks its conservation data synthetic. Each run read its input as a bgzipped file with no index beside it, for which vep-rs's --prewarm_ahead has no order to load chromosomes ahead in.",
+ "arches": [
+  {
+   "arch": "arm64",
+   "instance_type": "c9gd.8xlarge",
+   "cpu": "AWS Graviton5",
+   "host_vcpu_count": 32,
+   "host_memory_gib": 64,
+   "local_nvme": true
+  },
+  {
+   "arch": "x86_64",
+   "instance_type": "c8id.8xlarge",
+   "cpu": "Intel x86_64",
+   "host_vcpu_count": 32,
+   "host_memory_gib": 64,
+   "local_nvme": true
+  }
+ ],
+ "datasets": {
+  "GRCh37": {
+   "label": "ClinVar",
+   "variants": 4388172
+  },
+  "GRCh38": {
+   "label": "ClinVar",
+   "variants": 4398127
+  }
+ },
+ "engines": {
+  "ensembl-vep": {
+   "name": "Ensembl VEP",
+   "version": "116.3",
+   "image": "ensemblorg/ensembl-vep:release_116.3",
+   "digest": "sha256:2a46b0ba4ac544a87136aad92af92050ccbbf09098c1ce306d7e88ef7ed19aa3",
+   "loftee_image_added": "libcurl3-gnutls=7.81.0-1ubuntu1.30,libhts3=1.13+ds-2build1,libhtscodecs2=1.1.1-3,samtools=1.13-4",
+   "arguments": "vep -i <input> -o <output> --offline --cache --dir_cache <cache> --cache_version 116 --species homo_sapiens --assembly <assembly> --format vcf --buffer_size 5000 --fork 16 --fasta <fasta> --no_headers --stats_text --quiet --force_overwrite <the row's arguments>",
+   "warm_state": "its inputs read once and a one-record run made before the timed run",
+   "discarded_full_runs": 0,
+   "carried_from": {
+    "release": "v1.0.0",
+    "record": "plugin-walltime-v1.0.0.json",
+    "sha256": "607f51c4dff51fb6f2a567ee1addee3ef25a64bc8dbba012ff0d3df6b4675165"
+   }
+  },
+  "vep-rs": {
+   "name": "vep-rs",
+   "version": "v1.1.0",
+   "binary_sha256": {
+    "arm64": "4ed5cda5baed44f017388d1e35d2415e7b18ad5b933d35ec366b5754438a8319",
+    "x86_64": "daad0202fce46035dfa1457d1aa4e12b721aa118d0ce9b12e153f03f54f70a05"
+   },
+   "arguments": "vep -i <input> -o <output> --offline --json_cache <cache> --species homo_sapiens --assembly <assembly> --format vcf --fork 16 --buffer_size 5000 --no_stats --quiet --force_overwrite <the row's arguments> --fasta <fasta>",
+   "warm_state": "its inputs read once, a one-record run and one full run made and discarded before the timed runs",
+   "discarded_full_runs": 1
+  }
+ },
+ "methodology_note": "One machine per row and architecture for vep-rs's runs, nothing else running on it, every input on its local NVMe instance store. Ensembl VEP's runs are the ones timed for vep-rs 1.0.0, on the same rows, inputs and machine classes and on other machines of those classes than this record's vep-rs runs; plugin-walltime-v1.0.0.json states them. The timed span is the engine's process alone, stamped just before it starts and just after it exits, inside the container for Ensembl VEP. Each run's output was hashed and deleted before the next run. wall_seconds lists every timed run of the engine on the row and architecture in run order: one for Ensembl VEP; five for vep-rs. The figure of a row is the median of its list. LoFTEE's rows load LoFTEE's module as --plugin LoF with stand-ins for the MaxEntScan files it bundles, and Ensembl VEP's run of them is on its image with the packages of loftee_image_added. A row's arguments name its files as scripts/concordance/plugin_gate_runs.toml does. output_rows is the count of data rows both engines wrote.",
+ "loftee_note": "Ensembl VEP ran LoFTEE's module with stand-ins for the MaxEntScan files it bundles, on its image with samtools added.",
+ "cells": [
+  {
+   "plugin": null,
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "",
+    "vep-rs": ""
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1271.359
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       1.372,
+       1.367,
+       1.375,
+       1.358,
+       1.362
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1026.691
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       2.144,
+       2.073,
+       2.002,
+       2.092,
+       2.041
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": null,
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "",
+    "vep-rs": ""
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3708.448
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       4.855,
+       4.857,
+       4.843,
+       4.868,
+       4.853
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3516.174
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       6.886,
+       6.867,
+       6.874,
+       6.722,
+       6.846
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": null,
+   "hgvs": true,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--hgvs",
+    "vep-rs": "--hgvs"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1586.085
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       4.588,
+       4.584,
+       4.595,
+       4.589,
+       4.594
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1294.863
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       7.762,
+       7.725,
+       7.704,
+       7.792,
+       7.71
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": null,
+   "hgvs": true,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--hgvs",
+    "vep-rs": "--hgvs"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4221.998
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       17.329,
+       17.292,
+       17.322,
+       17.306,
+       17.346
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4688.723
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       29.594,
+       29.488,
+       29.56,
+       29.46,
+       29.511
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "AlphaMissense",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin AlphaMissense,file={plugin_data}/grch37/alphamissense/alphamissense.tsv.gz",
+    "vep-rs": "--plugin AlphaMissense,file={plugin_data}/grch37/alphamissense/alphamissense.tsv.gz"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1380.808
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       11.52,
+       11.609,
+       11.583,
+       11.597,
+       11.599
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1212.232
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       12.989,
+       12.935,
+       12.814,
+       12.979,
+       12.968
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "AlphaMissense",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin AlphaMissense,file={plugin_data}/grch38/alphamissense/alphamissense.tsv.gz",
+    "vep-rs": "--plugin AlphaMissense,file={plugin_data}/grch38/alphamissense/alphamissense.tsv.gz"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3746.749
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       21.564,
+       21.488,
+       21.504,
+       21.532,
+       21.564
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3760.733
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       28.686,
+       29.65,
+       29.506,
+       31.151,
+       29.554
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "AncestralAllele",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin AncestralAllele,{plugin_data}/grch37/ancestral_allele/homo_sapiens_ancestor.fa.gz",
+    "vep-rs": "--plugin AncestralAllele,{plugin_data}/grch37/ancestral_allele/homo_sapiens_ancestor.fa.gz"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1444.063
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       5.405,
+       5.39,
+       5.417,
+       5.402,
+       5.412
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1079.604
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       8.19,
+       8.274,
+       8.173,
+       8.097,
+       8.26
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "AncestralAllele",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin AncestralAllele,{plugin_data}/grch38/ancestral_allele/homo_sapiens_ancestor.fa.gz",
+    "vep-rs": "--plugin AncestralAllele,{plugin_data}/grch38/ancestral_allele/homo_sapiens_ancestor.fa.gz"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3460.033
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       12.596,
+       12.569,
+       12.561,
+       12.646,
+       12.601
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3651.433
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       18.231,
+       18.986,
+       18.637,
+       19.13,
+       20.006
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "Blosum62",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin Blosum62",
+    "vep-rs": "--plugin Blosum62"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1470.117
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       4.357,
+       4.352,
+       4.352,
+       4.365,
+       4.363
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1081.768
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       7.429,
+       7.526,
+       7.712,
+       7.776,
+       8.111
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "Blosum62",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin Blosum62",
+    "vep-rs": "--plugin Blosum62"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3458.849
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       15.278,
+       15.272,
+       15.269,
+       15.271,
+       15.298
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3625.242
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       23.293,
+       25.296,
+       24.634,
+       25.159,
+       26.798
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "Conservation",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin Conservation,{plugin_data}/grch38/loftee/grch38/gerp_conservation_scores.homo_sapiens.GRCh38.bw",
+    "vep-rs": "--plugin Conservation,{plugin_data}/grch38/loftee/grch38/gerp_conservation_scores.homo_sapiens.GRCh38.bw"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       5626.904
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       14.429,
+       14.336,
+       14.296,
+       14.7,
+       14.557
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       5799.534
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       18.415,
+       18.246,
+       18.471,
+       18.99,
+       18.376
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "DosageSensitivity",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin DosageSensitivity,file={plugin_data}/assembly_agnostic/dosagesensitivity/Collins_rCNV_2022.dosage_sensitivity_scores.tsv.gz",
+    "vep-rs": "--plugin DosageSensitivity,file={plugin_data}/assembly_agnostic/dosagesensitivity/Collins_rCNV_2022.dosage_sensitivity_scores.tsv.gz"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1544.924
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       7.616,
+       7.602,
+       7.591,
+       7.6,
+       7.615
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1053.311
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       10.658,
+       10.5,
+       10.43,
+       10.573,
+       10.483
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "DosageSensitivity",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin DosageSensitivity,file={plugin_data}/assembly_agnostic/dosagesensitivity/Collins_rCNV_2022.dosage_sensitivity_scores.tsv.gz",
+    "vep-rs": "--plugin DosageSensitivity,file={plugin_data}/assembly_agnostic/dosagesensitivity/Collins_rCNV_2022.dosage_sensitivity_scores.tsv.gz"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3849.887
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       25.679,
+       25.714,
+       25.622,
+       25.621,
+       25.651
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3727.71
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       33.885,
+       33.629,
+       33.791,
+       33.655,
+       33.603
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "Downstream",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin Downstream",
+    "vep-rs": "--plugin Downstream"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1473.056
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       3.569,
+       3.533,
+       3.502,
+       3.54,
+       3.571
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1100.731
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       5.519,
+       5.614,
+       5.55,
+       5.57,
+       5.56
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "Downstream",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin Downstream",
+    "vep-rs": "--plugin Downstream"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3858.426
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       10.803,
+       10.819,
+       10.788,
+       10.775,
+       10.792
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3856.487
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       17.08,
+       17.156,
+       16.517,
+       16.496,
+       16.695
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "gnomADc",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin gnomADc,{plugin_data}/grch37/gnomadc/gnomad_coverage.tsv.gz",
+    "vep-rs": "--plugin gnomADc,{plugin_data}/grch37/gnomadc/gnomad_coverage.tsv.gz"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       2181.003
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       21.075,
+       20.434,
+       20.202,
+       20.034,
+       20.099
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       2206.564
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       31.33,
+       30.408,
+       30.334,
+       29.741,
+       30.033
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "gnomADc",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin gnomADc,{plugin_data}/grch38/gnomadc/gnomad_coverage.tsv.gz",
+    "vep-rs": "--plugin gnomADc,{plugin_data}/grch38/gnomadc/gnomad_coverage.tsv.gz"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4869.354
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       25.144,
+       25.505,
+       25.127,
+       25.554,
+       25.144
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4416.297
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       33.127,
+       31.884,
+       32.099,
+       32.18,
+       31.991
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "gnomADMt",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin gnomADMt,file={plugin_data}/assembly_agnostic/gnomadmt/gnomad.genomes.v3.1.sites.chrM.vcf.bgz",
+    "vep-rs": "--plugin gnomADMt,file={plugin_data}/assembly_agnostic/gnomadmt/gnomad.genomes.v3.1.sites.chrM.vcf.bgz"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4050.217
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       9.095,
+       9.092,
+       9.1,
+       9.105,
+       9.022
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3541.591
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       13.209,
+       12.986,
+       12.975,
+       13.418,
+       13.266
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "GWAS",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--dir {ensembl_vep_dir} --plugin GWAS,file={plugin_data}/assembly_agnostic/gwas/gwas_catalog_associations.tsv",
+    "vep-rs": "--plugin GWAS,file={plugin_data}/assembly_agnostic/gwas/gwas_catalog_associations.tsv"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4079.257
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       10.882,
+       10.885,
+       10.955,
+       11.03,
+       10.946
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3592.019
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       15.516,
+       15.542,
+       15.445,
+       15.539,
+       15.003
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "HGVSIntronOffset",
+   "hgvs": true,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--hgvs --plugin HGVSIntronOffset",
+    "vep-rs": "--hgvs --plugin HGVSIntronOffset"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1547.108
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       11.222,
+       11.172,
+       11.16,
+       11.15,
+       11.132
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1347.287
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       17.581,
+       17.537,
+       17.687,
+       17.681,
+       17.925
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "HGVSIntronOffset",
+   "hgvs": true,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--hgvs --plugin HGVSIntronOffset",
+    "vep-rs": "--hgvs --plugin HGVSIntronOffset"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4957.336
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       42.511,
+       42.853,
+       44.616,
+       44.739,
+       44.847
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       5103.184
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       67.418,
+       64.112,
+       63.665,
+       64.429,
+       63.798
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "LOEUF",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin LOEUF,file={plugin_data}/grch37/loeuf/loeuf_dataset.tsv.gz,match_by=gene",
+    "vep-rs": "--plugin LOEUF,file={plugin_data}/grch37/loeuf/loeuf_dataset.tsv.gz,match_by=gene"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1650.072
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       7.807,
+       7.773,
+       7.804,
+       7.777,
+       7.797
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1487.937
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       10.608,
+       10.671,
+       10.614,
+       10.546,
+       10.897
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "LOEUF",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin LOEUF,file={plugin_data}/grch38/loeuf/loeuf_dataset_grch38.tsv.gz,match_by=gene",
+    "vep-rs": "--plugin LOEUF,file={plugin_data}/grch38/loeuf/loeuf_dataset_grch38.tsv.gz,match_by=gene"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4365.296
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       29.913,
+       29.977,
+       29.92,
+       29.899,
+       29.979
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4068.434
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       40.565,
+       42.283,
+       41.334,
+       39.311,
+       40.799
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "LoFTEE",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--dir_plugins {loftee} --plugin LoF,loftee_path:{loftee},human_ancestor_fa:{plugin_data}/grch38/loftee/grch38/human_ancestor.fa,gerp_bigwig:{plugin_data}/grch38/loftee/grch38/gerp_conservation_scores.homo_sapiens.GRCh38.bw",
+    "vep-rs": "--dir_plugins {loftee} --plugin LoF,loftee_path:{loftee},human_ancestor_fa:{plugin_data}/grch38/loftee/grch38/human_ancestor.fa,gerp_bigwig:{plugin_data}/grch38/loftee/grch38/gerp_conservation_scores.homo_sapiens.GRCh38.bw"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       10141.198
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       97.038,
+       97.083,
+       97.309,
+       96.918,
+       96.826
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       7083.688
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       108.02,
+       108.562,
+       109.106,
+       113.362,
+       113.761
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "LoFtool",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin LoFtool,{plugin_data}/assembly_agnostic/loftool/LoFtool_scores.txt",
+    "vep-rs": "--plugin LoFtool,{plugin_data}/assembly_agnostic/loftool/LoFtool_scores.txt"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1433.718
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       7.717,
+       7.708,
+       8.533,
+       8.392,
+       8.488
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1016.264
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       11.42,
+       11.028,
+       11.369,
+       11.506,
+       11.143
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "LoFtool",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin LoFtool,{plugin_data}/assembly_agnostic/loftool/LoFtool_scores.txt",
+    "vep-rs": "--plugin LoFtool,{plugin_data}/assembly_agnostic/loftool/LoFtool_scores.txt"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3638.595
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       25.665,
+       25.73,
+       25.715,
+       25.691,
+       25.686
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3595.541
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       33.778,
+       33.174,
+       33.385,
+       33.179,
+       33.351
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "NearestExonJB",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin NearestExonJB",
+    "vep-rs": "--plugin NearestExonJB"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1497.792
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       9.893,
+       9.921,
+       9.905,
+       9.917,
+       9.871
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1033.454
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       14.866,
+       14.788,
+       14.967,
+       14.556,
+       13.447
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "NearestExonJB",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin NearestExonJB",
+    "vep-rs": "--plugin NearestExonJB"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3705.352
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       36.587,
+       36.8,
+       36.739,
+       36.407,
+       36.338
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3613.164
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       54.8,
+       52.501,
+       51.955,
+       51.496,
+       52.872
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "NMD",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin NMD",
+    "vep-rs": "--plugin NMD"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1457.148
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       3.897,
+       3.906,
+       3.91,
+       3.896,
+       3.917
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1057.351
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       6.047,
+       6.82,
+       6.888,
+       6.616,
+       6.363
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "NMD",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin NMD",
+    "vep-rs": "--plugin NMD"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4000.745
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       13.271,
+       13.278,
+       13.289,
+       13.295,
+       13.353
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3596.979
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       22.068,
+       22.261,
+       22.387,
+       22.532,
+       21.557
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "OpenTargets",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin OpenTargets,file={plugin_data}/grch38/opentargets/open_targets_vep_full.tsv.gz",
+    "vep-rs": "--plugin OpenTargets,file={plugin_data}/grch38/opentargets/open_targets_vep_full.tsv.gz"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4225.774
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       13.592,
+       13.46,
+       13.392,
+       13.554,
+       13.537
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4057.118
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       19.422,
+       19.121,
+       19.333,
+       19.332,
+       19.501
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "pLI",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin pLI,{plugin_data}/assembly_agnostic/pli/pLI_values.txt",
+    "vep-rs": "--plugin pLI,{plugin_data}/assembly_agnostic/pli/pLI_values.txt"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1493.463
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       8.005,
+       8.032,
+       8.003,
+       8.052,
+       8.062
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1069.888
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       11.708,
+       11.507,
+       11.699,
+       11.763,
+       11.867
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "pLI",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin pLI,{plugin_data}/assembly_agnostic/pli/pLI_values.txt",
+    "vep-rs": "--plugin pLI,{plugin_data}/assembly_agnostic/pli/pLI_values.txt"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4037.038
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       28.053,
+       28.361,
+       28.618,
+       27.411,
+       27.412
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3570.548
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       41.42,
+       40.661,
+       38.866,
+       40.066,
+       41.673
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "REVEL",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin REVEL,file={plugin_data}/grch37/revel/revel.tsv.gz",
+    "vep-rs": "--plugin REVEL,file={plugin_data}/grch37/revel/revel.tsv.gz"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1535.443
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       7.952,
+       7.943,
+       7.945,
+       7.985,
+       7.961
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1191.698
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       11.042,
+       11.201,
+       10.074,
+       10.045,
+       10.103
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "REVEL",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin REVEL,file={plugin_data}/grch38/revel/revel.tsv.gz",
+    "vep-rs": "--plugin REVEL,file={plugin_data}/grch38/revel/revel.tsv.gz"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       4108.957
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       16.302,
+       16.136,
+       16.121,
+       16.096,
+       16.092
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3805.471
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       22.652,
+       22.632,
+       22.553,
+       22.627,
+       22.388
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "TSSDistance",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin TSSDistance",
+    "vep-rs": "--plugin TSSDistance"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1472.09
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       3.677,
+       3.673,
+       3.665,
+       3.66,
+       3.654
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1047.728
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       6.024,
+       5.926,
+       5.952,
+       5.918,
+       6.003
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "TSSDistance",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin TSSDistance",
+    "vep-rs": "--plugin TSSDistance"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3960.814
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       11.973,
+       11.7,
+       11.769,
+       11.705,
+       11.733
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3524.434
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       17.851,
+       17.738,
+       17.533,
+       17.575,
+       17.701
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "UTRAnnotator",
+   "hgvs": false,
+   "assembly": "GRCh37",
+   "arguments": {
+    "ensembl-vep": "--plugin UTRAnnotator,file={plugin_data}/grch37/utrannotator/uORF_5UTR_GRCh37_PUBLIC.txt",
+    "vep-rs": "--plugin UTRAnnotator,file={plugin_data}/grch37/utrannotator/uORF_5UTR_GRCh37_PUBLIC.txt"
+   },
+   "output_rows": 33483969,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1714.131
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       3.976,
+       3.97,
+       3.973,
+       3.963,
+       3.958
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       1248.335
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       6.083,
+       6.08,
+       6.138,
+       6.108,
+       6.118
+      ]
+     }
+    }
+   }
+  },
+  {
+   "plugin": "UTRAnnotator",
+   "hgvs": false,
+   "assembly": "GRCh38",
+   "arguments": {
+    "ensembl-vep": "--plugin UTRAnnotator,file={plugin_data}/grch38/utrannotator/uORF_5UTR_GRCh38_PUBLIC.txt",
+    "vep-rs": "--plugin UTRAnnotator,file={plugin_data}/grch38/utrannotator/uORF_5UTR_GRCh38_PUBLIC.txt"
+   },
+   "output_rows": 125572915,
+   "runs": {
+    "arm64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3722.67
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       12.957,
+       12.875,
+       13.013,
+       12.951,
+       13.039
+      ]
+     }
+    },
+    "x86_64": {
+     "ensembl-vep": {
+      "wall_seconds": [
+       3908.047
+      ]
+     },
+     "vep-rs": {
+      "wall_seconds": [
+       17.967,
+       17.296,
+       17.144,
+       17.18,
+       17.112
+      ]
+     }
+    }
+   }
+  }
+ ]
+}

@@ -71,7 +71,7 @@ The two records of the [default format example](vep-and-tab.md#example) as vep-r
     }
   ],
   "most_severe_consequence": "missense_variant",
-  "vep_rs_version": "1.0.0"
+  "vep_rs_version": "1.1.0"
 }
 ```
 
@@ -98,7 +98,7 @@ The two records of the [default format example](vep-and-tab.md#example) as vep-r
     }
   ],
   "most_severe_consequence": "intergenic_variant",
-  "vep_rs_version": "1.0.0"
+  "vep_rs_version": "1.1.0"
 }
 ```
 

@@ -152,16 +152,19 @@ def test_binaries_install_from_the_cargo_build_target_release_dir() -> None:
     assert all(f"build.sh does not install {binary}" in errors for binary in check_recipe.BINS)
 
 
-def test_an_unlocked_build_or_a_measured_cpu_floor_is_refused() -> None:
+def test_an_unlocked_build_or_a_tuned_build_target_is_refused() -> None:
     meta, build, version = shipped()
     unlocked = build.replace("--release --locked", "--release")
     errors = check_recipe.recipe_errors(meta, unlocked, version)
     assert "build.sh does not cargo build --release --locked" in errors
     assert "RUSTFLAGS is not exported before cargo build" in errors
-    measured = build.replace("cpu=x86-64-v2", "cpu=x86-64-v3")
-    assert any("x86-64-v3" in error for error in check_recipe.recipe_errors(meta, measured, version))
-    sve = build.replace("cpu=generic", "cpu=neoverse-v1")
-    assert any("neoverse" in error for error in check_recipe.recipe_errors(meta, sve, version))
+    assert set(check_recipe.TUNED_TARGETS.values()) == {"avx2", "avx512", "sve", "sve2"}
+    for target, tuned in check_recipe.TUNED_TARGETS.items():
+        floor = "x86-64-v2" if target.startswith("x86") else "generic"
+        named = build.replace(f"cpu={floor}", f"cpu={target}")
+        assert named != build
+        errors = check_recipe.recipe_errors(meta, named, version)
+        assert f"build.sh names {target}, the target of the release's {tuned} build" in errors
 
 
 def test_openssl_tests_and_license_are_required() -> None:

@@ -26,7 +26,9 @@ fail() {
 }
 pass() { echo "  ok   $*"; }
 
+# The version is the first line; a line that names the build may follow it.
 got="$(vep --version)"
+got="${got%%$'\n'*}"
 [[ "$got" == "vep $expected_version" ]] || fail "vep --version printed '$got', expected 'vep $expected_version'"
 pass "vep --version is $expected_version"
 

@@ -38,8 +38,8 @@ format, and compare the files. The default and tab headers carry an `## Output p
 the VCF header a `time="..."` attribute, both set at run time; mask those two before comparing, and
 nothing else. The headers also echo the command line with the output file's name, so both sides
 write to one file name in two directories. A Parquet output carries a run identifier in every part,
-so it is compared through its `--tab` projection. Cargo reads `.cargo/config.toml` from the
-directory a build is started in and its parent directories, so each tree is built from inside it.
+so it is compared through its `--tab` projection. Both trees build for one CPU: the checkout's
+for the target, or the `RUSTFLAGS` the two builds share.
 
 ```bash
 cargo build --release --locked                                   # the branch: target/release/vep
@@ -114,8 +114,8 @@ medians, both spreads, peak memory, the `--fork` count and the commands.
 
 Commit with `-s` and the model declaration, then run the full set in
 [AGENTS.md](../../../AGENTS.md#before-pushing) (the admission check included, on the saved
-description). The `CHANGELOG.md` line under Unreleased carries the measured effect inline, as
-CONTRIBUTING.md's grammar asks; a shape such as `<N> percent faster on <the input>, <k> threads`
+description). The changelog entry file under `changelog.d/` carries the measured effect inline, as
+the grammar of its README asks; a shape such as `<N> percent faster on <the input>, <k> threads`
 states it from the medians of step 4. A maintainer re-measures on another machine before merge, so
 the figure is repeatable, not final.
 

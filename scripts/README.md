@@ -1,10 +1,15 @@
 # Scripts
 
-Utility scripts for testing, benchmarking, validation, and data preparation.
+Utility scripts for testing, benchmarking, validation and data preparation, indexed by directory, with the runbook for the published concordance.
 
 ## Environment
 
-These scripts read their data locations from environment variables, each with a repo-relative default under `./.vep/` so nothing depends on a specific machine layout. Override any of them to point at your own directories, or pass the equivalent `--flag` where a script exposes one. The optional S3 copy is off unless `VEP_BENCHMARK_S3` or `VEP_BENCHMARK_BUCKET` is set.
+These scripts read their data locations from environment variables. Each has a repo-relative
+default under `./.vep/`, so nothing depends on a specific machine layout.
+
+- Override any of them to point at your own directories, or pass the equivalent `--flag` where a
+  script exposes one.
+- The optional S3 copy is off unless `VEP_BENCHMARK_S3` or `VEP_BENCHMARK_BUCKET` is set.
 
 | Variable                  | Default                 | Used for                                                     |
 | ------------------------- | ----------------------- | ------------------------------------------------------------ |
@@ -18,279 +23,615 @@ These scripts read their data locations from environment variables, each with a 
 
 ## Directory Layout
 
-| Directory      | Purpose                                                                       | Prerequisites                 |
-| -------------- | ----------------------------------------------------------------------------- | ----------------------------- |
-| `concordance/` | Compare vep-rs output against Ensembl VEP                                     | Docker, Ensembl VEP cache     |
-| `validation/`  | Standalone test data generation and cache builder validation                  | Python 3.10+                  |
-| `data/`        | Download input VCFs and stage plugin annotation data                          | Internet access, tabix        |
-| `genomes/`     | Check one genome's ready-made Ensembl VEP cache against Ensembl VEP and write its row of `tests/genomes/` | Docker, the Ensembl VEP image, the release build of `../tools/vep-storable-to-json` |
-| `golden/`      | Build the per-release, per-assembly golden corpora under `tests/golden/`      | Python 3.10+; Ensembl VEP outputs and a JSON cache |
-| `fixtures/`    | Write the plugin data files a golden corpus is verified on: a synthetic score file or matrix directory for a plugin whose data file the project does not redistribute, or a cut of an open file to the regions the corpus reads (`fixtures/README.md`) | Python 3.10+; `bgzip` and `tabix` for the score files, `bigtools` for the cut |
-| `release/`     | Render the GitHub release body the release workflow publishes as a draft, and hold its Linux binaries to the glibc floor the page states | Python 3.10+                  |
-| `docker/`      | Choose, stage, tag and smoke-test what `.github/workflows/docker.yml` packages as the container image: a release's archives to publish, or a pull request's own build by the release workflow's recipe to test; decide the workflow's one check from its jobs' results | `gh`, cargo, curl, Docker |
-| `bioconda/`    | Hold the Bioconda recipe to the release source tarball, the three binaries and the generic CPU floors | Python 3.10+ |
-| `parity/`      | Hold `tests/parity/matrix.tsv` to the tree: every flag has a row and every landed row's tests resolve; derive from the plugin support table what a release scores each supported plugin on and the plugins not ported, by reason | Python 3.10+ |
-| `docs/`        | Build the documentation site, the release at its root and the preview of main under `main/`, and check its links, metadata and prose (`.github/workflows/pages.yml`); screenshot it for review | Python 3.10+, mdBook; Playwright for `site_screenshots.py` only |
-| `divergences/` | Hold `docs/intended-divergences.md` to a table of trigger frequencies, every entry listed once in the table's order, and re-run every entry's reproduction on Ensembl VEP and vep-rs | Python 3.11+ (`tomllib`) for the order check; for the re-evaluation `../tools/vep-divergence-reevaluate/` built with cargo, Docker, the Ensembl VEP caches of the species the entries run on (human on both assemblies with the merged and RefSeq sets, and the fly, mouse and Arabidopsis caches), the Ensembl VEP plugin modules and the LoFTEE repository, `bgzip` and `tabix` for the prepared inputs, `bigtools` for the bigWig rebuilt with zoom levels, `samtools` for LoFTEE's ancestral allele, `vep-cache-builder` beside `vep`, and Ensembl's public database for the database-mode and recoder entries |
-| `ci/`          | Hold a pull request to the admission policy of `CONTRIBUTING.md` and an issue to the intended-divergences choice of its form (`.github/workflows/admission.yml`), and apply the policy's static rules to a local branch before pushing (`admission.py --local`) | Python 3.11+, `git` |
+Each directory has a section below, except `docker/`, `bioconda/` and `ci/`.
+
+| Directory | Purpose | Prerequisites |
+| --- | --- | --- |
+| [`concordance/`](concordance/) | Compare vep-rs output against Ensembl VEP | Docker, Ensembl VEP cache |
+| [`validation/`](validation/) | Standalone test data generation and cache builder validation | Python 3.10+ |
+| [`data/`](data/) | Download input VCFs and stage plugin annotation data | Internet access, tabix |
+| [`genomes/`](genomes/) | Check one genome's ready-made Ensembl VEP cache against Ensembl VEP and write its row of `tests/genomes/` | Docker, the Ensembl VEP image, the release build of `../tools/vep-storable-to-json` |
+| [`golden/`](golden/) | Build the per-release, per-assembly golden corpora under `tests/golden/` | Python 3.10+; Ensembl VEP outputs and a JSON cache |
+| [`fixtures/`](fixtures/) | Write the plugin data files a golden corpus is verified on ([`fixtures/README.md`](fixtures/README.md)) | Python 3.10+; `bgzip` and `tabix` for the score files, `bigtools` for the cut |
+| [`release/`](release/) | Render the GitHub release body, hold its Linux binaries to their glibc floor and processor, and train a Linux build's profile | Python 3.10+; for `train_profile.sh` the release's Rust toolchain with `llvm-tools` and the build tools of the release recipe |
+| [`docker/`](docker/) | Choose, stage, tag and smoke-test what `.github/workflows/docker.yml` packages as the container image | `gh`, cargo, curl, Docker |
+| [`bioconda/`](bioconda/) | Hold the Bioconda recipe to the release source tarball, the three binaries and the generic CPU floors | Python 3.10+ |
+| [`parity/`](parity/) | Hold `tests/parity/matrix.tsv` to the tree and derive what a release scores each supported plugin on | Python 3.10+ |
+| [`docs/`](docs/) | Build the documentation site, check its links, metadata and prose, and screenshot it for review | Python 3.10+, mdBook; Playwright for `site_screenshots.py` only |
+| [`divergences/`](divergences/) | Hold `docs/intended-divergences.md` to a table of trigger frequencies, every entry once in the table's order, and re-run every entry's reproduction on both engines | Python 3.11+ (`tomllib`); the re-evaluation needs [more](#divergences) |
+| [`ci/`](ci/) | Hold pull requests and issues to the admission policy, and assemble the changelog entry files at a release | Python 3.11+, `git` |
+
+What the rows of `docker/` and `ci/` leave out:
+
+- [`docker/`](docker/) stages one of two things for the image: a release's archives to publish, or
+  a pull request's own build to test. That build follows the release workflow's recipe, without a
+  training profile. The directory also decides the workflow's one check from its jobs' results.
+- [`ci/admission.py`](ci/admission.py) holds a pull request to the admission policy of
+  `CONTRIBUTING.md`, and an issue to the intended-divergences choice of its form
+  (`.github/workflows/admission.yml`). `admission.py --local` applies the policy's static rules to a
+  local branch before pushing.
+- [`ci/changelog_entries.py`](ci/changelog_entries.py) reads the changelog entry files under
+  `changelog.d/` and assembles them into the Unreleased section of `CHANGELOG.md` at a release.
 
 ## Reproducing the published concordance
 
-The published F1 values come from `concordance/run_clone_measurement.sh`, which runs one engine over every benchmark dataset against a populated data tree, not from `run_concordance.sh`. Every published value also re-derives without a run: each raw F1 is `2I/(A+B)` over the tuple counts in `manuscript/data/f1_observations.csv`; the six SNP/indel adjusted values subtract that dataset's `masked_pairs` (`manuscript/data/discordance_taxonomy.csv`) from both denominators; the two structural-variant rows carry their own `adj_*` counts ([manuscript/data/README.md](../manuscript/data/README.md)). To re-measure rather than re-derive:
+The published F1 values come from
+[`concordance/run_clone_measurement.sh`](concordance/run_clone_measurement.sh), which runs one
+engine over every benchmark dataset against a populated data tree. They do not come from
+`run_concordance.sh`. Two terms recur below:
 
-1. **Populate the data tree.** The layout the harness expects under `--data-dir` (each path overridable by the `VEP_*` environment variable named beside its default in the script; there are no path flags):
+- A tuple is the five-column key of an output row: Location, Allele, Feature, Feature_type and
+  Consequence. F1 is computed over the tuples two outputs hold.
+- A cell is one dataset measured for one engine.
 
-   ```
-   vcf/<asm>/all_variants/<base>.vcf.gz                        SNP/indel downloads (read by --engine perl)
-   vcf/<asm>/all_variants_canonical/<base>.canonical.vcf.gz   SNP/indel inputs (read by --engine vep-rs and fastvep)
-   ground_truth/perl/snp_indel/<dataset>/output.txt           SNP/indel reference output
-   ground_truth/perl/sv_per_vcf/canonical_inputs/<asm>/       SV inputs
-   ground_truth/perl/sv_per_vcf/<asm>/                        SV reference output, one file per input VCF
-   caches/vep-rs/<asm>/                                       vep-rs JSON cache
-   caches/fastvep/<asm>.bin                                   fastVEP cache
-   caches/perl/vep-cache/                                     Perl Storable cache
-   reference/<asm>/genome.fa[.fai]                            reference FASTA
-   reference/<asm>/annotation.gff3                            GFF3 annotation
-   ```
+Every published value also re-derives without a run:
 
-   `<asm>` is `grch37` or `grch38`. The FASTA and the vep-rs JSON cache of a genome are the `fasta` and `json_cache` paths of its row of `concordance/harness_genomes.tsv`, the paths above for the two human rows; `VEP_FASTA_GRCH37`/`VEP_FASTA_GRCH38` and `VEP_RS_CACHE_GRCH37`/`VEP_RS_CACHE_GRCH38` replace them. `annotation.gff3` is the literal default name, changed only through `VEP_GFF3_GRCH37`/`VEP_GFF3_GRCH38`. The raw inputs come from `data/download_real_world_vcfs.sh` and the 13 synthetic SV files from `tests/sv_validation/<asm>/`. `all_variants/` is the download script's tree: `--engine perl` reads `all_variants/<base>.vcf.gz` and derives a canonical copy per run with `bcftools`. `all_variants_canonical/` holds the staged `<base>.canonical.vcf.gz` files that `--engine vep-rs`, `--engine fastvep` and `generate_reference_output.sh` (step 2) read; the harness does not derive them, so stage them before either runs. `<base>` is the `vcf_base` column of the dataset table in the script.
+- Each raw F1 is `2I/(A+B)` over the tuple counts in `manuscript/data/f1_observations.csv`: each
+  engine's tuples and their intersection.
+- The six SNP/indel adjusted values subtract that dataset's `masked_pairs`
+  (`manuscript/data/discordance_taxonomy.csv`) from both denominators.
+- The two structural-variant rows carry their own `adj_*` counts
+  ([manuscript/data/README.md](../manuscript/data/README.md)).
 
-   "Canonical" means Ensembl-style contig names (`21`, not `chr21`) on the canonical contigs only (`1`-`22`, `X`, `Y`, `MT`, `M`): raw GRCh38 chr21 inputs score F1 = 0 against a reference that names contigs the Ensembl way, so canonicalise every input symmetrically. A staged file is derived from its download the way the harness's own `canonicalize` function derives the Ensembl VEP copy: strip a `chr` prefix from the records and the `##contig` lines, then `bcftools view -G -t 1,2,...,22,X,Y,MT,M -O z` and `tabix -p vcf`. ([`tools/vep-prepare-benchmark-vcfs`](../tools/vep-prepare-benchmark-vcfs/README.md) applies the same contig rule to a directory of inputs under `--canonical-contigs`; it does not drop genotypes.) `-G` drops per-sample genotypes, which change no consequence: VEP annotates per position and allele, and the tab output carries no genotype column. It is a no-op on the four ClinVar and gnomAD downloads, which are sites-only at source, and it is what the two 1000 Genomes timed cells need, because their downloads (`1kg_integrated_chr21.vcf.gz`, `1kg_highcov_chr21.vcf.gz`) carry genotypes. The dataset table names four canonical 1000 Genomes files, two of them under names the download script does not write:
+To re-measure rather than re-derive, follow these four steps.
 
-   | `<base>`                         | Assembly | Derived from                  | Genotypes | Measures                                                                              |
-   | -------------------------------- | -------- | ----------------------------- | --------- | ------------------------------------------------------------------------------------- |
-   | `1kg_integrated_chr21_sitesonly` | GRCh37   | `1kg_integrated_chr21.vcf.gz` | dropped   | the published F1 and wall-time cell                                                   |
-   | `1kg_integrated_chr21`           | GRCh37   | `1kg_integrated_chr21.vcf.gz` | kept      | the sample-scaling wall time (`1kg_integrated_chr21_multisample` in `wall_times.csv`) |
-   | `1kg_highcov_chr21`              | GRCh38   | `1kg_highcov_chr21.vcf.gz`    | dropped   | the published F1 and wall-time cell                                                   |
-   | `1kg_highcov_chr21_multisample`  | GRCh38   | `1kg_highcov_chr21.vcf.gz`    | kept      | the sample-scaling wall time                                                          |
+1. **Populate the data tree.** The harness expects this layout under `--data-dir`:
 
-   The genotype-keeping copies take the same contig filter without `-G`. Because `--engine perl` reads `all_variants/<base>.vcf.gz`, that tree needs a `1kg_integrated_chr21_sitesonly.vcf.gz` (a `bcftools view -G` copy of the download) beside the downloads; the Ensembl VEP branch drops genotypes on every input it canonicalises, so it never times a genotype-carrying form. The sample-scaling rows run only when named in `--datasets` and are wall-time cells only: no reference output exists for them, their consequence output is that of the sites-only form, and the released rows for them are `vep-rs` and `fastvep`.
+   | Path under `--data-dir` | Holds |
+   | --- | --- |
+   | `vcf/<asm>/all_variants/<base>.vcf.gz` | SNP/indel downloads (read by `--engine perl`) |
+   | `vcf/<asm>/all_variants_canonical/<base>.canonical.vcf.gz` | SNP/indel inputs (read by `--engine vep-rs` and `fastvep`) |
+   | `ground_truth/perl/snp_indel/<dataset>/output.txt` | SNP/indel reference output |
+   | `ground_truth/perl/sv_per_vcf/canonical_inputs/<asm>/` | SV inputs |
+   | `ground_truth/perl/sv_per_vcf/<asm>/` | SV reference output, one file per input VCF |
+   | `caches/vep-rs/<asm>/` | vep-rs JSON cache |
+   | `caches/fastvep/<asm>.bin` | fastVEP cache |
+   | `caches/perl/vep-cache/` | Perl Storable cache |
+   | `reference/<asm>/genome.fa[.fai]` | reference FASTA |
+   | `reference/<asm>/annotation.gff3` | GFF3 annotation |
 
-2. **Generate the reference output.** `concordance/generate_reference_output.sh` runs Ensembl VEP (`ensemblorg/ensembl-vep:release_116.3` with cache version 116 by default; `--perl-image` and `--cache-version` override) over the canonical inputs and writes the SNP/indel reference output per dataset and the structural-variant reference output per input VCF into the `ground_truth/` layout above, passing `--fasta` at every call site; each of the 16 structural-variant VCFs per assembly is annotated in its own invocation, so no file's transcript-cache population can affect another's. The published values were scored against reference output at cache version 115, except ClinVar GRCh37, whose reference is the cache 113 set that a cache 115 regeneration reproduces key for key (`docs/concordance-provenance/2026-09-18-grch37-cache-113-vs-115.json`).
+   There are no path flags. Each path is overridable by the `VEP_*` environment variable named
+   beside its default in the script.
 
-3. **Convert the cache both engines read.** vep-rs annotates from a JSON conversion of the Storable cache Ensembl VEP reads (`tools/vep-storable-to-json`, usage below), which holds the transcript set fixed across the two engines. `tools/vep-cache-parity-audit` audits the conversion: it reads a seeded sample of transcripts from both caches and classifies every Storable field against the converter's rules (identical, renamed, converted, dropped because undefined, dropped by a named rule, or an unexplained gap); every field the audit classifies is carried or dropped under a named rule, so a conversion made with `tools/vep-storable-to-json` audits with no gap. The manifest for the GRCh37 pair the published figures were measured on, the cache-version-113 Storable VEP release 115 ships for that assembly and the JSON conversion of it those figures ran on, is `docs/concordance-provenance/2026-09-16-cache-parity-audit.json` (the manifest names neither release nor assembly; its `json_transcripts_indexed` of 195,232 is the GRCh37 cache's transcript count). It records two Storable fields absent from that JSON side under no rule (`_gene_version` and `_uniprot_isoform`, neither of which that conversion carries and neither of which vep-rs reads for consequence calling) and the SIFT and PolyPhen prediction matrices dropped by a named rule; the concordance tuple carries no prediction field, so none of this enters a published F1. The translation's sequence edits, the `Bio::EnsEMBL::SeqEdit` list VEP applies to the reference allele's peptide at annotation time, are carried as `variation_effect_feature_cache.seq_edits`, one object per edit (`code`, `name`, `start`, `end`, `alt_seq`, `length_diff`; always an array, `[]` when the translation has none), and vep-rs applies them as VEP does. The cached peptide cannot stand in for them: the release 115 Storable caches store `M` as the first residue over any start codon of the codon table whether or not an `initial_met` edit exists. A cache converted without the key loads; on such a cache vep-rs applies no edit, and a variant at codon 1 of a transcript with an alternative initiation codon is called from the cached peptide. The manifest above records the published GRCh37 conversion, which carries no `seq_edits`.
+   The names in the layout:
 
-4. **Run the measurement.**
+   - `<asm>` is `grch37` or `grch38`.
+   - `<base>` is the `vcf_base` column of the dataset table in the script.
+   - The FASTA and the vep-rs JSON cache of a genome are the `fasta` and `json_cache` paths of its
+     row of `concordance/harness_genomes.tsv`: the paths above for the two human rows.
+     `VEP_FASTA_GRCH37`/`VEP_FASTA_GRCH38` and `VEP_RS_CACHE_GRCH37`/`VEP_RS_CACHE_GRCH38` replace
+     them.
+   - `annotation.gff3` is the literal default name, changed only through
+     `VEP_GFF3_GRCH37`/`VEP_GFF3_GRCH38`.
+
+   Where the inputs come from:
+
+   - The raw inputs come from `data/download_real_world_vcfs.sh`, and the 13 synthetic SV files
+     from `tests/sv_validation/<asm>/`.
+   - `all_variants/` is the download script's tree. `--engine perl` reads
+     `all_variants/<base>.vcf.gz` and derives a canonical copy per run with `bcftools`.
+   - `all_variants_canonical/` holds the staged `<base>.canonical.vcf.gz` files that
+     `--engine vep-rs`, `--engine fastvep` and `generate_reference_output.sh` (step 2) read. The
+     harness does not derive them, so stage them before either runs.
+
+   **Canonical inputs.** "Canonical" means Ensembl-style contig names (`21`, not `chr21`) on the
+   canonical contigs only (`1`-`22`, `X`, `Y`, `MT`, `M`). Raw GRCh38 chr21 inputs score F1 = 0
+   against a reference that names contigs the Ensembl way, so canonicalise every input
+   symmetrically.
+
+   A staged file is derived from its download the way the harness's own `canonicalize` function
+   derives the Ensembl VEP copy:
+
+   1. Strip a `chr` prefix from the records and the `##contig` lines.
+   2. Run `bcftools view -G -t 1,2,...,22,X,Y,MT,M -O z`.
+   3. Run `tabix -p vcf`.
+
+   [`tools/vep-prepare-benchmark-vcfs`](../tools/vep-prepare-benchmark-vcfs/README.md) applies the
+   same contig rule to a directory of inputs under `--canonical-contigs`; it does not drop
+   genotypes.
+
+   `-G` drops per-sample genotypes, which change no consequence: VEP annotates per position and
+   allele, and the tab output carries no genotype column.
+
+   - It is a no-op on the four ClinVar and gnomAD downloads, which are sites-only at source.
+   - It is what the two 1000 Genomes timed cells need, because their downloads
+     (`1kg_integrated_chr21.vcf.gz`, `1kg_highcov_chr21.vcf.gz`) carry genotypes.
+
+   The dataset table names four canonical 1000 Genomes files, two of them under names the download
+   script does not write. The two derived from `1kg_integrated_chr21.vcf.gz` are GRCh37, and the
+   two derived from `1kg_highcov_chr21.vcf.gz` are GRCh38.
+
+   | `<base>` | Derived from | Genotypes | Measures |
+   | --- | --- | --- | --- |
+   | `1kg_integrated_chr21_sitesonly` | `1kg_integrated_chr21.vcf.gz` | dropped | the published F1 and wall-time cell |
+   | `1kg_integrated_chr21` | `1kg_integrated_chr21.vcf.gz` | kept | the sample-scaling wall time (`1kg_integrated_chr21_multisample` in `wall_times.csv`) |
+   | `1kg_highcov_chr21` | `1kg_highcov_chr21.vcf.gz` | dropped | the published F1 and wall-time cell |
+   | `1kg_highcov_chr21_multisample` | `1kg_highcov_chr21.vcf.gz` | kept | the sample-scaling wall time |
+
+   What follows for the genotype-keeping copies:
+
+   - They take the same contig filter without `-G`.
+   - Because `--engine perl` reads `all_variants/<base>.vcf.gz`, that tree needs a
+     `1kg_integrated_chr21_sitesonly.vcf.gz` (a `bcftools view -G` copy of the download) beside the
+     downloads.
+   - The Ensembl VEP branch drops genotypes on every input it canonicalises, so it never times a
+     genotype-carrying form.
+   - The sample-scaling rows run only when named in `--datasets` and are wall-time cells only. No
+     reference output exists for them, their consequence output is that of the sites-only form, and
+     the released rows for them are `vep-rs` and `fastvep`.
+
+2. **Generate the reference output.**
+   [`concordance/generate_reference_output.sh`](concordance/generate_reference_output.sh) runs
+   Ensembl VEP over the canonical inputs and writes two things into the `ground_truth/` layout
+   above:
+
+   - the SNP/indel reference output per dataset;
+   - the structural-variant reference output per input VCF.
+
+   How it runs:
+
+   - The image is `ensemblorg/ensembl-vep:release_116.3` with cache version 116 by default;
+     `--perl-image` and `--cache-version` override.
+   - It passes `--fasta` at every call site.
+   - Each of the 16 structural-variant VCFs per assembly is annotated in its own invocation, so no
+     file's transcript-cache population can affect another's.
+
+   The published values were scored against reference output at cache version 115. The exception
+   is ClinVar GRCh37, whose reference is the cache 113 set that a cache 115 regeneration reproduces
+   key for key (`docs/concordance-provenance/2026-09-18-grch37-cache-113-vs-115.json`).
+
+3. **Convert the cache both engines read.** vep-rs annotates from a JSON conversion of the Storable
+   cache Ensembl VEP reads, which holds the transcript set fixed across the two engines. The
+   converter is `tools/vep-storable-to-json` ([usage below](#vep-storable-to-json-usage)).
+
+   **The audit.** [`tools/vep-cache-parity-audit`](../tools/vep-cache-parity-audit/README.md)
+   audits the conversion. It reads a seeded sample of transcripts from both caches and classifies
+   every Storable field against the converter's rules: identical, renamed, converted, dropped
+   because undefined, dropped by a named rule, or an unexplained gap. Every field the audit
+   classifies is carried or dropped under a named rule, so a conversion made with
+   `tools/vep-storable-to-json` audits with no gap.
+
+   **The published manifest.** `docs/concordance-provenance/2026-09-16-cache-parity-audit.json` is
+   the manifest for the GRCh37 pair the published figures were measured on:
+
+   - The pair is the cache-version-113 Storable that VEP release 115 ships for that assembly, and
+     the JSON conversion of it those figures ran on.
+   - The manifest names neither release nor assembly. Its `json_transcripts_indexed` of 195,232 is
+     the GRCh37 cache's transcript count.
+   - It records two Storable fields absent from that JSON side under no rule: `_gene_version` and
+     `_uniprot_isoform`. That conversion carries neither, and vep-rs reads neither for consequence
+     calling.
+   - It records the SIFT and PolyPhen prediction matrices as dropped by a named rule.
+   - The concordance tuple carries no prediction field, so none of this enters a published F1.
+   - The conversion it records, the published GRCh37 conversion, carries no `seq_edits`.
+
+   **Sequence edits.** The translation's sequence edits are the `Bio::EnsEMBL::SeqEdit` list VEP
+   applies to the reference allele's peptide at annotation time.
+
+   - They are carried as `variation_effect_feature_cache.seq_edits`, one object per edit (`code`,
+     `name`, `start`, `end`, `alt_seq`, `length_diff`). The key is always an array, `[]` when the
+     translation has none.
+   - vep-rs applies them as VEP does.
+   - The cached peptide cannot stand in for them. The release 115 Storable caches store `M` as the
+     first residue over any start codon of the codon table, whether or not an `initial_met` edit
+     exists.
+   - A cache converted without the key loads. On such a cache vep-rs applies no edit, and a variant
+     at codon 1 of a transcript with an alternative initiation codon is called from the cached
+     peptide.
+
+4. **Run the measurement.** Build the comparators the run needs, then run the harness:
 
    ```bash
+   cargo build --release --locked \
+     --manifest-path tools/vep-outputs-compare/Cargo.toml
+   cargo build --release --locked \
+     --manifest-path tools/vep-sv-compare/Cargo.toml
+   cargo build --release --locked \
+     --manifest-path tools/vep-fields-compare/Cargo.toml
+
    scripts/concordance/run_clone_measurement.sh \
      --engine vep-rs --vep-binary target/release/vep \
      --data-dir /path/to/data --output-dir /path/to/data/work
    ```
 
-   Each SNP/indel cell is scored by the tuple comparator and each structural-variant set by `tools/vep-sv-compare`; each cell's `report/` directory carries the raw and adjusted tuple counts, and `wall_times.csv` the timing. The tuple comparator is [`tools/vep-outputs-compare`](../tools/vep-outputs-compare/README.md), a Rust tool that runs across the host's cores: build it with `cargo build --release --locked --manifest-path tools/vep-outputs-compare/Cargo.toml` before the measurement, which stops before its first engine run when the binary is absent. The published cells ran with `--fork 16` on 32-vCPU hosts (the host specification is recorded in `docs/concordance-provenance/2026-09-20-n20-parallel-clones.json`); `--fork` is overridable and F1 does not depend on it, which `crates/vep-cli/src/runner.rs` gates with a fork-1-versus-fork-4 equality test.
+   The three comparators are Rust tools. A run stops before its first engine run when the binary
+   of a comparator it needs is absent:
 
-   The structural-variant comparator, `tools/vep-sv-compare`, is a Rust tool that runs across the host's cores: build it with `cargo build --release --locked --manifest-path tools/vep-sv-compare/Cargo.toml` before a measurement that scores a structural-variant set, which stops before its first engine run when the binary is absent. Its `--reference-release {115.2,116.2,116.3}` (default 116.3) selects the masks of the Ensembl VEP release scored against, and under 116.2 the input records are held to the reference's own skip routes (`--reference-max-sv-size` when it ran with another cap).
+   - [`tools/vep-outputs-compare`](../tools/vep-outputs-compare/README.md) is the tuple comparator.
+     It runs across the host's cores and scores each SNP/indel cell. Every measurement needs it.
+   - [`tools/vep-sv-compare`](../tools/vep-sv-compare/README.md) is the structural-variant
+     comparator. It runs across the host's cores and scores each structural-variant set, and a
+     measurement that scores one needs it. Its `--reference-release {115.2,116.2,116.3}` (default
+     116.3) selects the masks of the Ensembl VEP release scored against. Under 116.2 the input
+     records are held to the reference's own skip routes (`--reference-max-sv-size` when it ran
+     with another cap).
+   - [`tools/vep-fields-compare`](../tools/vep-fields-compare/README.md) is the per-column field
+     comparator. Every vep-rs SNP/indel cell also runs it, and it writes `report/fields.json`
+     beside the F1 report. `--skip-fields` drops it; F1 is computed either way. A vep-rs run
+     without `--skip-fields` needs it.
 
-   Every vep-rs SNP/indel cell also runs the per-column field comparator, [`tools/vep-fields-compare`](../tools/vep-fields-compare/README.md), which writes `report/fields.json` beside the F1 report (`--skip-fields` drops it; F1 is computed either way). Build it with `cargo build --release --locked --manifest-path tools/vep-fields-compare/Cargo.toml` before the measurement: a vep-rs run without `--skip-fields` stops before its first engine run when the binary is absent.
+   What a run leaves:
 
-F1 is deterministic per binary and architecture-independent: a re-run on the same binary, cache, reference FASTA, canonical inputs and reference output reproduces the committed tuple counts exactly, and any difference points at one of those inputs rather than at the machine.
+   - Each cell's `report/` directory carries the raw and adjusted tuple counts.
+   - `wall_times.csv` carries the timing.
 
-The plugin figures of a release are reproduced one row at a time with `concordance/reproduce_plugin_concordance.py`, which [Reproducing the plugin concordance](../docs/plugins/reproducing-concordance.md) describes: the data per plugin, both engines' commands and the scorer.
+   The published cells ran with `--fork 16` on 32-vCPU hosts; the host specification is recorded in
+   `docs/concordance-provenance/2026-09-20-n20-parallel-clones.json`. `--fork` is overridable and
+   F1 does not depend on it, which `crates/vep-cli/src/runner.rs` gates with a
+   fork-1-versus-fork-4 equality test.
+
+F1 is deterministic per binary and architecture-independent. A re-run on the same binary, cache,
+reference FASTA, canonical inputs and reference output reproduces the committed tuple counts
+exactly. Any difference points at one of those inputs rather than at the machine.
+
+The plugin figures of a release are reproduced one row at a time with
+[`concordance/reproduce_plugin_concordance.py`](concordance/reproduce_plugin_concordance.py).
+[Reproducing the plugin concordance](../docs/plugins/reproducing-concordance.md) describes it: the
+data per plugin, both engines' commands and the scorer.
 
 ## Script Index
 
-### Repository gates (this directory)
+Each section below lists one directory. A row links to the file itself, and a script's leading
+comment or docstring gives its options. A row named `../tools/<name>/` is a Rust tool with its own
+Cargo root, and links to the tool's README. The notes under a table hold what a row needs beyond
+its one line.
 
-| Script                          | Description                                                                                                                                  |
-| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `check_module_docs.sh`          | Every `crates/**/*.rs` file's module documentation survives the two-line licence header (CI job `Module Docs`)                                |
-| `check_api_docs.sh`             | The API documentation of the workspace (`workspace`) or of every Cargo root under `tools/` (`tools`) builds with rustdoc's warnings denied (CI job `Module Docs`) |
-| `test_check_api_docs.sh`        | Tests for `check_api_docs.sh`: scratch crates prove a failing crate is named with its count of diagnostics and the fixed crate passes |
-| `check_public_interface.py`     | The documented public items of every library crate, each package's features and library target, and the outside crates a signature names equal the record under `tests/public-interface/`; `--update` writes the record again (CI job `Module Docs`) |
-| `test_check_public_interface.py` | Tests for `check_public_interface.py`: a made-up workspace proves each kind of change is refused by name and a doc comment or a private item alone passes |
-| `check_advisory_reachability.sh` | `cargo audit` advisories are a failure only when reachable from the production binary; `advisory-reachability-allow.txt` holds dated exceptions |
+## Repository gates (this directory)
 
-### concordance/
+| Script | Description |
+| --- | --- |
+| [`check_module_docs.sh`](check_module_docs.sh) | Every `crates/**/*.rs` file's module documentation survives the two-line licence header (CI job `Module Docs`) |
+| [`check_api_docs.sh`](check_api_docs.sh) | The API documentation of the workspace (`workspace`) or of every Cargo root under `tools/` (`tools`) builds with rustdoc's warnings denied (CI job `Module Docs`) |
+| [`test_check_api_docs.sh`](test_check_api_docs.sh) | Tests for `check_api_docs.sh`: scratch crates prove a failing crate is named with its count of diagnostics and the fixed crate passes |
+| [`check_public_interface.py`](check_public_interface.py) | The documented public interface of every library crate equals the record under `tests/public-interface/`; `--update` writes the record again (CI job `Module Docs`) |
+| [`test_check_public_interface.py`](test_check_public_interface.py) | Tests for `check_public_interface.py`: a made-up workspace proves each kind of change is refused by name and a doc comment or a private item alone passes |
+| [`check_advisory_reachability.sh`](check_advisory_reachability.sh) | `cargo audit` advisories are a failure only when reachable from the production binary; `advisory-reachability-allow.txt` holds dated exceptions |
 
-| Script                        | Description                                                                                                                                                             |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `run_clone_measurement.sh`    | Measurement entrypoint: runs every benchmark dataset for one engine (`--engine vep-rs\|fastvep\|perl`) against a populated data tree, one discarded warmup (its output flushed and deleted before the timed run) plus one timed run, emitting `wall_times.csv` and per-dataset concordance reports; the wall times and F1 values under `manuscript/data/` are its outputs. Every comparator call scores against the Ensembl VEP release the ground truth's provenance names (`--reference-release` overrides). `--fastvep-extra-args "<flags>"` (fastVEP only) appends words to every fastVEP `annotate` run through `<output-dir>/fastvep-wrapper.sh` and records them in `<output-dir>/provenance.json`; words that carry `--sa-dir`, fastVEP's annotation database directory, take cells of one assembly, one invocation per assembly ([concordance/README.md](concordance/README.md#fastvep-with-its-annotation-databases)). |
-| `test_run_clone_measurement.sh` | Adversarial tests for `run_clone_measurement.sh`: stub engines inject faults to prove each failure-propagation gate fires, fork parity included                          |
-| `run_concordance.sh`          | Development-time single-VCF harness: runs both Ensembl VEP (via Docker) and vep-rs on the same input, then compares outputs semantically under the release the Ensembl VEP image names (`--reference-release` overrides). Independent of `run_clone_measurement.sh`. |
-| `../tools/vep-fields-compare/` | Per-column and per-`Extra`-key agreement of two default-format outputs over their shared consequence keys (`fields.json`): a Rust tool, run by `run_clone_measurement.sh` from the tree's release build |
-| `../tools/vep-outputs-compare/` | SNP/indel comparator, a Rust tool: tuple matching on (Location, Allele, Feature, Feature_type, Consequence) with precision, recall, F1; `EXCLUSION_REGISTRY` carries the adjusted-F1 pair mask and `--reference-release {115.2,116.2,116.3}` (default 116.3) selects the one-sided classes and the row-aware pair rules of the Ensembl VEP release scored against ([docs/concordance-provenance/116.2-divergence-classes.md](../docs/concordance-provenance/116.2-divergence-classes.md)); `run_clone_measurement.sh`, `run_concordance.sh` and `validation/compare_cache_outputs.sh` score with this tree's build of it, and `cargo test` there holds it to the goldens over its fixtures |
-| `../tools/vep-formats-compare/` | Per-column comparator for every output format, a Rust tool: an Ensembl VEP output against a candidate's (default, tab, VCF, JSON, Parquet) with `--masks`, `--floors` and `--field-pairs`; `--self-parity` across one engine's formats; `--warnings` for the warnings and skipped-variants files. `concordance/feature_oracle.sh` runs the tree's release build or the build `VEP_FORMATS_COMPARATOR` names |
-| `../tools/vep-stats-compare/` | Section-by-section comparator of two `--stats_text` reports, a Rust tool |
-| `../tools/vep-sv-compare/` | Structural-variant comparator with per-type F1 scoring, a Rust tool, run by `run_clone_measurement.sh` from the tree's release build |
-| `reference_release.py`        | Derives `--reference-release` from a reference set's provenance (image tag, else cache version), an image reference or a checkout's `Constants.pm`; fails loudly when none names a release |
-| `test_reference_release.py`   | Unit tests for the release derivation                                                                                                                                   |
-| `../tools/vep-fastvep-normalize/` | Rewrites fastVEP's raw tab output so both engines' rows key alike before comparison: a Rust tool, run by `run_clone_measurement.sh` from the tree's release build |
-| `../tools/vep-fastvep-plugin-tuples/` | Writes fastVEP's supplementary columns as plugin tuples through its map `data/fastvep_field_map.tsv`, for scoring against Ensembl VEP's plugin and `--custom` fields, a Rust tool |
-| `../tools/vep-file-census/` | The launchers' passes over whole files, across the host's cores and in the bytes of the pipelines they stand for: record and row counts (`grep -c`), digests of files and of every file of a cache tree (`sha256sum`, `md5sum`), the contig-prefix pass and the baseline metrics. A Rust tool, run from the tree's release build by `generate_reference_output.sh`, by the Ensembl VEP cells of `run_clone_measurement.sh` and by `capture_baseline.sh`, and built through cargo by `run_concordance.sh` |
-| `count_warnings.py`           | Aggregates per-dataset ERROR/WARN/INFO counts from both engines' stderr logs into `reports/warning_counts.json` and a Markdown section (`--out-md`)                     |
-| `../tools/vep-cache-parity-audit/` | Audits the Storable-to-JSON cache conversion for field coverage over a transcript sample, a Rust tool |
-| `../tools/vep-plugin-pairs/` | The plugin comparison as a Rust tool. `score` is the plugin tuple scorer: per plugin, engine and projection, the counts a raw and an adjusted F1 over (Location, Allele, Feature, field, value) tuples are derived from. `compare` is the plugin-specific output comparison with allele-aware matching. `cargo test` there holds both ([README](../tools/vep-plugin-pairs/README.md)) |
-| `plugin_class_table.tsv`      | The plugin tuple scorer's class table: one row per documented class of plugin fields, with its plugins and field names                                                  |
-| `plugin_gate_runs.toml`      | The runs a release scores its supported plugins on, as data: per run the rows of `parity/plugin_gate_rows.py` it scores, vep-rs's words, the words and the image of Ensembl VEP's reference, the scorer's words and the index files beside the data files, every place outside the tree a named input |
-| `reproduce_plugin_concordance.py` | Runs one run of `plugin_gate_runs.toml`, named by its group, its corpus or a derived row: checks the data files by name, takes Ensembl VEP's output by path or writes it from the pinned image (a corpus set through `generate_reference_output.sh`), runs `vep`, scores with `vep-plugin-pairs score` and prints each row's counts and F1 in the form of a plugin record entry; `--dry-run` prints the commands ([docs/plugins/reproducing-concordance.md](../docs/plugins/reproducing-concordance.md)) |
-| `test_plugin_gate_runs.py`   | Holds `plugin_gate_runs.toml` to the tree: every derived row on exactly one whole run or on the sets of its own corpus, equal plugin arguments on both engines, no place outside the tree, the layout script's paths and indexes, every corpus set with its expected folder and its committed provenance |
-| `test_reproduce_plugin_concordance.py` | Tests for the driver: the dry run of every run, the container and generator commands, the one place that pins the image, each refusal, the rows printed for one committed corpus against the committed ones and through the readers of the plugin record, and the workflow step that counts the tests that score |
-| `trace_perl_intermediates.pl` | Trace Ensembl VEP intermediate values (codons, peptides, CDS bounds) for concordance debugging                                                                          |
-| `../tools/vep-intermediates-compare/` | Joins a `trace_perl_intermediates.pl` trace with vep-rs output and reports which intermediate values diverge (consequence, CDS start, codons, peptides), for targeted discordant variants |
-| `analyze_all_discordants.py`  | Classifies the `discordant.tsv` of several datasets and builds a cross-dataset pattern map; reads `<out>/suites/<id>/report(s)/discordant.tsv`, the file a `run_concordance.sh` run with `--work-dir <out>/suites/<id>` writes |
-| `trace_perl_variant.sh`       | Run Ensembl VEP on a single variant with injected `warn()` tracing in 3 Perl modules. Produces per-transcript predicate trace. Requires `extract_perl_reference.sh` setup. |
-| `extract_perl_reference.sh`   | Extracts five Ensembl VEP modules from the Docker image into `$VEP_PERL_REF_DIR` for debugging and tracing                                                              |
-| `generate_reference_output.sh` | Writes the Ensembl VEP ground truth `run_clone_measurement.sh` scores against (one `output.txt` per SNP/indel dataset, one `<vcf>.txt` per SV input) via Docker, with the harness's own invocation |
-| `test_generate_reference_output.sh` | Tests for `generate_reference_output.sh`: a stub `docker` exercises the dry run and every fail-closed path                                                          |
-| `../tools/vep-prepare-benchmark-vcfs/` | The input preparation of `run_concordance.sh`, a Rust tool the run builds through cargo: decompress, normalize, and optionally truncate VCF files for benchmarking |
+## concordance/
 
-### validation/
+| Script | Description |
+| --- | --- |
+| [`run_clone_measurement.sh`](concordance/run_clone_measurement.sh) | Measurement entrypoint: runs every benchmark dataset for one engine against a populated data tree and emits `wall_times.csv` and per-dataset concordance reports |
+| [`test_run_clone_measurement.sh`](concordance/test_run_clone_measurement.sh) | Adversarial tests for `run_clone_measurement.sh`: stub engines inject faults to prove each failure-propagation gate fires, fork parity included |
+| [`run_concordance.sh`](concordance/run_concordance.sh) | Development-time harness: runs both Ensembl VEP (via Docker) and vep-rs on the same input, then compares outputs semantically |
+| [`../tools/vep-fields-compare/`](../tools/vep-fields-compare/README.md) | Per-column and per-`Extra`-key agreement of two default-format outputs over their shared consequence keys (`fields.json`), run by `run_clone_measurement.sh` from the tree's release build |
+| [`../tools/vep-outputs-compare/`](../tools/vep-outputs-compare/README.md) | SNP/indel comparator: tuple matching on (Location, Allele, Feature, Feature_type, Consequence) with precision, recall and F1 |
+| [`../tools/vep-formats-compare/`](../tools/vep-formats-compare/README.md) | Per-column comparator for every output format (default, tab, VCF, JSON, Parquet): an Ensembl VEP output against a candidate's |
+| [`../tools/vep-stats-compare/`](../tools/vep-stats-compare/README.md) | Section-by-section comparator of two `--stats_text` reports |
+| [`../tools/vep-sv-compare/`](../tools/vep-sv-compare/README.md) | Structural-variant comparator with per-type F1 scoring, run by `run_clone_measurement.sh` from the tree's release build |
+| [`reference_release.py`](concordance/reference_release.py) | Derives `--reference-release` from a reference set's provenance (image tag, else cache version), an image reference or a checkout's `Constants.pm`; fails loudly when none names a release |
+| [`test_reference_release.py`](concordance/test_reference_release.py) | Unit tests for the release derivation |
+| [`../tools/vep-fastvep-normalize/`](../tools/vep-fastvep-normalize/README.md) | Rewrites fastVEP's raw tab output so both engines' rows key alike before comparison, run by `run_clone_measurement.sh` from the tree's release build |
+| [`../tools/vep-fastvep-plugin-tuples/`](../tools/vep-fastvep-plugin-tuples/README.md) | Writes fastVEP's supplementary columns as plugin tuples through its map `data/fastvep_field_map.tsv`, for scoring against Ensembl VEP's plugin and `--custom` fields |
+| [`../tools/vep-file-census/`](../tools/vep-file-census/README.md) | The launchers' passes over whole files: record and row counts, digests of files and of every file of a cache tree, the contig-prefix pass and the baseline metrics |
+| [`count_warnings.py`](concordance/count_warnings.py) | Aggregates per-dataset ERROR/WARN/INFO counts from both engines' stderr logs into `reports/warning_counts.json` and a Markdown section (`--out-md`) |
+| [`../tools/vep-cache-parity-audit/`](../tools/vep-cache-parity-audit/README.md) | Audits the Storable-to-JSON cache conversion for field coverage over a transcript sample |
+| [`../tools/vep-plugin-pairs/`](../tools/vep-plugin-pairs/README.md) | The plugin comparison: `score` is the plugin tuple scorer and `compare` the plugin-specific output comparison with allele-aware matching |
+| [`plugin_class_table.tsv`](concordance/plugin_class_table.tsv) | The plugin tuple scorer's class table: one row per documented class of plugin fields, with its plugins and field names |
+| [`plugin_gate_runs.toml`](concordance/plugin_gate_runs.toml) | The runs a release scores its supported plugins on, as data, with every place outside the tree a named input |
+| [`reproduce_plugin_concordance.py`](concordance/reproduce_plugin_concordance.py) | Runs one run of `plugin_gate_runs.toml` on both engines, scores it and prints each row's counts and F1 ([Reproducing the plugin concordance](../docs/plugins/reproducing-concordance.md)) |
+| [`test_plugin_gate_runs.py`](concordance/test_plugin_gate_runs.py) | Holds `plugin_gate_runs.toml` to the tree: its derived rows, plugin arguments, paths and indexes, and every corpus set's folder and provenance |
+| [`test_reproduce_plugin_concordance.py`](concordance/test_reproduce_plugin_concordance.py) | Tests for the driver: the dry run of every run, the container and generator commands, each refusal and the rows printed for one committed corpus |
+| [`trace_perl_intermediates.pl`](concordance/trace_perl_intermediates.pl) | Trace Ensembl VEP intermediate values (codons, peptides, CDS bounds) for concordance debugging |
+| [`../tools/vep-intermediates-compare/`](../tools/vep-intermediates-compare/README.md) | Joins a `trace_perl_intermediates.pl` trace with vep-rs output and reports which intermediate values diverge (consequence, CDS start, codons, peptides), for targeted discordant variants |
+| [`analyze_all_discordants.py`](concordance/analyze_all_discordants.py) | Classifies the `discordant.tsv` of several datasets into a cross-dataset pattern map; reads `<out>/suites/<id>/report(s)/discordant.tsv`, which `run_concordance.sh --work-dir <out>/suites/<id>` writes |
+| [`trace_perl_variant.sh`](concordance/trace_perl_variant.sh) | Run Ensembl VEP on a single variant with injected `warn()` tracing in 3 Perl modules, for a predicate trace; requires `extract_perl_reference.sh` setup |
+| [`extract_perl_reference.sh`](concordance/extract_perl_reference.sh) | Extracts five Ensembl VEP modules from the Docker image into `$VEP_PERL_REF_DIR` for debugging and tracing |
+| [`generate_reference_output.sh`](concordance/generate_reference_output.sh) | Writes the Ensembl VEP ground truth `run_clone_measurement.sh` scores against (one `output.txt` per SNP/indel dataset, one `<vcf>.txt` per SV input) via Docker, with the harness's own invocation |
+| [`test_generate_reference_output.sh`](concordance/test_generate_reference_output.sh) | Tests for `generate_reference_output.sh`: a stub `docker` exercises the dry run and every fail-closed path |
+| [`../tools/vep-prepare-benchmark-vcfs/`](../tools/vep-prepare-benchmark-vcfs/README.md) | The input preparation of `run_concordance.sh`, built by the run through cargo: decompress, normalize, and optionally truncate VCF files for benchmarking |
 
-| Script                      | Description                                                                                                                                                                             |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `generate_sv_test_vcfs.py`  | Generate 13 synthetic VCF files with 41 variant categories (15,400 variants per assembly, seeded) for GRCh37/GRCh38                                                                     |
-| `../tools/vep-discordant-classes/` | Classify discordant tuples into root-cause categories (coordinate_only, consequence_swap, transcript_selection, true_missing/true_extra): a Rust tool, run by `concordance/analyze_all_discordants.py` from the tree's release build |
-| `validate_test_vcfs.py`     | Validate all test VCFs: REF allele correctness, bcftools compliance, assembly consistency                                                                                               |
-| `../tools/vep-gtf-tags-compare/` | Compare the transcript attributes a GTF yields (`gencode_basic`, `gencode_primary`, `cds_start_NF`, `cds_end_NF`) with those a JSON cache carries, per code, listing every disagreement; exit 1 on any |
-| `../tools/vep-cache-diff/` | Structurally compare two JSON cache directories (transcripts, variations, info.json) with field-by-field diff and match-rate reporting, a Rust tool that `compare_cache_outputs.sh` and `validate_builder_cache.sh` run |
-| `capture_baseline.sh`       | Capture baseline annotation metrics from a JSON cache: runs vep-rs, computes per-consequence-type counts, frequency field stats, and cache checksums                                    |
-| `test_capture_baseline.sh`  | Tests that `capture_baseline.sh` computes its metrics and its cache checksums through its tree's release build of `tools/vep-file-census` and stops before vep-rs runs where the build is missing |
-| `compare_cache_outputs.sh`  | Full side-by-side comparison of baseline vs builder caches: runs vep-rs with each, diffs caches structurally, compares annotations, checks hard validation gates (F1, delta thresholds) |
-| `../tools/vep-cache-output-gates/` | Score the five validation gates of `compare_cache_outputs.sh` over the two runs' metrics, the concordance summary and the cache comparison report, and write `verdict.json`: a Rust tool whose exit code is the verdict |
-| `test_cache_output_gates.sh` | Tests that `compare_cache_outputs.sh` scores its gates through its tree's release build of `tools/vep-cache-output-gates`, takes its verdict from the tool's exit code and stops before vep-rs runs where the build is missing |
-| `validate_builder_cache.sh` | Cache builder validation: builds `vep-cache-builder`, generates a cache for a test region, and compares it against fixtures from an earlier run (`--fixture-mode`; exits 3 when none exist) or an Ensembl VEP-derived baseline (`--baseline-cache`) |
+What the rows leave out:
 
-### golden/
+- `run_clone_measurement.sh` takes `--engine vep-rs|fastvep|perl`. Each cell is one discarded
+  warmup, whose output is flushed and deleted before the timed run, plus one timed run.
+- The wall times and F1 values under `manuscript/data/` are outputs of `run_clone_measurement.sh`.
+- `run_clone_measurement.sh --fastvep-extra-args "<flags>"` (fastVEP only) appends words to every
+  fastVEP `annotate` run. Words that carry `--sa-dir`, fastVEP's annotation database directory,
+  take cells of one assembly, one invocation per assembly
+  ([concordance/README.md](concordance/README.md#fastvep-with-its-annotation-databases)).
+- `run_concordance.sh` is independent of `run_clone_measurement.sh`. It compares under the release
+  the Ensembl VEP image names (`--reference-release` overrides).
+- `run_concordance.sh` runs Ensembl VEP itself by default (`--perl-vep-mode docker`). With
+  `--perl-vep-mode fixtures` it reads saved Ensembl VEP outputs from `--fixtures-dir` instead.
+  Those outputs are not committed: produce them with a `--perl-vep-mode docker` run, then point
+  `--fixtures-dir` at the saved outputs.
+- In `../tools/vep-outputs-compare/`, `EXCLUSION_REGISTRY` carries the adjusted-F1 pair mask and
+  `--reference-release {115.2,116.2,116.3}` (default 116.3) selects the one-sided classes and the
+  row-aware pair rules of the Ensembl VEP release scored against
+  ([docs/concordance-provenance/116.2-divergence-classes.md](../docs/concordance-provenance/116.2-divergence-classes.md)).
 
-| Script                    | Purpose                                                                                                                                                                                                                                                                                                                                                                       |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `../tools/vep-golden-corpus/` | A Rust tool with seven subcommands. `select`: from VEP reference outputs and their input VCFs, pick exemplar records for every observed consequence-set combination (several per combination, stratified by variant class and strand, narrow spans preferred, with `--cache` the cheapest in pruned-cache bytes first, every variant class kept, multi-allelic strata added; with `--keep-samples N` every record keeps `FORMAT` and the first N sample columns and every genotype class those samples show gets records; with `--include sid=name` a named record of dataset `sid` is carried whatever the sampling chooses, and with `--keep-records` every record of the manifest being regenerated is kept) and write `variants.vcf` + `manifest.json`. `classify`: record which consequence keys differ between VEP and vep-rs, by `EXCLUSION_REGISTRY` class, with the corpus records they belong to; a record no VEP row names (one VEP dropped before annotation, its reason in the record's `reference_warning`) gets `reference_rows` 0 and the keys only vep-rs emits for it the class `reference_skipped_record`; `--spliceai-table`, once per score file, hands the class `spliceai_multi_entry_cell` the files the run's SpliceAI plugin read; with the tab, VCF or JSON output of both engines (`--vep-tab` and `--vep-rs-tab`, and so on) a field of a row `--field` documents is written under the name each format gives it. `check`: fail when an observed combination has no exemplar, when a `covers` name is not a row of `--matrix`, when a `--family-columns` stratum has none, or, on a corpus built with `--keep-samples`, when `variants.vcf` lacks the manifest's sample columns or a genotype class the inputs show has no record. `covers`: list or extend the manifest's `covers` (or a flag set's), refusing a name that is not a matrix row. `flag-set`: write a `flag_sets` entry, a further run of the corpus under its own flags, input, stdin mode, formats, expected directory and `covers`, `--unordered` when Ensembl VEP emits a record's rows in hash order. `identifiers`: replace each identifier under restricted redistribution terms in a stored corpus with the fabricated one of the same shape and record the changed digests again, or with `--check` fail on a file that holds one. `generated`: write (`--command <word>...`) or check (`--check`) the manifest's `generated` block, the command that writes the files a corpus does not commit and the digest of each. `cargo test` there also holds the committed corpora's expected outputs to the digests of their `provenance.json`. |
-| `prune_json_cache.py`     | Cut a JSON transcript cache down to the transcripts a corpus can reach (5 kb flank, breakend mates included), keeping a transcript in every shard it occupies and, beside kept transcripts whose gene symbol none of them carries with an HGNC id, the shard's same-symbol transcripts that carry one (`--synonyms <file>` resolves the records' chromosome names through the run's synonyms file in place of the cache's), and with `--regulatory` the regulatory features and motifs of the source's `regulatory/` tree within the same flank with the binding matrices they name, `info.json` advertising them only when a shard was written; `--gzip`, `--drop <vefc key>` (`--drop-except <ids file>` names the transcripts that keep every dropped key), and `info.json` from a VEP cache's `info.txt` (`--perl-info`, or `--info-only`); `--variations <dir>` cuts the corpus's variation slice as bgzip with a `.csi`, an empty slice for a chromosome whose source holds no record near a span (`--variation-flank`, `--exclude-variation <regex>`, `--variation-info <info.json>` when the slice's columns are those of a cache other than the one the metadata describes); `CHECKSUMS.sha256` is written last, and `--manifest-only` writes it alone over an assembled cache directory. |
-| `extract_reference.py`    | Extract one contig of a reference FASTA into a FASTA of its own, written with the source's line width, and a samtools-style `.fai` beside it (`<reference.fa> --contig <name> --out <file>`): the whole contig a corpus annotated with `--hgvs` ships as its reference. |
-| `make_custom_fixtures.py` | Write a corpus's `--custom` annotation sources under `custom/` from its own `variants.vcf`, deterministically (`--corpus <dir> [--out <dir>] [--force]`): the VCF, BED, bigWig and GFF sources and the bigWig tree `--phyloP` and `--phastCons` read, with the tool versions and the sha256 of every file under `custom_fixtures` in the corpus's `provenance.json`. |
-| `test_fixture_scripts.py` | Tests for `prune_json_cache.py`, `extract_reference.py` and `make_custom_fixtures.py` on synthetic inputs. |
+## validation/
 
-`prune_json_cache.py` prints a summary of the slice. Its `transcripts_per_chromosome` counts the transcript records written, one for each shard a transcript occupies, and its `distinct_transcripts_per_chromosome` counts each transcript once; `test_prune_json_cache.py` holds both counts.
+| Script | Description |
+| --- | --- |
+| [`generate_sv_test_vcfs.py`](validation/generate_sv_test_vcfs.py) | Generate 13 synthetic VCF files with 41 variant categories (15,400 variants per assembly, seeded) for GRCh37/GRCh38 |
+| [`../tools/vep-discordant-classes/`](../tools/vep-discordant-classes/README.md) | Classify discordant tuples by root cause (coordinate_only, consequence_swap, transcript_selection, true_missing/true_extra), run by `concordance/analyze_all_discordants.py` from the tree's release build |
+| [`validate_test_vcfs.py`](validation/validate_test_vcfs.py) | Validate all test VCFs: REF allele correctness, bcftools compliance, assembly consistency |
+| [`../tools/vep-gtf-tags-compare/`](../tools/vep-gtf-tags-compare/README.md) | Compare the transcript attributes a GTF yields (`gencode_basic`, `gencode_primary`, `cds_start_NF`, `cds_end_NF`) with those a JSON cache carries, per code; exit 1 on any disagreement |
+| [`../tools/vep-cache-diff/`](../tools/vep-cache-diff/README.md) | Structurally compare two JSON cache directories (transcripts, variations, info.json) with field-by-field diff and match-rate reporting, run by `compare_cache_outputs.sh` and `validate_builder_cache.sh` |
+| [`capture_baseline.sh`](validation/capture_baseline.sh) | Capture baseline annotation metrics from a JSON cache: runs vep-rs, computes per-consequence-type counts, frequency field stats, and cache checksums |
+| [`test_capture_baseline.sh`](validation/test_capture_baseline.sh) | Tests that `capture_baseline.sh` computes its metrics and cache checksums through the release build of `tools/vep-file-census` and stops before vep-rs runs where the build is missing |
+| [`compare_cache_outputs.sh`](validation/compare_cache_outputs.sh) | Full side-by-side comparison of baseline vs builder caches: runs vep-rs with each, diffs caches structurally, compares annotations, checks hard validation gates (F1, delta thresholds) |
+| [`../tools/vep-cache-output-gates/`](../tools/vep-cache-output-gates/README.md) | Score the five validation gates of `compare_cache_outputs.sh` and write `verdict.json`; the tool's exit code is the verdict |
+| [`test_cache_output_gates.sh`](validation/test_cache_output_gates.sh) | Tests that `compare_cache_outputs.sh` scores its gates through the release build of `tools/vep-cache-output-gates` and takes its verdict from the tool's exit code |
+| [`validate_builder_cache.sh`](validation/validate_builder_cache.sh) | Cache builder validation: builds `vep-cache-builder`, generates a cache for a test region and compares it with fixtures from an earlier run or an Ensembl VEP-derived baseline |
 
-### fixtures/
+## golden/
 
-| Script                                | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cut_plugin_regions.py`   | Cut a reference FASTA, an ancestral-allele FASTA or a GERP bigWig, any of the three, to the regions a plugin corpus reads (its cached transcripts' spans and exons, its records), keeping every contig at its full length with the other bases masked or left out, and record the tool versions and digests under `plugin_fixtures` in the corpus's `provenance.json`. The conventions, and the two kinds of fixture, are in `fixtures/README.md`. |
-| `loftee_conservation_database.py`     | Write a corpus's synthetic conservation database for LoFTEE, the SQLite file the `master` branch of Ensembl VEP's LoF plugin opens under `conservation_file`: the `phylocsf_data` and `gerp_exons` tables with a fabricated row an exon of the corpus cache's protein-coding transcripts, each value derived from a seed, the table, the transcript's stable id and the exon number, recorded with its branch, seed, row counts and digest under `plugin_fixtures` in the corpus's `provenance.json`; `--branch grch38` adds `phylocsf_summary`, the table that branch of the plugin queries. |
-| `maxentscan_fixture_matrices.py`      | Write a MaxEntScan matrix directory in the layout the MaxEntScan plugin reads (MaxEntScan.pm:104-105, 824-826) from a seed (`me2x5`, `splicemodels/splice5sequences`, `splicemodels/me2x3acc1..9`, the line counts the plugin's hashing implies (MaxEntScan.pm:803-820, 851-859), fabricated scores, each number in a spelling drawn from the seed: its decimal or an exponent of either sign, the lines of `me2x5` between blanks, and files the plugin never opens beside the tables; `--plain-lines` writes the bare decimals and the eleven tables alone; `--whole-numbers` writes every number as a whole number, which Perl multiplies as an integer while a product fits 64 bits, with each 23-mer of `--boundary-kmers` at entries whose score prints another third decimal when that product is computed in doubles), the directory a golden corpus's `generated` block names so both engines read one copy; `--score` prints the plugin's `score5` or `score3` of a k-mer over a written directory, and `--check-kmers` refuses a directory whose k-mers or paired differences sit at a `%.3f` rounding boundary.                                                                                                                                                                                                                                                      |
-| `plugin_score_fixtures.py`            | Write a corpus's synthetic data file for a plugin whose data file the project does not redistribute (PrimateAI, ClinPred, BayesDel, SpliceVault, CADD, SpliceAI): the shape's preamble, header and column layout with fabricated values derived from a seed at the corpus's own sites (one row per alternate base, the BayesDel shape adding insertions, deletions and longer substitutions, the SpliceVault shape one row per transcript id `--transcripts` lists at a site with the alleles as the VCF writes them, the `cadd_snv` and `cadd_indel` shapes the CADD SNV and indel fixtures, the `cadd_sv` shape the CADD-SV fixture with one row per `<DEL>`, `<INS>` or `<DUP>` record and two decoys, the two SpliceAI shapes one VCF record per gene symbol `--symbols` lists at a site, single-base changes and the other alleles in separate files; `--miss` leaves a site unscored; `--mitochondrial-name` writes the mitochondrial contig's rows under `M`, `MT`, `chrM` or `chrMT` whatever the input spells it, for a table whose files name that contig otherwise than the input does, and moves no score; `--second-stream-at` writes the file as two bgzip streams joined, the second opening at the named site, so the first stream's end marker, a block that holds no bytes, stands inside the file; `--join-entries`, `--no-information`, `--join-alternates` and `--any-base-reference` write a site's SpliceAI records in another form of the layout (several entries in one record, a missing-value INFO, the alternate bases listed in one record, `N` as the reference allele); `--repeat-lines` writes every record line of a SpliceAI site N times, next to each other, in the plain form or beside one of those forms; `--rescore-lines` writes them N times with the scores of every entry of each further copy drawn again; `--entry-order` writes a site's records as one record per allele holding the listed entries in that order, one symbol in several of them with equal or with other scores; `--header-names` writes the given column names in the BayesDel or ClinPred header line, for a table whose header spells or names its columns otherwise than the shape's own header), bgzip-compressed and indexed with `tabix -s 1 -b 2 -e 2` (the CADD-SV fixture with `tabix -0 -s 1 -b 2 -e 3`, the SpliceAI shapes with `tabix -p vcf`), the seed, row counts, digests and tool versions recorded under `plugin_fixtures` in the corpus's provenance.json. |
-| `make_plugin_fixture.py`              | Write a corpus's synthetic data file at the corpus's own sites for a plugin whose data file the project does not redistribute (dbNSFP, dbscSNV), prepared, sorted and indexed as Ensembl VEP's plugin documents for `--assembly` (dbNSFP.pm:69-70 and 73-74, dbscSNV.pm:53-59): a file named for dbNSFP 4.9a (the synthetic file has 458 columns, the GRCh38 file indexed on `#chr`/`pos(1-based)`, the GRCh37 file on `hg19_chr`/`hg19_pos(1-based)`, one row per alternate base with the amino acid changes and transcripts a VEP-format output of the corpus shows for the input's own allele, a row planted in the region the plugin reads to find the `;`-joined columns (dbNSFP.pm:162)) and a file named for dbscSNV 1.1 (the synthetic file has 18 columns, a header without a leading `#`, every line the generator writes ending in CRLF, which dbscSNV.pm:191 strips, the GRCh38 file indexed on `hg38_chr`/`hg38_pos`); values derive from `--seed`; the spec (layout, preparation, input digests, row counts) is written beside the file and recorded under `plugin_fixtures` with `--provenance`. |
-| `test_cut_plugin_regions.py` | Tests for the cut on a hand-built contig, cache and bigWig.                                                                                                                                                                             |
-| `test_loftee_conservation_database.py` | Tests on hand-built caches: the values, the rows, the written tables and the plugin's statements over them, the provenance record, the refusals, the `grch38` layout, and each committed corpus file against the rows of its recorded seed. |
-| `test_maxentscan_fixture_matrices.py` | Tests for the generator: line counts, value range, the spellings of a line and the files beside the tables, the shuffled 7-mer permutation, determinism, the digests, the scoring arithmetic on hand-built tables, the boundary guard, the whole-number spelling, Perl's multiply and divide over integers, and the boundary k-mers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `test_plugin_score_fixtures.py`       | Tests on hand-built inputs: the allele representation, the rows per shape, determinism, the PrimateAI columns, the mitochondrial contig's name, the header names, the SpliceVault and SpliceAI rows and their transcripts and symbols files, the other forms of a SpliceAI record, the two joined streams, the CADD rows and headers, the written file and its record, the refusals (CI job `Comparator Tests`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `test_make_plugin_fixture.py`         | Tests on hand-built inputs: the header order and the preparation per layout and assembly, the sites and the output rows read, the dbNSFP rows per amino acid change and the planted row, the dbscSNV rows per assembly, determinism, the provenance record, the refusals (CI job `Comparator Tests`). |
+A golden corpus is a small VCF of exemplar records beside a `manifest.json`: one or more records
+for every consequence set an Ensembl VEP reference output holds.
 
-### data/
+| Script | Purpose |
+| --- | --- |
+| [`../tools/vep-golden-corpus/`](../tools/vep-golden-corpus/README.md) | The builder of the golden corpora, with seven subcommands: `select`, `classify`, `check`, `covers`, `flag-set`, `identifiers` and `generated` |
+| [`prune_json_cache.py`](golden/prune_json_cache.py) | Cut a JSON transcript cache down to the transcripts a corpus can reach, with optional regulatory and variation slices; writes `CHECKSUMS.sha256` last |
+| [`extract_reference.py`](golden/extract_reference.py) | Extract one contig of a reference FASTA into a FASTA of its own, with a samtools-style `.fai` beside it |
+| [`make_custom_fixtures.py`](golden/make_custom_fixtures.py) | Write a corpus's `--custom` annotation sources under `custom/` from its own `variants.vcf`, deterministically |
+| [`test_fixture_scripts.py`](golden/test_fixture_scripts.py) | Tests for `prune_json_cache.py`, `extract_reference.py` and `make_custom_fixtures.py` on synthetic inputs |
 
-| Script                             | Description                                                                                                                                                                  |
-| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `../tools/vep-storable-to-json` | Convert an Ensembl VEP Storable cache to JSON for vep-rs: every chromosome directory, every field the cache dumper keeps, carried, flattened or dropped under a rule the parity audit names, `info.txt` to the `info.json` the output headers read (source versions, `contig_order`), `chr_synonyms.txt` copied beside it, and `sequence_regions.tsv`, the length and circular flag of every chromosome that has a transcript; a Sereal cache is refused. A Rust tool that reads the Storable shards itself and needs no Perl. Arguments: `cache_dir output_dir [chr1,chr2,...]`. See usage below. |
-| `setup_plugin_data.sh`             | Stage the open plugin data files per assembly (`--assembly` REQUIRED); a plugin whose data cannot be redistributed reads the file the user passes to it. `--source upstream` (default) prints each database's URL and preparation steps for you to run (it downloads nothing); `--source s3` syncs an already-prepared copy from your own bucket (`--bucket` or `$VEP_BENCHMARK_BUCKET`; layout and `MANIFEST.json` schema in the script header). Skips databases the assembly does not publish. quick/full tiers |
-| `plugin_data_layout.sh`            | The one table of staged plugin data file names, sourced by `setup_plugin_data.sh` and `concordance/run_concordance.sh`                                                        |
-| `test_plugin_data_layout.sh`       | Proves every plugin data path `run_concordance.sh` passes is a file `setup_plugin_data.sh` stages, on both assemblies, that CADD, SpliceAI, AVI, dbNSFP and dbscSNV are passed the user's own file, and that both Ensembl VEP `LoF` argument strings pin `run_splice_predictions:0`, the vep-rs string on GRCh37 `run_splice_predictions=0`, that the LOEUF and DosageSensitivity file names and argument strings are the ones `concordance/plugin_gate_runs.toml` gives its runs, that the Ensembl VEP output-cache key changes with the plugin argument strings, and that the layout, the harness's argument builder and `setup_plugin_data.sh` refuse an assembly that is neither GRCh37 nor GRCh38 |
-| `write_loftee_stand_ins.py`        | Writes stand-in files into the `maxEntScan/` directory of a LoFTEE checkout made without it, from the module's own call sites: the scripts its Perl files `require` there and the subroutines they call that no file of the module defines; a subroutine the constructor calls returns an empty list, any other ends the run with a message; refuses a directory holding a file it did not write |
-| `test_write_loftee_stand_ins.py`   | Tests for the writer on a made-up module tree: the files and subroutines written, the header comment, the written Perl run where `perl` exists, the second run, each refusal and the dry run |
-| `download_real_world_vcfs.sh`      | Idempotent seeder for the 14 real-world source VCFs (SV + all-variants, both assemblies, chr21 except the genome-wide ClinVar files). Checks local, then an optional S3 copy, then the upstream host; copies back to S3 when `$VEP_BENCHMARK_S3` or `$VEP_BENCHMARK_BUCKET` is set. Does not produce the canonical, sites-only or multi-sample derivatives (see its header). |
-| `../tools/vep-storable-digest` | Dump every transcript of a VEP Storable cache as `stable_id contig start end md5_full md5_content` (the content digest strips the run-specific fields), one line per transcript; a Rust tool that reads the Storable images itself and needs no Perl. |
-| `../tools/vep-storable-digest-join` | Join two such dumps: ids in one cache only, identical, identical after normalisation, differing; writes the id lists and a summary JSON, and with `--parity-csv` the `storable_113_*` columns of `manuscript/data/transcript_set_parity.csv`; a Rust tool. |
-| `../tools/vep-storable-dump`    | For a file of transcript ids, write one canonical dump per transcript from a VEP Storable cache (prediction matrices summarised as length and md5); a Rust tool that reads the Storable images itself and needs no Perl. |
-| `../tools/vep-storable-transcript-classes` | Read two such dumps for the same ids (optionally a vep-rs JSON cache, `.json` or `.json.gz` shards) and classify each transcript's difference (`peptide`, `predictions`, `protein_features`, `other`, `identical_after_normalisation`), writing `differing_<a>_<b>_classes.tsv` and a per-class summary JSON; a Rust tool. |
-| `dump_genetic_codes.pl`            | Print every genetic code `Bio::Tools::CodonTable` holds for the ids 0 to 40, one line a codon in the module's codon order (table id, codon, amino acid, and 1 or 0 for each of `is_start_codon` and `is_ter_codon`), under `#` lines naming the BioPerl release, the ids that hold no table and each id the module answers as another; runs inside the Ensembl VEP container image (`ensemblorg/ensembl-vep`), and `crates/vep-core/tests/data/genetic_codes.tsv` is its output. |
+What the rows leave out:
 
-#### vep-storable-to-json usage
+- In `../tools/vep-golden-corpus/`, `classify` records which consequence keys differ between VEP
+  and vep-rs, by `EXCLUSION_REGISTRY` class. A record no VEP row names is one VEP dropped before
+  annotation, with its reason in the record's `reference_warning`.
+- Its `flag-set` subcommand takes `--unordered` when Ensembl VEP emits a record's rows in hash
+  order.
+- `prune_json_cache.py` prints a summary of the slice. Its `transcripts_per_chromosome` counts the
+  transcript records written, one for each shard a transcript occupies, and its
+  `distinct_transcripts_per_chromosome` counts each transcript once; `test_prune_json_cache.py`
+  holds both counts.
 
-Converts Ensembl VEP Storable cache files to the JSON format expected by `json_cache.rs`. This is a **testing tool** for concordance validation: it produces a cache derived from the exact same transcript data Ensembl VEP uses, eliminating transcript set differences.
+## fixtures/
 
-The tool takes positional arguments only: `cache_dir output_dir [chr1,chr2,...]`, with the
-optional chromosome list as ONE comma-separated argument. It is a Rust tool with its own Cargo
-root at `tools/vep-storable-to-json`, reads the Storable shards itself and needs no Perl; its
-README states its contract.
+[`fixtures/README.md`](fixtures/README.md) gives the conventions and the two kinds of fixture.
+
+| Script | Purpose |
+| --- | --- |
+| [`cut_plugin_regions.py`](fixtures/cut_plugin_regions.py) | Cut a reference FASTA, an ancestral-allele FASTA or a GERP bigWig to the regions a plugin corpus reads, keeping every contig at its full length |
+| [`loftee_conservation_database.py`](fixtures/loftee_conservation_database.py) | Write a corpus's synthetic conservation database for LoFTEE, the SQLite file the plugin opens under `conservation_file` |
+| [`maxentscan_fixture_matrices.py`](fixtures/maxentscan_fixture_matrices.py) | Write a MaxEntScan matrix directory, in the layout the MaxEntScan plugin reads, from a seed and with fabricated scores |
+| [`plugin_score_fixtures.py`](fixtures/plugin_score_fixtures.py) | Write a corpus's synthetic data file for a plugin whose data file the project does not redistribute (PrimateAI, ClinPred, BayesDel, SpliceVault, CADD, SpliceAI) |
+| [`make_plugin_fixture.py`](fixtures/make_plugin_fixture.py) | Write a corpus's synthetic data file, at the corpus's own sites, for a plugin whose data file the project does not redistribute (dbNSFP, dbscSNV) |
+| [`test_cut_plugin_regions.py`](fixtures/test_cut_plugin_regions.py) | Tests for the cut on a hand-built contig, cache and bigWig |
+| [`test_loftee_conservation_database.py`](fixtures/test_loftee_conservation_database.py) | Tests on hand-built caches: the values, rows and tables, the provenance record, the refusals, and each committed corpus file against the rows of its recorded seed |
+| [`test_maxentscan_fixture_matrices.py`](fixtures/test_maxentscan_fixture_matrices.py) | Tests for the generator: line counts, value range, spellings, determinism, digests, the scoring arithmetic and the boundary guard |
+| [`test_plugin_score_fixtures.py`](fixtures/test_plugin_score_fixtures.py) | Tests on hand-built inputs: the rows per shape, determinism, the forms of a SpliceAI record, the written file and its record, the refusals (CI job `Comparator Tests`) |
+| [`test_make_plugin_fixture.py`](fixtures/test_make_plugin_fixture.py) | Tests on hand-built inputs: the preparation per layout and assembly, the dbNSFP and dbscSNV rows, determinism, the provenance record, the refusals (CI job `Comparator Tests`) |
+
+What the rows leave out, all of `make_plugin_fixture.py`:
+
+- It names its synthetic files for dbNSFP 4.9a and dbscSNV 1.1.
+- Every line the generator writes of the dbscSNV file ends in CRLF, which dbscSNV.pm:191 strips.
+- The row it plants in the dbNSFP file sits in the region the plugin reads to find the `;`-joined
+  columns (dbNSFP.pm:162).
+
+## data/
+
+| Script | Description |
+| --- | --- |
+| [`../tools/vep-storable-to-json`](../tools/vep-storable-to-json/README.md) | Convert an Ensembl VEP Storable cache to JSON for vep-rs; reads the Storable shards itself and needs no Perl ([usage](#vep-storable-to-json-usage)) |
+| [`setup_plugin_data.sh`](data/setup_plugin_data.sh) | Stage the open plugin data files per assembly (`--assembly` REQUIRED): print each database's steps (`--source upstream`) or sync your own bucket's copy (`--source s3`) |
+| [`plugin_data_layout.sh`](data/plugin_data_layout.sh) | The one table of staged plugin data file names, sourced by `setup_plugin_data.sh` and `concordance/run_concordance.sh` |
+| [`test_plugin_data_layout.sh`](data/test_plugin_data_layout.sh) | Proves every plugin data path `run_concordance.sh` passes is a file `setup_plugin_data.sh` stages, on both assemblies, and holds the plugin argument strings |
+| [`write_loftee_stand_ins.py`](data/write_loftee_stand_ins.py) | Writes stand-in files into the `maxEntScan/` directory of a LoFTEE checkout made without it, from the module's own call sites |
+| [`test_write_loftee_stand_ins.py`](data/test_write_loftee_stand_ins.py) | Tests for the writer on a made-up module tree: the files and subroutines written, the second run, each refusal and the dry run |
+| [`download_real_world_vcfs.sh`](data/download_real_world_vcfs.sh) | Idempotent seeder for the 14 real-world source VCFs (SV + all-variants, both assemblies, chr21 except the genome-wide ClinVar files) |
+| [`../tools/vep-storable-digest`](../tools/vep-storable-digest/README.md) | Dump one line per transcript of a VEP Storable cache as `stable_id contig start end md5_full md5_content`; needs no Perl |
+| [`../tools/vep-storable-digest-join`](../tools/vep-storable-digest-join/README.md) | Join two such dumps into id lists and a summary JSON; `--parity-csv` writes the `storable_113_*` columns of `manuscript/data/transcript_set_parity.csv` |
+| [`../tools/vep-storable-dump`](../tools/vep-storable-dump/README.md) | For a file of transcript ids, write one canonical dump per transcript from a VEP Storable cache; needs no Perl |
+| [`../tools/vep-storable-transcript-classes`](../tools/vep-storable-transcript-classes/README.md) | Read two such dumps for the same ids and classify each transcript's difference, writing a classes table and a per-class summary JSON |
+| [`dump_genetic_codes.pl`](data/dump_genetic_codes.pl) | Print every genetic code `Bio::Tools::CodonTable` holds; runs inside the Ensembl VEP container image (`ensemblorg/ensembl-vep`), and `crates/vep-core/tests/data/genetic_codes.tsv` is its output |
+
+## vep-storable-to-json usage
+
+The tool converts Ensembl VEP Storable cache files to the JSON format expected by `json_cache.rs`:
 
 ```bash
-cargo build --release --locked --manifest-path tools/vep-storable-to-json/Cargo.toml
+cargo build --release --locked \
+  --manifest-path tools/vep-storable-to-json/Cargo.toml
 
 # Convert specific chromosomes (one comma-separated list)
-tools/vep-storable-to-json/target/release/vep-storable-to-json /path/to/cache /output/dir 21,22
+tools/vep-storable-to-json/target/release/vep-storable-to-json \
+  /path/to/cache /output/dir 21,22
 
 # Convert all chromosomes
-tools/vep-storable-to-json/target/release/vep-storable-to-json /path/to/cache /output/dir
+tools/vep-storable-to-json/target/release/vep-storable-to-json \
+  /path/to/cache /output/dir
 ```
 
-To inspect a Storable object's raw structure, use Perl's `Data::Dumper` inside the
-`ensemblorg/ensembl-vep` container; the converter has no dump mode.
+- This is a **testing tool** for concordance validation: it produces a cache derived from the exact
+  same transcript data Ensembl VEP uses, eliminating transcript set differences.
+- The tool takes positional arguments only: `cache_dir output_dir [chr1,chr2,...]`, with the
+  optional chromosome list as ONE comma-separated argument.
+- It is a Rust tool with its own Cargo root at `tools/vep-storable-to-json`. It reads the Storable
+  shards itself and needs no Perl. [Its README](../tools/vep-storable-to-json/README.md) states its
+  contract.
+- To inspect a Storable object's raw structure, use Perl's `Data::Dumper` inside the
+  `ensemblorg/ensembl-vep` container; the converter has no dump mode.
 
-Output: `{output}/transcripts/{chr}/{start}-{end}.json` for every chromosome directory of the
-cache (the assembled chromosomes and the patch, alternate-locus, scaffold and `LRG_`
-directories alike; the optional list restricts it), `{output}/info.json` (the `info.txt`
-metadata as the output headers read it, plus `contig_order`: the converted contigs as autosomes by
-number, then X, Y, MT, then every other contig by name; the `sift` and `polyphen` markers only when
-a matrix of that tool was written), `{output}/chr_synonyms.txt`, the cache's own copy, and
-`{output}/sequence_regions.tsv` (a header line, then `name`, `length` and `circular` for each
-chromosome whose transcripts carry a slice, in `contig_order`; `circular` is `1`, `0`, or `-` where
-the slice states none). A cache
-whose `info.txt` names the `sereal` serialiser, or whose chromosome directories hold `.sereal`
-shards, is refused with `ERROR: [storable_to_json] ...` and exit status 1, as is a cache with no
-`<start>-<end>.gz` shard at all, a listed chromosome that is not a directory of the cache, an
-unreadable chromosome directory, and a run in which any shard failed to read or write (each such
-shard is named on a `WARN:` line; the run stops before `chr_synonyms.txt` and `info.json` are
-written, so a partial output lacks both). Each transcript carries every field the cache dumper
-keeps, carried, flattened or dropped under a rule `tools/vep-cache-parity-audit` names (dropped: the Perl
-object references, the per-exon and per-intron strand, which is the transcript's, a sequence edit's
-description and the dump-time flags): the identifiers
-(`uniprot_isoform` included), the protein features with the analysis label Ensembl VEP's `DOMAINS`
-column prints, as `analysis`, the SIFT and PolyPhen matrices (`predictions_data`, the Storable's gzip blob
-base64-encoded, beside `translation_md5`), and in `variation_effect_feature_cache` the
-`seq_edits`, the translation's `Bio::EnsEMBL::SeqEdit` list (`code`, `name`, `start`, `end`,
-`alt_seq`, `length_diff`, protein coordinates; `[]` when there are none), which vep-rs applies to
-the reference peptide. A cache without a `seq_edits` key (the published conversions among them)
-loads; vep-rs applies no edit and reads the reference peptide as cached, so convert again to get
-VEP's calls at alternative initiation codons.
+**Output.** A run writes four things:
 
-### genomes/
+- `{output}/transcripts/{chr}/{start}-{end}.json` for every chromosome directory of the cache: the
+  assembled chromosomes and the patch, alternate-locus, scaffold and `LRG_` directories alike. The
+  optional list restricts it.
+- `{output}/info.json`: the `info.txt` metadata as the output headers read it, plus `contig_order`.
+  `contig_order` holds the converted contigs as autosomes by number, then X, Y, MT, then every
+  other contig by name. The `sift` and `polyphen` markers are written only when a matrix of that
+  tool was written.
+- `{output}/chr_synonyms.txt`, the cache's own copy.
+- `{output}/sequence_regions.tsv`: a header line, then `name`, `length` and `circular` for each
+  chromosome whose transcripts carry a slice, in `contig_order`. `circular` is `1`, `0`, or `-`
+  where the slice states none.
 
-| Script                 | Description |
-| ---------------------- | ----------- |
-| `check_genome.sh`      | Check one genome's ready-made Ensembl VEP cache and write its row of `tests/genomes/`: extract the archive, convert it with the release build of `../tools/vep-storable-to-json` in the Ensembl VEP image, generate the seeded input records with `vep-seeded-variants`, run Ensembl VEP and vep-rs offline under default flags (both are also given `--use_given_ref` on a cache whose converted `info.json` names an alignment file under `bam`), compare the outputs with `vep-outputs-compare` and take the digest with `vep-genome-table`. `--mode parity` runs both engines and keeps Ensembl VEP's output, `stored` runs vep-rs against a kept output, `recheck` holds vep-rs's digest to the genome's row; `--stop-after` ends a run after a stage. It reads and writes local paths alone; `--help` gives the options, the files left and the exit codes, and [Genome checks](../docs/genome-checks.md) the row. |
-| `test_check_genome.sh` | Tests for the job with a stub `docker`, a stub build of the converter, stub engines and stub tools: each mode's command lines, each exit code, each exclusion, the stored mode's refusal of records that differ, where the converter's build is found and the refusal without one, `--stop-after` at each stage, and that nothing is written outside `--work` and `--out` |
+**Refusals.** A run ends with `ERROR: [storable_to_json] ...` and exit status 1 on:
 
-### release/
+- a cache whose `info.txt` names the `sereal` serialiser, or whose chromosome directories hold
+  `.sereal` shards;
+- a cache with no `<start>-<end>.gz` shard at all;
+- a listed chromosome that is not a directory of the cache;
+- an unreadable chromosome directory;
+- a run in which any shard failed to read or write. Each such shard is named on a `WARN:` line.
+  The run stops before `chr_synonyms.txt` and `info.json` are written, so a partial output lacks
+  both.
 
-| Script                          | Description                                                                                                                                              |
-| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `render_release_notes.py`       | Renders the release page from the repository's own files, every header `##`, never more than 800 lines or 120,000 characters: the opener and the optional Highlights of `.github/release-notes/vX.Y.Z.md` (the only hand-written lines), then either its `What changed, by area` section (one bullet per area with the changes nested under it, each breaking one beginning `Breaking:` and first in its area) with its optional `Security and robustness`, `Dependencies and tooling` and `Removed` sections, or, for a notes file without one, its optional Upgrade notes and the version's `CHANGELOG.md` section with its kind headers at `##` and one line per bullet, the whole-genome table (the six datasets and `All six`) and the structural-variant F1 table from the two provenance records under `docs/concordance-provenance/`, then, when the release record carries a `plugin_concordance` block, the plugin table (one row per plugin and kind of data, raw and adjusted F1 per assembly) and the table of plugins not ported, counted by reason, the Install bullets from `SHA256SUMS`, the glibc floors `check_glibc_floor.py --json` measured, the build and the workspace `rust-version`, the Cite line from `CITATION.cff`, and the full-changelog footer. `.github/workflows/release.yml` runs it on every tag and on a `workflow_dispatch` dry run. |
-| `test_render_release_notes.py`  | Tests on the 0.3.2 inputs copied into a scratch repository and, for the six-dataset shape, on release and population records the tests build under the same version: the whole page against its expected text, each section's rule (Highlights bounds, optional Upgrade notes, the page by area and its refusals, kind headers, one line per bullet, the two tables, the Install bullets, the Cite line, the footer, the line cap and the character cap) and the failure modes; the plugin table and the table of plugins not ported over a block built from the fixture plugin record `docs/testdata/plugin_record_fixture.json`, the lines they add, and each refusal of a malformed block |
-| `check_glibc_floor.py`          | Reads the glibc version each Linux binary requires from its ELF `.gnu.version_r` section (a binary or every ELF member of a `.tar.gz`), one line per binary; `--floor X.Y` fails the run naming the symbols a binary needs above the floor, and `--json FILE` writes the floor measured per archive for `render_release_notes.py --glibc-floors`. `.github/workflows/release.yml` runs it on every Linux binary of every archive, and `docker/stage_tree.sh` on a pull request's build of one. |
-| `test_check_glibc_floor.py`     | Tests on ELF files the tests assemble (both classes and byte orders): the highest version per binary, the floor's failure line and its symbols, archives, the JSON floors, and the refused inputs. |
+**What a transcript carries.** Each transcript carries every field the cache dumper keeps,
+carried, flattened or dropped under a rule `tools/vep-cache-parity-audit` names. Dropped are the
+Perl object references, the per-exon and per-intron strand, which is the transcript's, a sequence
+edit's description and the dump-time flags. Among what it carries:
 
-### parity/
+- the identifiers (`uniprot_isoform` included);
+- the protein features, with the analysis label Ensembl VEP's `DOMAINS` column prints, as
+  `analysis`;
+- the SIFT and PolyPhen matrices: `predictions_data`, the Storable's gzip blob base64-encoded,
+  beside `translation_md5`;
+- in `variation_effect_feature_cache`, the `seq_edits`: the translation's `Bio::EnsEMBL::SeqEdit`
+  list (`code`, `name`, `start`, `end`, `alt_seq`, `length_diff`, protein coordinates; `[]` when
+  there are none), which vep-rs applies to the reference peptide.
 
-| Script                          | Description                                                                                                                                              |
-| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `check_parity_matrix.py`        | Holds `tests/parity/matrix.tsv` to the tree (CI job `Comparator Tests`): a flag in `crates/vep-cli/src/args.rs` without a row, a landed row without its tests, or a named test or corpus that does not resolve fails; the plugin support table of `docs/plugins.md` is held to the matrix's plugin rows and their targets. `crates/vep-cli/tests/parity_matrix.rs` asks clap for the flag list and is the arbiter. |
-| `test_check_parity_matrix.py`   | Tests on a fixture tree: one per rule, every clap field shape the reader follows, the test-attribute rule, the header and vocabulary checks, the exit codes |
-| `plugin_gate_rows.py`           | Derives from the support table of `docs/plugins.md` what a release scores each supported plugin on, one row per plugin, assembly and dataset or corpus (the genome-wide ClinVar dataset for a plugin verified on real data, each committed corpus for a plugin verified on synthetic fixtures and for TranscriptAnnotator, a corpus read through its `manifest.json` alone), and the plugins not ported in seven groups by reason, each plugin's group a row of `not_ported_groups.tsv`. Writes the rows tab-separated under the table's sha256 (`--rows`), the groups as JSON (`--not-ported`) and both as one JSON object (`--record-input`); a supported plugin with no row, a plugin and assembly with no committed corpus, a status with no kind of data, and a not-ported plugin with no group or two are refused. |
-| `test_plugin_gate_rows.py`      | Tests at the tree's own table (58 rows over 31 plugins, 56 plugins not ported in seven groups, the labelled corpus, the labelled ClinVar row, the escaped-pipe and parenthesised cells), the three outputs held to each other field for field, a byte-identical rerun, and each refusal on a planted tree |
+A cache without a `seq_edits` key (the published conversions among them) loads. vep-rs applies no
+edit and reads the reference peptide as cached, so convert again to get VEP's calls at alternative
+initiation codons.
 
-### docs/
+## genomes/
 
-| Script                  | Description                                                                                                                                       |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `build_release_site.sh` | Builds one channel of the site and checks it. `build_release_site.sh v0.3.2 target/site` builds a release: the tag's README, CHANGELOG, CONTRIBUTING and `docs/` with this checkout's `book.toml`, `theme/` and `scripts/docs/`, the frame pages and redirects the tag lacks dropped, a redirect to an anchor the tag's page lacks sent to the anchor of the source's own name where that page carries it, else to that page, then the link check against the tag's tree and `site_postbuild.py`. `build_release_site.sh --main target/site` builds the development preview of HEAD, titled and addressed as the `main/` channel. The `Pages` workflow publishes both |
-| `mdbook_repo_links.py`  | mdBook preprocessor (`book.toml`). Makes `CHANGELOG.md` the changelog page and `CONTRIBUTING.md` the contributing page, and `README.md` the home page when `VEP_RS_DOCS_README_HOME=1`, or when that variable is unset and `docs/index.md` is the three-line stub. Pastes a README section where a page asks for one by heading, fills `{{vep-rs-ref}}` and `{{vep-rs-release}}`, and sends links that leave `docs/` to their GitHub view at the ref built (`$VEP_RS_DOCS_REF`, default `main`). An image whose file lies under `docs/` keeps a path relative to the page that shows it |
-| `render_home_page.py`   | Writes the home page, `docs/index.md`, whole from `home_page.template.md` and the records of the release the README's `Current release` heading names: from the population record under `docs/concordance-provenance/` the largest whole-genome speed-up over Ensembl VEP and the gnomAD v4.1 figures, from the release record the reference release and the count of whole-genome datasets, from the plugin record, where the tree holds one, the count of plugins, and from `docs/assets/comparison.values.json`, where the tree holds the release figure's pair, the figure with its alternative text and caption, each tool's role read from `comparators.tsv`. `--check` writes nothing and exits 1, naming the first line that differs, when the committed page is not the script's output; `--values` prints each place's value with its file and key. Run at each release, after `render_release_figure.py` |
-| `render_plugin_wall_time.py` | Writes the plugin wall-time section of the Benchmarks page, between the two `plugin-wall-time` marker lines of `docs/benchmarks/current-release.md`, from the record under `docs/concordance-provenance/` that states `record: plugin-walltime` and the README's current release, else the newest release before it that has one: one row per plugin and assembly with each engine's median wall time per architecture, the paragraph that says what a row is and the Method paragraph, every figure read from the record; a tree with no such record gets an empty section. `--check` exits 1 when the page is not what the script writes |
-| `check_site_links.py`   | Fails on a link in the built site, or a destination of the redirect table in the `book.toml` it was built from, that names a missing page, a missing heading id, or a repository path that does not exist in the tree built from, and on a Markdown file under the book's source directory whose page the built site lacks, which is a page `docs/SUMMARY.md` does not list (CI job `Pages`); its tests are in `test_site_tools.py` |
-| `site_postbuild.py`     | Finishes one built channel after `mdbook build`: a canonical link and `og:url` on every page, `versions.json` for the header's channel switcher, `sitemap.xml` for a release, the preview's channel and `noindex` meta tags. Fails on a redirect whose destination page or id the site lacks |
-| `site_build.py`         | Runs `mdbook build` and exits 1 when the builder warns of anything its `ADMITTED` list does not name, such as an HTML tag a page leaves unclosed, which mdBook writes into the page (CI job `Pages`, on a pull request's pages); its tests are in `test_site_tools.py` |
-| `site_metrics.py`       | Prose metrics of the pages `docs/SUMMARY.md` lists, as a Markdown table or `--json`: words, headings per 300 words, paragraphs over 120 words, sentences over 45 words, tables over 4 columns, code lines over 80 characters. `--gate` exits 1 on a page, paragraph, sentence, table or code line over its limit outside the script's allow-list |
-| `site_screenshots.py`   | Screenshots every page of a built site at 14 widths from 320 to 2560 px in the light and dark themes. Probes each view for horizontal overflow, wrapped inline code, font size, line length and clipped code or tables, runs axe when `axe-playwright-python` is importable, and writes a contact sheet per page group. The one script here with a third-party runtime, Playwright with Chromium. Run by hand, never in CI |
-| `render_release_figure.py` | Renders the release's comparison figure, `docs/assets/comparison.png`, and its values file `docs/assets/comparison.values.json` from the release's records under `docs/concordance-provenance/`: raw F1 per dataset with each tool's adjusted marker, wall time per dataset and architecture, raw F1 per plugin gate row with each tool's adjusted marker, the plugins each tool reads and, where the release record holds `genome_checks`, the ready-made Ensembl VEP caches that are exact, of those checked, with a cross on the row of a comparator that has no counterpart, for the tools `comparators.tsv` lists. The values layer needs the standard library alone (`--values-only`); drawing needs the packages of `requirements-figure.txt`. Refuses records of more than one release and a plugin record that did not pass its gate unless `--draft`, which marks the image as a draft and never writes under `docs/assets/`. Run at each release |
-| `test_site_tools.py`    | Tests on fixtures the tests write: the preprocessor's home-page rule, README sections, tokens and link rewriting through its stdin protocol; the metrics' section selection, per-page measures and `--gate` exit codes; the post-build head tags, `versions.json`, `sitemap.xml` and redirect checks; the home page renderer's values by record key, figure block, `--check` and refusals, the committed `docs/index.md` byte for byte, and that page's speed figure and gnomAD wall time against the README's rows; the release build's redirect filter on a destination anchor the built page lacks; the site build's exit codes and messages on a stand-in for `mdbook`; the screenshot script's summary helpers and `--summary` entry point without Playwright; the theme script's version selector, run under `node` on a stand-in for its DOM calls and skipped without `node`: the page a choice opens, no navigation to an address off the site or off the list, and the preview banner's link (CI job `Comparator Tests`) |
-| `test_render_release_figure.py` | Tests of the figure's values layer on records the tests write and on `testdata/plugin_record_fixture.json`: the values file's bytes and keys, each panel's values against the records' counts, the caption, notes and legend, the registry's flags, every refusal by its message, and the committed figure held to the README: in the tree only when the README shows it, and then recomputed byte for byte from the committed records, stamped with the values file's digest, every value equal to its README table cell or, for a panel the README has no table for, standing in the words of the README's release section. No test draws |
-| `test_render_plugin_wall_time.py` | Tests of the plugin wall-time section on trees the tests write: the section a fabricated record gives, the medians and their rounding, the empty section of a tree without a record of the release, `--check`, and every refusal by its message; and on this tree: the committed Benchmarks page held to its record, the record's binaries and machine classes to the release record's, and its plugins to the support table's rows verified on real data (CI job `Comparator Tests`) |
+| Script | Description |
+| --- | --- |
+| [`check_genome.sh`](genomes/check_genome.sh) | Check one genome's ready-made Ensembl VEP cache and write its row of `tests/genomes/`, which [Genome checks](../docs/genome-checks.md) describes |
+| [`test_check_genome.sh`](genomes/test_check_genome.sh) | Tests for the job with a stub `docker`, stub engines and stub tools: each mode's command lines, each exit code, each exclusion and each refusal |
 
-### divergences/
+How `check_genome.sh` works:
 
-| Script                      | Description                                                                                                                                       |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `check_divergence_order.py` | Checks `docs/intended-divergences.md` against a tab-separated table of trigger frequencies, one row per entry with its tier and counts: the keys of the page's entry tables equal the table's rows one to one, each `Tier and count` cell is the table row's rendering, every category lists its entries in the table's order (tier first; within tier 1 the rate per million falling, within tier 2 the flag sets reaching the shape then the corpora carrying it falling, then the key in byte order; within tier 3 the key in byte order; a tool entry's cells count tool runs) and the plugin subsections stand in alphabetical order after `Several plugins`, and every row's `Verified against` cell is an Ensembl VEP release number (`--reference` holds them to one release). It reads each entry's input class from its record under `--reproductions` (default `reproductions/`): the `malformed` entries stand in the section `Differences only malformed input reaches`, under the page's categories one heading level down and in the same order, each tier 3; no `observed` or `unobserved` entry stands there; every tier 1 or tier 2 entry is `observed`, and a tier 3 entry may be any of the three; the page heads that section once at most, and its opening prose writes no entry of the section in code font and links no key that is not an entry of the tables above it. Exits 1 on any violation, each printed on its own line |
-| `test_check_divergence_order.py` | Tests on a fabricated page, table and registry, one per rule the check applies, and on the committed page's own shape against the committed registry's input classes (CI job `Comparator Tests`) |
-| `../tools/vep-divergence-reevaluate/` | A Rust tool. Runs every reproduction under `reproductions/` (one `<entry>.toml` per row of the page's category tables: the input, the flags, the committed cache or data, the field or row where the engines differ, both engines' recorded values, the entry's input class with its basis, and the `implementation` table that names the code, the tests and the comparison rules that implement the entry; the schema is `reproductions/README.md`) on Ensembl VEP (`--image`, a tag or digest, in Docker; or `--ensembl-vep <command>`) and on vep-rs (`--vep`), reading the Ensembl VEP cache from the `--perl-cache-dir` roots, the plugin modules from `--plugins-dir`, any other directory a reproduction names from `--extra-dir NAME=PATH` and a program the image lacks from `--tool-dir` (a `prepare` step may need `bgzip`, `tabix` or `bigtools` on the host), and prints per entry `still-present` (the engines differ as recorded), `closed` (they agree), `changed` (they differ in another way) or `error` (the reproduction could not run) with a summary table; `--expect-all-present` exits 1 unless every entry is still present; `--check` runs nothing and exits 0 when every entry of the page has a reproduction that passes the schema and is verified against `--reference` (116.3), the page's `Verified against` cell agrees, no reproduction lacks a row of the page, every reproduction names its input class (`observed`, `unobserved` or `malformed`) with a basis in the class's form, the class agreeing with the entry's tier and with the section its row stands in, every reproduction holds an `implementation` table whose rows each name a file of the repository and an item that file defines, and every `Tier and count` cell that counts cache transcripts names the same total; its `cargo test` runs two fixture reproductions (one still present, one closed) and one a compare kind through stand-in engines, and holds every committed reproduction to the page (CI job `Test`) |
+- Its first stages extract the archive, convert it with the release build of
+  `../tools/vep-storable-to-json` in the Ensembl VEP image, and generate the seeded input records
+  with `vep-seeded-variants`.
+- Its later stages run Ensembl VEP and vep-rs offline under default flags (both are also given
+  `--use_given_ref` on a cache whose converted `info.json` names an alignment file under `bam`),
+  compare the outputs with `vep-outputs-compare` and take the digest with `vep-genome-table`.
+- `check_genome.sh --help` gives the options, the files left and the exit codes.
+
+## release/
+
+| Script | Description |
+| --- | --- |
+| [`render_release_notes.py`](release/render_release_notes.py) | Renders the release page from the repository's own files, every header `##` |
+| [`test_render_release_notes.py`](release/test_render_release_notes.py) | Tests on the 0.3.2 inputs and on records the tests build: the whole page against its expected text, each section's rule and the failure modes |
+| [`check_glibc_floor.py`](release/check_glibc_floor.py) | Reads the glibc version each Linux binary requires; `--floor X.Y` fails the run on a binary above the floor, and `--json FILE` writes the measured floors |
+| [`test_check_glibc_floor.py`](release/test_check_glibc_floor.py) | Tests on ELF files the tests assemble: the highest version per binary, the floor's failure line, archives, the JSON floors and the refused inputs |
+| [`build_start.sh`](release/build_start.sh) | Holds a Linux release build to the processor of the machine it stands on, through `meets <archive>` and `refuses <command>` |
+| [`test_build_start.sh`](release/test_build_start.sh) | Tests on fabricated `/proc/cpuinfo` files and a stand-in binary: each build's answer on each processor and each refusal |
+| [`train_profile.sh`](release/train_profile.sh) | Trains the profile a release compiles one Linux archive's `vep` with, and proves it |
+| [`test_train_profile.sh`](release/test_train_profile.sh) | Tests in a fabricated tree with stub tools: both builds' commands and flags, each run, the merge, the proof build and each refusal |
+
+What the rows leave out:
+
+- `render_release_notes.py`:
+  - `.github/workflows/release.yml` runs it on every tag and on a `workflow_dispatch` dry run, and
+    publishes the page as a draft.
+  - The page is never more than 800 lines or 120,000 characters, and the `Highlights` list of
+    `.github/release-notes/vX.Y.Z.md` holds two to eight bullets.
+  - Its two tables come from the two provenance records under `docs/concordance-provenance/`: the
+    whole-genome table (the six datasets and `All six`) and the structural-variant F1 table.
+  - When the population record carries a `compressed_output_wall_time` block, one dataset's wall
+    times with compressed output stand between the two tables: a sentence, a table with a row for
+    each tool the block times, and a sentence for each tool with no row.
+  - The plugin table has one row per plugin and kind of data, with raw and adjusted F1 per
+    assembly.
+  - The version's `CHANGELOG.md` section, on a page that carries it, has one line per bullet.
+  - The measured build of each architecture is read from the release record's `measured_builds`
+    block when the record carries one.
+- `check_glibc_floor.py`: `.github/workflows/release.yml` runs it on every Linux binary of every
+  archive, and `docker/stage_tree.sh` runs it on a pull request's build of one.
+- `train_profile.sh` builds the instrumented `vep` by the archive's release recipe:
+  `cargo-zigbuild`, the archive's `-C target-cpu` and the glibc floor. It merges the raw profiles
+  with the toolchain's `llvm-profdata`. The release workflow pins the profiles a release was built
+  with by checksum and never trains.
+
+## parity/
+
+| Script | Description |
+| --- | --- |
+| [`check_parity_matrix.py`](parity/check_parity_matrix.py) | Holds `tests/parity/matrix.tsv` to the tree, and the plugin support table of `docs/plugins.md` to the matrix's plugin rows (CI job `Comparator Tests`) |
+| [`test_check_parity_matrix.py`](parity/test_check_parity_matrix.py) | Tests on a fixture tree: one per rule, every clap field shape the reader follows, the test-attribute rule, the header and vocabulary checks, the exit codes |
+| [`plugin_gate_rows.py`](parity/plugin_gate_rows.py) | Derives from the support table of `docs/plugins.md` what a release scores each supported plugin on, and the plugins not ported in seven groups by reason |
+| [`test_plugin_gate_rows.py`](parity/test_plugin_gate_rows.py) | Tests at the tree's own table: the three outputs held to each other field for field, a byte-identical rerun, and each refusal on a planted tree |
+
+## docs/
+
+The `Pages` workflow (`.github/workflows/pages.yml`) builds and checks the documentation site with
+these scripts: the release at its root and the preview of main under `main/`.
+
+| Script | Description |
+| --- | --- |
+| [`build_release_site.sh`](docs/build_release_site.sh) | Builds one channel of the site, a release or the development preview of HEAD, and checks it; the `Pages` workflow publishes both |
+| [`mdbook_repo_links.py`](docs/mdbook_repo_links.py) | mdBook preprocessor (`book.toml`): makes repository files site pages, pastes README sections, fills the version tokens and sends other repository links to their GitHub view |
+| [`render_home_page.py`](docs/render_home_page.py) | Writes the home page, `docs/index.md`, whole from `home_page.template.md` and the release's records; run at each release, after `render_release_figure.py` |
+| [`render_plugin_wall_time.py`](docs/render_plugin_wall_time.py) | Writes the plugin wall-time section under `docs/benchmarks/` from the release's plugin wall-time record |
+| [`check_site_links.py`](docs/check_site_links.py) | Fails on a link or redirect of the built site that names a missing page, heading id or repository path (CI job `Pages`; tests in `test_site_tools.py`) |
+| [`site_postbuild.py`](docs/site_postbuild.py) | Finishes one built channel after `mdbook build`: canonical links, `versions.json`, `sitemap.xml` for a release, and the preview's `noindex` tags |
+| [`site_build.py`](docs/site_build.py) | Runs `mdbook build` and exits 1 on a warning its `ADMITTED` list does not name (CI job `Pages`, on a pull request's pages; tests in `test_site_tools.py`) |
+| [`site_metrics.py`](docs/site_metrics.py) | Prose metrics of the pages `docs/SUMMARY.md` lists and of every `README.md` of the repository, as a Markdown table or `--json`; `--gate` exits 1 on a page or README file over a limit |
+| [`site_screenshots.py`](docs/site_screenshots.py) | Screenshots a built site at 14 widths from 320 to 2560 px and probes each view; needs Playwright with Chromium; run by hand, never in CI |
+| [`render_release_figure.py`](docs/render_release_figure.py) | Renders the release's comparison figure, `docs/assets/comparison.png`, and its values file from the release's records; run at each release |
+| [`test_site_tools.py`](docs/test_site_tools.py) | Tests on fixtures the tests write: the preprocessor, the metrics, the post-build step, the home page renderer, the site builds and the theme script (CI job `Comparator Tests`) |
+| [`test_render_release_figure.py`](docs/test_render_release_figure.py) | Tests of the figure's values layer on records the tests write, every refusal by its message, and the committed figure held to the README and the results pages; no test draws |
+| [`test_render_plugin_wall_time.py`](docs/test_render_plugin_wall_time.py) | Tests of the plugin wall-time section on trees the tests write and on this tree's committed plugin results page and record (CI job `Comparator Tests`) |
+
+What the rows leave out:
+
+- `render_home_page.py` also writes the release figure, with its alternative text and caption,
+  where the tree holds `docs/assets/comparison.values.json`.
+- `site_metrics.py` also holds the top-level `README.md` to 2,000 words over the whole file. A
+  line of a code block over 80 characters fails a page of the site and no README file, in whose
+  row it is counted. The script's `WORD_CAPS` gives four long reference README files and one
+  page a word ceiling of their own.
+- `render_release_figure.py` also reads a comparator's dataset record that states another release,
+  carried forward. Such a record holds the comparator at the version the population record states,
+  and is scored against the image and digest the release record names for its reference. Of two
+  dataset records the release reads for one run of a comparator, the one with the later `date` is
+  read.
+- `render_plugin_wall_time.py`, for a record that carries one engine's times from an earlier
+  release's record (`carried_from`), names that release and that record in the Method list. The
+  tree must hold the record named, and `test_render_plugin_wall_time.py` holds the committed
+  record's carried times to it.
+
+## divergences/
+
+The order check needs Python 3.11+ (`tomllib`). The re-evaluation needs:
+
+- `../tools/vep-divergence-reevaluate/` built with cargo;
+- Docker;
+- the Ensembl VEP caches of the species the entries run on: human on both assemblies with the
+  merged and RefSeq sets, and the fly, mouse and Arabidopsis caches;
+- the Ensembl VEP plugin modules and the LoFTEE repository;
+- `bgzip` and `tabix` for the prepared inputs;
+- `bigtools` for the bigWig rebuilt with zoom levels;
+- `samtools` for LoFTEE's ancestral allele;
+- `vep-cache-builder` beside `vep`;
+- Ensembl's public database for the database-mode and recoder entries.
+
+| Script | Description |
+| --- | --- |
+| [`check_divergence_order.py`](divergences/check_divergence_order.py) | Checks `docs/intended-divergences.md` against a tab-separated table of trigger frequencies: its entries, their `Tier and count` cells and their order; exits 1 on any violation |
+| [`test_check_divergence_order.py`](divergences/test_check_divergence_order.py) | Tests on a fabricated page, table and registry, one per rule the check applies, and on the committed page against the committed registry (CI job `Comparator Tests`) |
+| [`../tools/vep-divergence-reevaluate/`](../tools/vep-divergence-reevaluate/README.md) | Runs every reproduction under [`reproductions/`](divergences/reproductions/) on Ensembl VEP and on vep-rs and prints a verdict per entry; `--check` runs nothing and holds the reproductions to the page |
+
+What the rows leave out (the page is `docs/intended-divergences.md`):
+
+- In the order `check_divergence_order.py` holds, a tool entry's cells count tool runs.
+- A reproduction is one `<entry>.toml` per row of the page's category tables. It opens with the
+  input, the flags, the committed cache or data, and the field or row where the engines differ.
+  It then holds three more parts (both engines' recorded values, the entry's input class with its
+  basis, and the `implementation` table that names the code, the tests and the comparison rules
+  that implement the entry; the schema is `reproductions/README.md`).
+
+`--check` of `../tools/vep-divergence-reevaluate/` exits 0 when:
+
+- every entry of the page has a reproduction that passes the schema and is verified against
+  `--reference` (116.3);
+- the page's `Verified against` cell agrees, no reproduction lacks a row of the page, every
+  reproduction names its input class (`observed`, `unobserved` or `malformed`) with a basis in the
+  class's form, the class agreeing with the entry's tier;
+- the class fits the section its row stands in, every reproduction holds an `implementation`
+  table whose rows each name a file of the repository and an item that file defines, and every
+  `Tier and count` cell that counts cache transcripts names the same total.

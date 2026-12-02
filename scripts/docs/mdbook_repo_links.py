@@ -23,7 +23,7 @@ files whose links are relative to the repository root. mdBook copies only
   section at that chapter (a path under the book source), for a section whose
   headings render on another page. A link of the inserted section labelled by
   its own repository path in backticks is labelled by the file's name instead,
-  the target unchanged, so a list of records reads as file names;
+  the target unchanged, so a list of files reads as file names;
 - replaces `{{vep-rs-ref}}` with `$VEP_RS_DOCS_REF` (default `main`) and
   `{{vep-rs-release}}` with `$VEP_RS_DOCS_RELEASE`, else the most recent `v*`
   tag `git describe` finds from the checkout's HEAD, else a link to the latest

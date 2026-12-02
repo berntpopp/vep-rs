@@ -15,7 +15,8 @@ tests/sv_validation/
     01_snv.vcf.gz
     ...
     13_vcf45_features.vcf.gz
-    real_world/       # NOT committed: a symlink to (or copy of) .vep/vcf/grch37/sv/, see below
+    real_world/       # NOT committed: a symlink to (or copy of)
+                      # .vep/vcf/grch37/sv/, see below
       clinvar_sv_chr21.vcf.gz + .tbi    # ClinVar GRCh37, chr21 SVs
       gnomad_sv_v2.1_chr21.vcf.gz + .tbi # gnomAD-SV v2.1 GRCh37, chr21
       1kg_sv_chr21.vcf.gz + .tbi         # 1000 Genomes Phase 3, chr21
@@ -23,7 +24,8 @@ tests/sv_validation/
     01_snv.vcf.gz
     ...
     13_vcf45_features.vcf.gz
-    real_world/       # NOT committed: a symlink to (or copy of) .vep/vcf/grch38/sv/, see below
+    real_world/       # NOT committed: a symlink to (or copy of)
+                      # .vep/vcf/grch38/sv/, see below
       clinvar_sv_chr21.vcf.gz + .tbi    # ClinVar GRCh38, chr21 SVs
       gnomad_sv_v4.1_chr21.vcf.gz + .tbi # gnomAD-SV v4.1 GRCh38, chr21
       1kg_sv_chr21.vcf.gz + .tbi         # 1000 Genomes GRCh38, chr21
@@ -144,6 +146,7 @@ tools/vep-sv-compare/target/release/vep-sv-compare --assembly grch38
 # GRCh37 real-world set
 tools/vep-sv-compare/target/release/vep-sv-compare --assembly grch37 \
   --input-dir tests/sv_validation/grch37/real_world \
-  --perl-dir tmp/sv_perl/grch37_real_world --rust-dir tmp/sv_rust/grch37_real_world \
+  --perl-dir tmp/sv_perl/grch37_real_world \
+  --rust-dir tmp/sv_rust/grch37_real_world \
   --output-dir tmp/sv_concordance/grch37_real_world
 ```

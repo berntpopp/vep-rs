@@ -4,11 +4,11 @@ text is reduced to its tags, the test regions of the changed Rust files are reco
 themselves), on the constructed shapes of the intended-divergences section, and on constructed
 inputs. Every check fails on its recorded or constructed shape and passes once the shape is
 corrected; the comment is edited in place; a stale CI run judges nothing; each exemption holds the
-close back; the API writes of a run are the expected ones and no other. The three tests that read the
-repository's own pull request template, issue forms and guide pages are skipped only when
+close back; the API writes of a run are the expected ones and no other. The four tests that read the
+repository's own pull request template, issue forms, guide pages and recipes are skipped only when
 `ADMISSION_RELEASE_TREE=1` is set. To run, they need the Intended divergences section in the
-tree's template and in each of its ten issue forms, and the declaration's three forms on two of
-its root pages."""
+tree's template and in each of its ten issue forms, the declaration's three forms on two of
+its root pages, and the page of the changelog entry files with the pages that send an entry to it."""
 
 from __future__ import annotations
 
@@ -1259,6 +1259,165 @@ def test_changelog_line_under_a_release_heading_the_change_adds_satisfies_it():
     assert adm.check_changelog([manifest, changelog], bare, NONE) is not None
 
 
+ENTRY_TEXT = "kind: Fixed\narea: Plugins\n\n`--flag` reads the value it is given.\n"
+
+
+def entry_file(text: str = ENTRY_TEXT, name: str = "a-change.md", status: str = "added") -> dict:
+    """An entry file as the API lists one the change adds: its whole text as the patch."""
+    return text_entry(f"{adm.ENTRY_DIR}{name}", "", text, status)
+
+
+def with_entry_file(fixture: dict) -> None:
+    """The recorded change with its CHANGELOG.md edit swapped for an entry file, as a pull request
+    opened after the entry files landed states its entry."""
+    fixture["files"] = [
+        entry for entry in fixture["files"] if entry["filename"] != adm.CHANGELOG_PATH
+    ] + [entry_file()]
+
+
+def test_changelog_entry_file_satisfies_a_crate_change():
+    assert adm.check_changelog(crate_files(None) + [entry_file()], None, NONE) is None
+    without_area = entry_file("kind: Added\n\nA line.\n", "another_change.v2.md")
+    assert adm.check_changelog(crate_files(None) + [without_area], CHANGELOG, NONE) is None
+    marked = entry_file("\N{BYTE ORDER MARK}" + ENTRY_TEXT, "marked.md")
+    assert adm.check_changelog(crate_files(None) + [marked], None, NONE) is None
+    edited = text_entry(f"{adm.ENTRY_DIR}a-change.md", ENTRY_TEXT, ENTRY_TEXT.replace("reads", "takes"))
+    assert adm.check_changelog(crate_files(None) + [edited], None, NONE) is None
+    # An entry file the change deletes, or renames without a changed line, states no entry.
+    removed = dict(entry_file(), status="removed")
+    renamed = {
+        "filename": f"{adm.ENTRY_DIR}b.md",
+        "previous_filename": f"{adm.ENTRY_DIR}a.md",
+        "status": "renamed",
+        "additions": 0,
+        "deletions": 0,
+    }
+    for other in (removed, renamed):
+        finding = adm.check_changelog(crate_files(None) + [other], None, NONE)
+        assert finding is not None and "adds no changelog entry file" in finding.text
+        assert f"`{adm.ENTRY_PAGE}`" in finding.text
+    assert adm.check_changelog([entry_file()], None, NONE) is None
+
+
+def test_changelog_directory_page_is_no_entry_and_a_stray_file_is_a_miss():
+    page = text_entry(adm.ENTRY_PAGE, "", "# Changelog entries\n", "added")
+    finding = adm.check_changelog(crate_files(None) + [page], None, NONE)
+    assert finding is not None and "adds no changelog entry file" in finding.text
+    assert adm.check_changelog([page], None, NONE) is None
+    for name in ("notes.txt", "sub/a.md", "a b.md"):
+        stray = entry_file(name=name)
+        for files in ([stray], crate_files(None) + [stray, entry_file()]):
+            finding = adm.check_changelog(files, None, NONE)
+            assert finding is not None and finding.check == "changelog" and finding.closes
+            assert f"`{adm.ENTRY_DIR}{name}` is no changelog entry file" in finding.text
+            assert "adds no changelog entry file" not in finding.text
+    # The comment names five files and counts the rest, whatever their number.
+    many = [entry_file(name=f"n{n}.txt") for n in range(4)]
+    many += [entry_file("kind: Mended\n\nA line.\n", f"n{n}.md") for n in range(4, 400)]
+    finding = adm.check_changelog(many, None, NONE)
+    assert finding.text.count("is no changelog entry file") == 4
+    assert finding.text.count("does not parse") == 1 and "`changelog.d/n4.md`" in finding.text
+    assert f"And 395 more files under `{adm.ENTRY_DIR}` are no entry file or do not parse." in finding.text
+    assert len(finding.text) < 2000
+
+
+@pytest.mark.parametrize(
+    "text, problem",
+    [
+        ("area: Plugins\n\nA line.\n", "no `kind:` line"),
+        ("kind: Mended\n\nA line.\n", "names none of Added, Changed"),
+        ("kind: Fixed\n\n- A line.\n", "opens with a list marker"),
+        ("kind: Fixed\n\nA line. (#12)\n", "ends with a pull request number"),
+        ("kind: Fixed\n\nA line.\nAnother.\n", "holds 2 lines of text"),
+        ("- A line. (#12)\n", "line 1 is neither"),
+    ],
+)
+def test_changelog_entry_file_that_does_not_parse_is_a_miss(text, problem):
+    """With a crate change or without one: the release could not assemble the file. The comment
+    names the file in a code span and quotes nothing of its text."""
+    hostile = text.replace("A line", "@someone <!-- x -->")
+    for files in ([entry_file(hostile)], crate_files(None) + [entry_file(hostile)]):
+        finding = adm.check_changelog(files, None, NONE)
+        assert finding is not None and finding.check == "changelog" and finding.closes
+        assert f"`{adm.ENTRY_DIR}a-change.md` does not parse" in finding.text
+        assert problem in finding.text and "someone" not in finding.text
+        assert "adds no changelog entry file" not in finding.text
+    # A second, well-formed entry file does not excuse it.
+    both = [entry_file(text), entry_file(name="b.md")]
+    assert adm.check_changelog(both, None, NONE) is not None
+
+
+def test_changelog_entry_file_is_read_at_the_head_before_its_patch():
+    """An edit of an entry file the base holds comes as hunks alone: the file's text at the head
+    is the one that parses, and a file whose text cannot be read is taken as parsing."""
+    path = f"{adm.ENTRY_DIR}a-change.md"
+    hunk = {
+        "filename": path,
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -4 +4 @@\n-Old line.\n+New line.",
+    }
+    files = crate_files(None) + [hunk]
+    assert adm.check_changelog(files, None, NONE) is None
+    good = lambda side, name: ENTRY_TEXT if (side, name) == ("new", path) else None
+    assert adm.check_changelog(files, None, NONE, good) is None
+    bad = lambda side, name: "kind: Fixed\n" if (side, name) == ("new", path) else None
+    finding = adm.check_changelog(files, None, NONE, bad)
+    assert finding is not None and "holds no entry" in finding.text
+    # The head's text outranks the patch of an added file.
+    assert adm.check_changelog([entry_file("kind: Mended\n\nA line.\n")], None, NONE, good) is None
+    without_patch = {"filename": path, "status": "added", "additions": 4, "deletions": 0}
+    assert adm.check_changelog(crate_files(None) + [without_patch], None, NONE) is None
+
+
+def test_changelog_written_as_a_release_writes_it_still_satisfies_a_crate_change():
+    """A release removes the entry files and writes their lines into CHANGELOG.md."""
+    removed = dict(entry_file(), status="removed")
+    release = crate_files("@@ -6,2 +6,3 @@\n \n+- Entry (#0)\n \n") + [removed]
+    assert adm.check_changelog(release, CHANGELOG, NONE) is None
+    assert adm.changelog_gains_a_line(release, CHANGELOG)
+    assert not adm.changelog_gains_a_line(crate_files(None), CHANGELOG)
+
+
+def test_changelog_edit_is_a_miss_whatever_the_edit():
+    assert adm.check_changelog_edit(crate_files(None) + [entry_file()]) is None
+    changed = crate_files("@@ -6,2 +6,3 @@\n \n+- Entry (#0)\n \n")
+    removed = [{"filename": "CHANGELOG.md", "status": "removed", "additions": 0, "deletions": 9}]
+    moved = [
+        {
+            "filename": "docs/history.md",
+            "previous_filename": "CHANGELOG.md",
+            "status": "renamed",
+            "additions": 0,
+            "deletions": 0,
+        }
+    ]
+    for files in (changed, removed, moved):
+        finding = adm.check_changelog_edit(files)
+        assert finding is not None and finding.check == "changelog-edit" and finding.closes
+        assert "edits `CHANGELOG.md`" in finding.text and f"`{adm.ENTRY_PAGE}`" in finding.text
+        assert "git checkout origin/main -- CHANGELOG.md" in finding.text
+
+
+@RELEASE_TREE
+def test_the_pages_that_state_the_changelog_rule_name_the_entry_files():
+    """Two root pages, the template and the four recipes (the Markdown files three directories
+    under a dot directory) send a pull request's entry to a file under `changelog.d/`, whose page
+    the tree carries, and none sends it to CHANGELOG.md."""
+    candidates = (*sorted(ROOT.glob("*.md")), TEMPLATE, *sorted(ROOT.glob(".*/*/*/*.md")))
+    pages = {
+        page: page.read_text(encoding="utf-8")
+        for page in candidates
+        if page.name != adm.CHANGELOG_PATH
+    }
+    naming = {page: text for page, text in pages.items() if f"`{adm.ENTRY_DIR}" in text}
+    assert len(naming) == 7 and (ROOT / adm.ENTRY_PAGE).is_file()
+    assert TEMPLATE in naming and len([page for page in naming if page.parent == ROOT]) == 2
+    for page, text in pages.items():
+        assert "under Unreleased" not in text and "(#N)" not in text, page.name
+
+
 # --- the intended divergences --------------------------------------------------------------------
 
 
@@ -1780,6 +1939,13 @@ def test_entry_remedies_name_the_change_for_a_pull_request_and_the_report_for_an
     assert adm.CHANGE_REMEDY not in bare_issue
     none_issue = adm.check_issue_divergences(issue_body(adm.ISSUE_CHOICES["touches"]), index)
     assert none_issue is not None and f"`<entry>`: {adm.REPORT_REMEDY}, because ...``" in none_issue
+    # An entry the change keeps owes how the change touches it, and no case against the index.
+    bare_kept = adm.check_issue_divergences(issue_body(adm.ISSUE_CHOICES["keeps"], "`B`"), index)
+    assert bare_kept is not None and f"add {adm.KEEP_REMEDY}." in bare_kept
+    assert "reasoning is wrong" not in bare_kept and adm.REPORT_REMEDY not in bare_kept
+    none_kept = adm.check_issue_divergences(issue_body(adm.ISSUE_CHOICES["keeps"]), index)
+    assert none_kept is not None and f"`<entry>`: {adm.KEEP_REMEDY}``" in none_kept
+    assert "because" not in none_kept
 
 
 @RELEASE_TREE
@@ -1802,14 +1968,16 @@ def test_divergences_section_on_the_repository_template():
 
 @RELEASE_TREE
 def test_issue_forms_carry_the_divergence_choice():
-    """Each of the ten forms asks the choice as a required dropdown with the three statements,
-    then the entries field, after its last required field; blank issues stay off."""
+    """Each of the ten forms asks the choice as a required dropdown with the four statements,
+    then the entries field, after its last required field; no form asks whether the work is
+    carried elsewhere, which a maintainer answers on the issue; blank issues stay off."""
     forms = sorted(path for path in FORMS_DIR.glob("*.yml") if path.name != "config.yml")
     assert len(forms) == 10
     bodies = {form: yaml.safe_load(form.read_text(encoding="utf-8"))["body"] for form in forms}
     wordings: set[tuple[str, str]] = set()
     for form, fields in bodies.items():
         ids = [field.get("id") for field in fields]
+        assert "carried" not in ids, form.name
         at = ids.index("divergences")
         dropdown, textarea = fields[at], fields[at + 1]
         assert dropdown["type"] == "dropdown", form.name
@@ -1864,6 +2032,13 @@ def test_form_fields_and_the_issue_choice():
     )
     unknown = adm.check_issue_divergences(issue_body(adm.ISSUE_CHOICES["touches"], "`Q`: remove it"), index)
     assert unknown is not None and "`Q`" in unknown
+    assert list(adm.ISSUE_CHOICES) == ["none", "keeps", "touches", "proposes"]
+    kept = issue_body(adm.ISSUE_CHOICES["keeps"], "`B`: the change reads the same span and leaves the row as it is.\n- `JSON escaping`: its test moves to another file")
+    assert adm.check_issue_divergences(kept, index) is None
+    unknown_kept = adm.check_issue_divergences(issue_body(adm.ISSUE_CHOICES["keeps"], "`Q`: its test moves"), index)
+    assert unknown_kept is not None and "`Q`" in unknown_kept
+    no_kept = adm.check_issue_divergences(issue_body(adm.ISSUE_CHOICES["keeps"]), index)
+    assert no_kept is not None and "names existing entries the change keeps and no entry line follows it" in no_kept
     empty = adm.check_issue_divergences(issue_body(adm.ISSUE_CHOICES["touches"]), index)
     assert empty is not None and "names existing entries and no entry line follows it" in empty
     assert adm.check_issue_divergences(issue_body(adm.ISSUE_CHOICES["proposes"], "A record, both rows, the reason."), index) is None
@@ -2110,6 +2285,7 @@ class FakeGitHub:
         fail_landed=False,
         issue=None,
         mapped_landed=None,
+        entries_landed=None,
     ):
         self.repo = REPO
         self.commits, self.files, self.comments = list(commits), list(files), list(comments)
@@ -2120,6 +2296,9 @@ class FakeGitHub:
         # The commits that landed the mapped-items rule's fixture; the divergences rule's when not
         # given.
         self.mapped_landed = list(self.rule_landed if mapped_landed is None else mapped_landed)
+        # The commits that landed the page of the changelog entry files; the workflow's own when
+        # not given.
+        self.entries_landed = list(landed if entries_landed is None else entries_landed)
         self.fail_landed = fail_landed
         self.calls: list[tuple] = []
 
@@ -2132,6 +2311,8 @@ class FakeGitHub:
                 return self.rule_landed
             if (params or {}).get("path") == adm.IMPLEMENTATION_LANDING_PATH:
                 return self.mapped_landed
+            if (params or {}).get("path") == adm.ENTRY_PAGE:
+                return self.entries_landed
             return self.landed
         if path.endswith("/commits"):
             return self.commits
@@ -2478,6 +2659,8 @@ def test_fixture_tests_check_flips_where_code_changes(path):
 
 @pytest.mark.parametrize("path", FIXTURES, ids=FIXTURE_IDS)
 def test_fixture_changelog_check_flips_where_a_crate_changes(path):
+    """The recorded changes wrote their lines into CHANGELOG.md, the shape a release keeps: a crate
+    change without them misses, and an entry file in their place passes."""
     fixture = load(path)
     crate_change = adm.is_crate_change(fixture["files"], regions_of(fixture))
     if "changelog" in RECORDED[path.stem]:
@@ -2496,6 +2679,11 @@ def test_fixture_changelog_check_flips_where_a_crate_changes(path):
         fixture["files"] = [
             entry for entry in fixture["files"] if entry["filename"] != "CHANGELOG.md"
         ]
+        assert "changelog" in evaluate(fixture)
+    if crate_change:
+        with_entry_file(fixture)
+        assert "changelog" not in evaluate(fixture)
+        fixture["files"][-1] = entry_file("kind: Mended\n\nA line.\n")
         assert "changelog" in evaluate(fixture)
 
 
@@ -2686,6 +2874,7 @@ def test_run_event_override_label_and_draft_are_commented_not_closed(tmp_path):
 
 def test_run_event_signoff_miss_alone_is_commented_not_closed(tmp_path):
     fixture = load(FIXTURE_DIR / "maintainer-docs-with-declaration.json")
+    with_entry_file(fixture)
     fixture["pull_request"]["user"] = {"login": "someone", "type": "User"}
     fixture["pull_request"]["body"] += NONE_SECTION
     strip_trailers(fixture, "signed-off-by:")
@@ -2709,6 +2898,7 @@ def test_run_event_divergences_miss_closes_only_a_pull_request_opened_after_the_
     landing and the rule's gets the divergences miss as a comment; one opened after the rule's
     landing is closed for it."""
     fixture = load(FIXTURE_DIR / "maintainer-docs-with-declaration.json")
+    with_entry_file(fixture)
     pr = fixture["pull_request"]
     pr["user"] = {"login": "someone", "type": "User"}
     pr["state"] = "open"
@@ -2740,6 +2930,7 @@ def test_run_event_mapped_item_miss_closes_only_a_pull_request_opened_after_that
     rule and before it gets the mapped-item miss as a comment; one opened after it is closed. The
     records are read at the base tip and the head and the files' text on both sides of the change."""
     fixture = load(FIXTURE_DIR / "divergences-none-changes-a-mapped-item.json")
+    with_entry_file(fixture)
     pr = fixture["pull_request"]
     head = pr["head"]["sha"]
     workflow = [{"commit": {"committer": {"date": "1999-01-03T00:00:00Z"}}}]
@@ -2828,6 +3019,64 @@ def test_run_event_closes_a_contributor_who_edits_a_workflow_and_spares_a_mainta
     assert all(w[1] != f"/repos/{REPO}/pulls/0" for w in gh.writes())
     body = gh.writes()[0][2]["body"]
     assert "workflow changes are the maintainers'" in body and adm.OVERRIDE_LABEL in body
+
+
+def test_run_event_closes_a_contributor_who_edits_the_changelog_and_spares_a_maintainer(tmp_path):
+    """A maintainer's CHANGELOG.md edit, a release's, is not judged; a contributor's closes the pull
+    request unless it was opened before the entry files landed, the override label is set or the
+    author is a bot."""
+    fixture = load(FIXTURE_DIR / "maintainer-docs-with-declaration.json")
+    pr = fixture["pull_request"]
+    pr["body"] += NONE_SECTION
+    pr["state"] = "open"
+    head = pr["head"]["sha"]
+    edited = CHANGELOG.replace("- Entry (#0)\n", "- Entry (#0)\n- Another entry.\n")
+    files = [text_entry("CHANGELOG.md", CHANGELOG, edited)]
+    git = FakeGit(head, commits=fixture["commits"], texts={"CHANGELOG.md": edited})
+    close = ("PATCH", f"/repos/{REPO}/pulls/0", {"state": "closed"})
+
+    def comments(gh):
+        return [w[2]["body"] for w in gh.writes() if w[1].endswith("/comments")]
+
+    gh = FakeGitHub(files=files)
+    assert adm.run_event(event_for(fixture), gh, git, repo_dir(tmp_path)) == 0
+    assert comments(gh) == []
+    pr["user"] = {"login": "someone", "type": "User"}
+    gh = FakeGitHub(files=files)
+    assert adm.run_event(event_for(fixture), gh, git, repo_dir(tmp_path)) == 1
+    assert close in gh.writes()
+    assert "edits `CHANGELOG.md`" in comments(gh)[0] and f"`{adm.ENTRY_PAGE}`" in comments(gh)[0]
+    # The entry files have their own landing date.
+    workflow = [{"commit": {"committer": {"date": "1999-01-03T00:00:00Z"}}}]
+    entries = [{"commit": {"committer": {"date": "1999-01-05T00:00:00Z"}}}]
+    pr["created_at"] = "1999-01-04T00:00:00Z"
+    gh = FakeGitHub(files=files, landed=workflow, entries_landed=entries)
+    assert adm.run_event(event_for(fixture), gh, git, repo_dir(tmp_path)) == 0
+    assert comments(gh) == []
+    landing_reads = [call[2]["path"] for call in gh.calls if call[1].endswith(f"/repos/{REPO}/commits")]
+    assert adm.ENTRY_PAGE in landing_reads
+    pr["created_at"] = "1999-01-06T00:00:00Z"
+    gh = FakeGitHub(files=files, landed=workflow, entries_landed=entries)
+    assert adm.run_event(event_for(fixture), gh, git, repo_dir(tmp_path)) == 1
+    assert close in gh.writes()
+    gh = FakeGitHub(files=files, fail_landed=True)
+    assert adm.run_event(event_for(fixture), gh, git, repo_dir(tmp_path)) == 0
+    assert close not in gh.writes()
+    pr["labels"] = [{"name": adm.OVERRIDE_LABEL}]
+    gh = FakeGitHub(files=files)
+    assert adm.run_event(event_for(fixture), gh, git, repo_dir(tmp_path)) == 0
+    assert close not in gh.writes()
+    assert "edits `CHANGELOG.md`" in comments(gh)[0] and adm.OVERRIDE_LABEL in comments(gh)[0]
+    pr["labels"] = []
+    pr["user"] = {"login": "dependency-bot[bot]", "type": "Bot"}
+    gh = FakeGitHub(files=files)
+    assert adm.run_event(event_for(fixture), gh, git, repo_dir(tmp_path)) == 0
+    assert close not in gh.writes() and "the author is a bot" in comments(gh)[0]
+    # An entry file and CHANGELOG.md as the base has it: nothing to say.
+    pr["user"] = {"login": "someone", "type": "User"}
+    gh = FakeGitHub(files=[entry_file()])
+    assert adm.run_event(event_for(fixture), gh, git, repo_dir(tmp_path)) == 0
+    assert comments(gh) == []
 
 
 def test_run_event_labels_from_the_head_commit_and_skips_many_declarations(tmp_path):
@@ -3132,13 +3381,14 @@ def test_run_local_passes_a_complete_branch_and_names_each_miss(tmp_path, capsys
     repo = scratch_repo(tmp_path)
     lib = repo / "crates" / "vep-core" / "src" / "lib.rs"
     lib.write_text(lib.read_text().replace("    1\n", "    2\n").replace("f(), 1", "f(), 2"))
-    (repo / "CHANGELOG.md").write_text(
-        CHANGELOG.replace("- Entry (#0)\n", "- Entry (#0)\n- `f` returns two.\n")
-    )
-    git(repo, "commit", "-q", "-s", "-a", "-m", "Return two\n\nCo-Authored-By: No LLM")
+    (repo / "changelog.d").mkdir()
+    (repo / "changelog.d" / "return-two.md").write_text("kind: Changed\n\n`f` returns two.\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-s", "-m", "Return two\n\nCo-Authored-By: No LLM")
     assert adm.run_local(repo, "origin/main", None) == 0
-    out = capsys.readouterr().out
-    assert "admission: OK (1 commits, 2 files" in out and "model No LLM" in out
+    captured = capsys.readouterr()
+    assert "admission: OK (1 commits, 2 files" in captured.out and "model No LLM" in captured.out
+    assert "WARNING" not in captured.err
 
     # A second branch: a code-only change, a script without a test, the author's address not the
     # one signed off, no declaration, no changelog line.
@@ -3153,9 +3403,38 @@ def test_run_local_passes_a_complete_branch_and_names_each_miss(tmp_path, capsys
     assert "no test gains a line" in err
     assert "carries no `Signed-off-by` trailer with its author's name and address" in err
     assert "declares the model" in err
-    assert "gains no line under `## [Unreleased]`" in err
+    assert "adds no changelog entry file" in err and "`changelog.d/README.md`" in err
     assert "does not contain the tip" not in err
     assert "fix them before pushing" in captured.out
+
+
+def test_run_local_warns_on_a_changelog_edit_and_refuses_an_entry_file_that_does_not_parse(
+    tmp_path, capsys
+):
+    """A branch that writes its line into CHANGELOG.md passes as a release's does, with the
+    warning that the edit closes a pull request from outside the maintainers; an entry file is
+    held to its grammar."""
+    repo = scratch_repo(tmp_path)
+    lib = repo / "crates" / "vep-core" / "src" / "lib.rs"
+    lib.write_text(lib.read_text().replace("    1\n", "    2\n").replace("f(), 1", "f(), 2"))
+    (repo / "CHANGELOG.md").write_text(
+        CHANGELOG.replace("- Entry (#0)\n", "- Entry (#0)\n- `f` returns two.\n")
+    )
+    git(repo, "commit", "-q", "-s", "-a", "-m", "Return two\n\nCo-Authored-By: No LLM")
+    assert adm.run_local(repo, "origin/main", None) == 0
+    captured = capsys.readouterr()
+    assert "admission: OK (1 commits, 2 files" in captured.out
+    assert "WARNING: [admission] The change edits `CHANGELOG.md`" in captured.err
+    assert "From outside the maintainers this closes the pull request" in captured.err
+    assert adm.OVERRIDE_LABEL in captured.err
+    (repo / "changelog.d").mkdir()
+    (repo / "changelog.d" / "return-two.md").write_text("kind: Mended\n\n- `f` returns two. (#3)\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-s", "-m", "Add the entry")
+    assert adm.run_local(repo, "origin/main", None) == 1
+    err = capsys.readouterr().err
+    assert "ERROR: [admission] The changelog entry file `changelog.d/return-two.md` does not parse" in err
+    assert "names none of Added" in err and "list marker" in err and "pull request number" in err
 
 
 def test_run_local_reports_a_branch_behind_the_base(tmp_path, capsys):

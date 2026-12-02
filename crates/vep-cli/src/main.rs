@@ -26,6 +26,10 @@
 //! allocator's own teardown. An allocator asked to report at exit
 //! ([`allocator_reports_at_exit`]) gets the full teardown instead, so the
 //! report prints.
+//!
+//! While the process runs, the allocator keeps the memory the run frees and
+//! reuses it ([`keep_freed_memory`]); `MIMALLOC_PURGE_DELAY` gives it a delay
+//! after which it returns freed memory to the operating system instead.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -37,6 +41,8 @@ use vep_cli::config::{self, CliError, ParseFailure};
 use vep_cli::runner::Teardown;
 use vep_cli::{args, argv, status_colour, stderr, warnings};
 
+vep_core::cpu_floor_check!("vep");
+
 /// The annotation path allocates and frees per (variant x transcript
 /// consequence), and glibc malloc dominates its profile; mimalloc's
 /// thread-local heaps take that cost off the rayon workers.
@@ -45,6 +51,7 @@ use vep_cli::{args, argv, status_colour, stderr, warnings};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    keep_freed_memory();
     stderr::drop_refused_writes();
     let teardown = if allocator_reports_at_exit() {
         Teardown::Release
@@ -75,6 +82,32 @@ fn allocator_reports_at_exit() -> bool {
 fn allocator_reports_at_exit() -> bool {
     false
 }
+
+/// mimalloc's `purge_delay` option, the sixteenth member of its `mi_option_e`:
+/// the milliseconds the allocator waits before it returns freed memory to the
+/// operating system, 0 for no wait and -1 for never returning it.
+#[cfg(feature = "mimalloc")]
+const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+
+/// Tells the allocator to keep the memory the run frees, where its own default
+/// returns it to the operating system after a delay: a run frees and takes
+/// memory batch after batch, and a page handed back is faulted in again by a
+/// later batch. The call sets the default of mimalloc's `purge_delay` to -1
+/// and leaves a delay the environment gave (`MIMALLOC_PURGE_DELAY`) as it is.
+#[cfg(feature = "mimalloc")]
+fn keep_freed_memory() {
+    extern "C" {
+        fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    // SAFETY: a write of one option of the allocator this binary links, a plain
+    // integer the allocator reads at each purge; `main` makes it before any
+    // other thread starts. The function takes two plain integers and touches
+    // nothing of ours.
+    unsafe { mi_option_set_default(MI_OPTION_PURGE_DELAY, -1) }
+}
+
+#[cfg(not(feature = "mimalloc"))]
+fn keep_freed_memory() {}
 
 /// Ends the process with `code` once every output is written and closed.
 /// Standard output is flushed first. Under `Teardown::LeaveToExit` the exit
@@ -256,5 +289,61 @@ fn exit_status(result: anyhow::Result<()>) -> i32 {
             stderr::write(format_args!("{}\n", CliError::from_run(&error)));
             1
         }
+    }
+}
+
+#[cfg(all(test, feature = "mimalloc"))]
+mod tests {
+    use super::{keep_freed_memory, MI_OPTION_PURGE_DELAY};
+
+    const VARIABLE: &str = "MIMALLOC_PURGE_DELAY";
+
+    /// The allocator's purge delay as this process holds it.
+    fn purge_delay() -> std::ffi::c_long {
+        extern "C" {
+            fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        // SAFETY: a read of one option of the allocator this binary links; the
+        // function takes a plain integer and touches nothing of ours.
+        unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }
+    }
+
+    /// The start-up call leaves the purge delay at -1, never, in a process whose
+    /// environment names none, and at the environment's delay in one that names
+    /// it: a whole number is that delay, and any other text leaves the delay the
+    /// allocator read from it before the call, or -1 where the allocator refuses
+    /// the text. The test runs itself again as a child process under
+    /// `MIMALLOC_PURGE_DELAY=250`, which also holds the option's number to the
+    /// option the variable names.
+    #[test]
+    fn freed_memory_is_kept_unless_the_environment_gives_a_purge_delay() {
+        let read_at_start = purge_delay();
+        keep_freed_memory();
+        if let Ok(given) = std::env::var(VARIABLE) {
+            match given.parse::<std::ffi::c_long>() {
+                Ok(delay) => assert_eq!(purge_delay(), delay, "{VARIABLE}={given}"),
+                Err(_) => assert!(
+                    [read_at_start, -1].contains(&purge_delay()),
+                    "{VARIABLE}={given}: {} after {read_at_start}",
+                    purge_delay()
+                ),
+            }
+            return;
+        }
+        assert_eq!(purge_delay(), -1);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::freed_memory_is_kept_unless_the_environment_gives_a_purge_delay",
+            ])
+            .env(VARIABLE, "250")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
     }
 }

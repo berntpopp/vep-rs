@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Stages the Docker build context for one archive of a published release:
 # downloads the Linux archive named by <target> (the archive's suffix after
-# `vep-X.Y.Z-`: a Linux target triple, with a generic build's CPU suffix when
-# it has one, such as `aarch64-unknown-linux-gnu-generic`), checks it against
+# `vep-X.Y.Z-`: a Linux target triple and the build's name, such as
+# `aarch64-unknown-linux-gnu-sve2`, or the triple alone where a release names
+# an archive so), checks it against
 # the release's SHA256SUMS and its build-provenance attestation from release.yml
 # at that tag, then moves the three binaries plus LICENSE and NOTICE into
 # <context-dir>. Any failed check exits 1 with nothing at <context-dir>.

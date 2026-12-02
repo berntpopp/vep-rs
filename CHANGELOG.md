@@ -8,10 +8,99 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-02
+
+### Added
+
+- Plugins
+  - `vep-cache-converter verify` holds a `.vpd` store to the chunked SHA256 of its index, data file and table, which an open does not read; version 5 indexes keep plain SHA256 at open. (#142)
+- Library crates
+  - The `vep-plugin` loader is tested at each stage a plugin's load or `run` can fail, and that each failure after `vep_plugin_create` destroys the instance once. (#162)
+  - `ContentIdentity::with_sampled` of `vep-builtins` builds a store file's identity from its digest, length and sampled digest; `ContentIdentity::new` keeps its two arguments and builds the identity a version 5 index records. (#197)
+- Documentation, test corpora and comparison tools
+  - `changelog.d/` holds a pull request's changelog entry as a file of its own, and `scripts/ci/changelog_entries.py` assembles the files into a release's section with each pull request's number. (#197)
+  - `CONTRIBUTING.md` has a section `Sending several changes`: as one pull request or one each, how a change that builds on another says so, and which issues a commit message cites. (#197)
+  - `SECURITY.md` has a section `Sending a Fix`: a change that corrects a security defect goes through the temporary private fork of its security advisory. (#197)
+  - `docs/benchmarks/` holds the release's result tables on `current-release.md` and `plugins.md`, how they were measured on `method.md` and the record behind each number on `provenance.md`. (#197)
+  - `docs/developers/golden-corpus.md` states what a golden corpus under `tests/golden/` holds, how its manifest describes each run and how to add a corpus for a release or assembly. (#197)
+
 ### Changed
 
+- Caches, reference FASTA and the cache tools
+  - A run without `--sift` or `--polyphen` skips the transcript shards' SIFT and PolyPhen matrices: peak memory 43 percent lower on 24 SNVs across 24 chromosomes, 16 threads. (#139)
+  - `vep-cache-builder` reads the SIFT and PolyPhen matrix dump through the reader of every other table dump, still refusing a row that is not three columns. (#182)
+  - `vep-cache-builder --include-variations` writes four chromosomes' variation files at once, unchanged: half the wall time on GRCh38 chromosomes 21, 22, Y and MT, with twice the memory. (#183)
+  - `vep-cache-builder` releases the transcript inputs and core dumps before writing variation files, which lowers that phase's resident memory 15% (2.08 to 1.77 GB, GRCh38 chr21 build); peak memory is unchanged. (#184)
+  - Each batch loads only the transcript shards its sequence records reach, and chromosomes the input left are released: 24 SNVs on 24 chromosomes peak at 0.80 GB, not 8.27 GB. (#187)
+- Input formats and records
+  - A `--vcf` or `--individual` run leaves a plain-`ACGT` record's INFO column unsplit, never reading `SVTYPE` from it, using 10 percent less CPU time on 50,000 1000 Genomes chr21 sites. (#148)
+  - The streaming coordinator parses only lines holding a bracket or `CHR2` for breakend mates, and `--check_existing` bisects its windows; wall time unchanged within noise on 50,000 chr21 sites, 16 threads. (#189)
+- Transcript attributes, predictions and consequences
+  - A variant's transcript rows are built in place in its row list and its record is read by reference, not copied for each overlapping transcript; the output is unchanged. (#197)
+- Plugins
+  - Tabix tables indexed on their start column alone (`gnomADc` and others) read only each batch's own windows, side by side: 56 percent less wall time for `gnomADc` on ClinVar chr21, 16 threads. (#140)
+  - `LoFTEE` and `Downstream` annotate a batch's variants side by side on the run's threads: 68 and 38 percent less wall time on ClinVar chr21, 16 threads. (#141)
+  - A `.vpd` store opens by mapping its index and checking each file's length and first and last MiB: 0.10 s cold against 41 s, 0.47 GB against 8.5 GB, on a 7 GB store. (#142)
+  - `vep-cache-converter convert-plugin-data` writes a `.vpd` store with index version 6, which release 1.0.0 and earlier do not read. A version 5 store, as release 1.0.0 wrote it, opens with the whole-file SHA256 check on every open until it is converted again. (#197)
+  - `LOEUF` reads each chromosome of its constraint table once and matches variants in memory: 65 percent less wall time on ClinVar chr21 against a 509,650-row table, 16 threads. (#154)
+  - `GWAS` under `type=sstate` keeps only the four cells it writes of each summary-statistics row once the rows are sorted: 33 percent lower peak memory on a 5.4 million-row file. (#156)
+  - The plugin ABI states that `vep_plugin_run` may be called on one instance from several threads at once, and that `vep_plugin_init` gets a non-null pointer at a count of 0. (#162)
+- Output formats, columns and headers
+  - The `--vcf` writer builds each `CSQ` entry in one buffer and `--json` builds each object once: 5 to 8 percent less CPU time on 50,000 1000 Genomes chr21 sites. (#152)
+- Warnings and skipped variants
+  - A run that skips many lines holds each numbered skip warning only for its own line and streams `--skipped_variants_file`, lowering peak memory 42 percent on 1,000,000 skipped synthetic records. (#150)
+- Command line, configuration and errors
+  - The refusal of an input whose format cannot be detected, a header-only VCF among them, names `--format`, and `--format vcf` for a VCF with no records. (#160)
+  - `vep` keeps the memory a run frees for reuse and returns none to the operating system before it ends; the environment variable `MIMALLOC_PURGE_DELAY` sets a delay in milliseconds instead. (#197)
+  - The hidden `--pipeline_depth` has a built-in depth of 8, so a pipeline stage holds up to 8 batches ahead of the next one; the output is unchanged. (#197)
+  - `--prewarm_ahead` defaults to `auto`: an indexed bgzipped input has every chromosome loaded ahead and held until the input has left it, and a file below the size the flag's help states loads at most one chromosome ahead; `all` and a count override the choice. (#197)
+  - `--prewarm_ahead` is a documented flag: `--help` and the CLI reference list it, its help states the file size `auto` decides by, and `1` or `0` lowers the peak memory of an indexed input. (#197)
+- Builds and CPU floors
+  - On Linux, a build from a checkout, `tools/` included, compiles for the target's generic CPU, as `cargo install` does, and runs on any machine; release archives keep their floors. (#181)
+  - On x86_64 Linux, `vep`, `vep-cache-builder` and `vep-cache-converter` started on a processor that lacks what their build needs stop with one `ERROR:` line, not an illegal-instruction fault. (#181)
+  - On aarch64 Linux too, a binary started on a processor that lacks what its build needs stops with one `ERROR:` line; on both architectures the line says which build it is, what the processor lacks and what to use instead. (#197)
+  - `vep --version` names the build on a second line, as in `build: sve2 (neoverse-v2), for Arm servers with SVE2`, and so do the two cache tools. (#197)
+  - The container image tags `X.Y.Z-avx2`, `X.Y.Z-avx512`, `X.Y.Z-sve` and `X.Y.Z-sve2` each hold one tuned build; `X.Y.Z`, `X.Y` and `latest` hold the `generic` builds. (#197)
+  - Linux release archives are named for what a processor must have: `-generic`, `-avx2`, `-avx512` on x86_64 and `-generic`, `-sve`, `-sve2` on aarch64; a download by name takes these names. (#197)
+  - The release page's Install section is one table, a row per download: who it is for, what it needs, what it does on a processor without it and its checksum. (#197)
+  - On Linux, a release's `vep` is compiled with a training profile; `vep-X.Y.Z-training-profiles.tar.zst` on the release holds the six profiles, and `scripts/release/train_profile.sh` makes one. (#197)
 - Dependencies and tooling
   - The Bioconda recipe `bioconda/vep-rs` names 1.0.0 and the digest of its source archive, `vep-rs-1.0.0.tar.gz`. (#126)
+  - `vep-io`, `vep-effects`, `vep-cli` and `vep-cache-converter` drop dependencies their code never used: `noodles`, `tracing`, `indexmap`, `thiserror`, `csv` and `serde`. (#176)
+  - `cargo install vep-cache-converter` compiles without Parquet, Arrow or mimalloc, and `cargo install vep-cache-builder` deflates BGZF through libdeflate, as the release binaries do. (#177)
+- Documentation, test corpora and comparison tools
+  - `vep-formats-compare` streams a VCF or JSON comparison under the cross-record breakend and skipped-record classes, handing over only their records: ClinVar chr21 peak RSS 10.6 GB to 2.8 GB. (#179)
+  - The admission check asks a change to a crate for an entry file under `changelog.d/` and closes a pull request from outside the maintainers that edits `CHANGELOG.md`. (#197)
+  - The issue forms' intended-divergence field offers `Touches existing intended divergences and keeps them (named below)`, three forms leave `Already carried elsewhere` to a maintainer's answer on the issue, and the pull request template asks which checks ran on the head. (#197)
+  - The installation page tables each download under its build's name, and its Memory section states which transcript shards a run loads and when a chromosome is released. (#197)
+  - `README.md` shows the release figure under its opening paragraphs and gives the current release in five bullets, each linking to its tables under `docs/benchmarks/`. (#197)
+  - `CONTRIBUTING.md` follows the order of the work, from build and test to what the checks ask, and its Documentation section states the writing standard. (#197)
+  - `scripts/README.md` and `scripts/concordance/README.md` say what each script is for in one line that links to it, with further detail in notes under each table. (#197)
+  - `scripts/docs/site_metrics.py --gate` reads every `README.md` of the repository beside the site's pages and holds the top-level `README.md` to 2,000 words. (#197)
+  - Each crate's and tool's `README.md` opens with what it is for, then how to run it, its modules and how it works, in short sections, lists and numbered steps. (#197)
+
+### Fixed
+
+- Caches, reference FASTA and the cache tools
+  - `vep-cache-converter` refuses an `--output-dir` that is its `--json-dir` before writing anything; the conversion deleted the source's `info.json` and emptied its variation files. (#135)
+  - `vep-cache-builder --extended-promoters` files a promoter with `extended_start=0` in the first shard at start 0, as Ensembl VEP reads it, and a non-finite 1000 Genomes frequency is skipped instead of ending the build. (#136)
+  - `vep-cache-builder --auto` passes over a `CHECKSUMS` line whose name is not one bare file name, so a mirror cannot place or delete a file outside the work directory. (#143)
+- Input formats and records
+  - A region line whose span no allocation can hold, under `--max_sv_size -1`, ends the run with one `ERROR: [input]` line instead of aborting the process. (#193)
+- Transcript attributes, predictions and consequences
+  - `Amino_acids` translates a codon holding a byte outside the IUPAC alphabet as `X`, as BioPerl and the consequence terms read it, instead of as `N`. (#158)
+- HGVS, SPDI and identifiers
+  - An HGVS `dup` on a forward-strand transcript whose span ends past the 64-bit range is refused instead of read as an insertion at a wrapped position. (#137)
+- Output formats, columns and headers
+  - A `--output_format parquet` run that fails removes its temporary directory, since a dropped `ParquetDirectoryWriter` waits for its encoder thread instead of leaving it writing parts. (#138)
+- Library crates
+  - The library's `Annotator` sets each variant's `display_consequence`, as the `vep` binary does, instead of leaving it `None`. (#146)
+- Documentation, test corpora and comparison tools
+  - `vep-formats-compare` applies `merged_same_stable_id_collapse` to a row without `SOURCE` only where the rows carry `REFSEQ_MATCH`, so a run without `--refseq` or `--merged` stays red. (#173)
+  - `hgvs_added_bases_left_at_the_span_end` in `vep-formats-compare` and `vep-plugin-pairs` reads a VCF or JSON row at its record's Location, so it sets aside those rows too. (#174)
+  - `hgvs_shift_shared_across_alleles` in `vep-formats-compare` and `vep-plugin-pairs` takes a later in-frame insertion allele's `Codons` and `Amino_acids` as Ensembl VEP reads them at the moved pair. (#175)
+  - `bnd_own_chromosome_rows_lost` in `vep-formats-compare` and `vep-sv-compare` sets aside the mate rows of a breakend whose `CHR`-spelled mate Ensembl VEP leaves without CSQ. (#178)
+  - `vep-formats-compare` takes `shifted_allele_rotation_by_strand` HGVSp pairs from the rows alone, and `hgvs_shift_shared_across_alleles` a later allele's `Consequence` and `HGVSp` read at the first allele's shifted pair. (#186)
 
 ## [1.0.0] - 2026-11-24
 
@@ -2292,7 +2381,8 @@ First public release.
   requests, and a release workflow that publishes Linux (x86_64, aarch64) and
   macOS (aarch64) tarballs with sha256 and md5 checksum files.
 
-[Unreleased]: https://github.com/natera-open-source/vep-rs/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/natera-open-source/vep-rs/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/natera-open-source/vep-rs/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/natera-open-source/vep-rs/compare/v0.6.0...v1.0.0
 [0.6.0]: https://github.com/natera-open-source/vep-rs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/natera-open-source/vep-rs/compare/v0.4.0...v0.5.0

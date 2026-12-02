@@ -25,8 +25,10 @@ item a record of that registry names as an entry's code, test or comparison rule
 touched, one line per
 entry naming it as the index's first column does and saying what the change does to it and why; a
 new intended divergence proposed, with its description), the first statement excluding the other
-two; a crate change adds a line under `## [Unreleased]` of CHANGELOG.md, or under a release heading
-the change itself adds; a change from outside the maintainers leaves `.github/workflows/` alone; the
+two; a crate change adds or edits a changelog entry file, `changelog.d/<name>.md`, or, as a release
+does, adds a line under `## [Unreleased]` of CHANGELOG.md or under a release heading the change
+itself adds; every entry file the change adds or edits parses as `changelog_entries.py` reads it; a
+change from outside the maintainers leaves CHANGELOG.md and `.github/workflows/` alone; the
 parity matrix resolves on the contributed tree; and every commit carries a `Signed-off-by` trailer
 with its author's name and address, a miss the comment reports without closing, since the only remedy
 on a pushed branch is a history rewrite after which a closed pull request cannot be reopened, and the
@@ -51,7 +53,9 @@ whole file.
 
 The issues job reads the `Intended divergences` choice an issue form writes under its `### ` heading
 and the entries or description under the next one, checks the named entries against the index on the
-checked-out base branch, and asks for what is missing with the `needs-divergence-check` label and one
+checked-out base branch (the entries a change keeps, each with how the change touches it, or the
+entries to change, each with what should change and why), and asks for what is missing with the
+`needs-divergence-check` label and one
 comment edited in place; it never closes an issue, an edit that fixes the body clears both, and an
 issue opened before the rule landed is not judged.
 
@@ -67,7 +71,8 @@ the pull request unless its author is a maintainer (a CODEOWNERS entry for `*`) 
 `admission-override` label is set, the pull request is a draft, or it was opened before this workflow
 first landed on the base branch; the divergences miss alone is reported without a close on a pull
 request opened before that rule landed, whose template had no such section, and so is a first
-statement refused for a mapped item alone on a pull request opened before that rule landed; the
+statement refused for a mapped item alone on a pull request opened before that rule landed; a
+CHANGELOG.md edit is not judged on a pull request opened before the entry files landed; the
 author reopens a closed pull request once it is fixed and the check runs again. The
 newest commit that declares a model sets the `model: <name>` label (at most two names; none when
 the commits declare more). Before the comment and the close are written the pull request's head and the comment
@@ -93,6 +98,8 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
+
+import changelog_entries
 
 try:
     import tomllib
@@ -142,10 +149,16 @@ ISSUE_CHOICE_LABEL = "Intended divergences"
 ISSUE_ENTRIES_LABEL = "Entries or proposed divergence"
 ISSUE_CHOICES = {
     "none": "Touches none of the intended divergences",
+    "keeps": "Touches existing intended divergences and keeps them (named below)",
     "touches": "Touches existing intended divergences (named below, with the reasoning)",
     "proposes": "Proposes a new intended divergence (described below)",
 }
 NO_RESPONSE = "_No response_"
+CHANGELOG_PATH = "CHANGELOG.md"
+ENTRY_DIR = changelog_entries.ENTRY_DIR + "/"
+# The page of the entry files' directory: it says how an entry file is written, and its first
+# commit on the base branch dates the rule that leaves CHANGELOG.md to the maintainers.
+ENTRY_PAGE = ENTRY_DIR + changelog_entries.README_NAME
 # The base branch ruleset names the required checks; this list stands in when it cannot be read.
 REQUIRED_CHECKS = (
     "Test",
@@ -1297,22 +1310,25 @@ def listed_codes(values: list[str]) -> str:
 
 CHANGE_REMEDY = "what the change does to it (keeps, changes or removes it)"
 REPORT_REMEDY = "what should change"
+KEEP_REMEDY = "how the change touches it"
 
 
 def entry_problems(
-    entries: list[tuple[str, str]], index: Index, claim: str, remedy: str
+    entries: list[tuple[str, str]], index: Index, claim: str, remedy: str, reasoned: bool = True
 ) -> list[str]:
     """What is wrong with the cited entries: none named, a name the index lacks, a line that says
     nothing after the name. A token names an entry as the index does or by the path of its page,
     or names the index itself by its path (`INDEX_NAMES`) for a change to the index's own text or
     order. `claim` opens the first sentence (the statement or choice that names existing entries)
     and `remedy` is what the rest of an entry line must say: for a pull request what the change does
-    to the entry, for an issue what should change."""
+    to the entry, for an issue what should change or, of an entry the change keeps, how the change
+    touches it. `reasoned` is False for kept entries, whose lines owe no case against the index."""
+    because = ", because ..." if reasoned else ""
     if not entries:
         return [
             (
                 f"{claim} and no entry line follows it: add one line per entry, ``- `<entry>`: "
-                f"{remedy}, because ...``, the entry named as the first column of `{INDEX_PATH}` "
+                f"{remedy}{because}``, the entry named as the first column of `{INDEX_PATH}` "
                 "names it (the text of its row's first cell, inner backticks dropped) or by the path "
                 "of its page; a change to the index's own text or order names the index by its path."
             )
@@ -1329,9 +1345,10 @@ def entry_problems(
         )
     bare = [token for token, rest in entries if not rest]
     if bare:
+        why = " and why the index's reasoning is wrong for this case" if reasoned else ""
         problems.append(
-            f"The entry line for {listed_codes(bare)} says nothing after the entry: add {remedy} "
-            "and why the index's reasoning is wrong for this case."
+            f"The entry line for {listed_codes(bare)} says nothing after the entry: add {remedy}"
+            f"{why}."
         )
     return problems
 
@@ -1590,8 +1607,8 @@ def form_fields(body: str | None) -> dict[str, str]:
 
 def check_issue_divergences(body: str | None, index: Index) -> str | None:
     """What an issue is missing against the choice its form carries, or None: the choice itself
-    (an issue written outside the forms), the entries the second choice names, resolved against the
-    index, or the description the third choice promises."""
+    (an issue written outside the forms), the entries a choice names (those a change keeps, or
+    those to change), resolved against the index, or the description the last choice promises."""
     fields = form_fields(body)
     choice = re.sub(r"\s+", " ", fields.get(ISSUE_CHOICE_LABEL.lower(), "")).strip().lower()
     kind = next((k for k, text in ISSUE_CHOICES.items() if text.lower() == choice), None)
@@ -1603,6 +1620,16 @@ def check_issue_divergences(body: str | None, index: Index) -> str | None:
             f"`### {ISSUE_ENTRIES_LABEL}` heading the entries or the description the choice calls for."
         )
     text = fields.get(ISSUE_ENTRIES_LABEL.lower(), "")
+    if kind == "keeps":
+        problems = entry_problems(
+            entry_lines(unfenced(text.splitlines())),
+            index,
+            f"The `{ISSUE_CHOICE_LABEL}` choice names existing entries the change keeps",
+            KEEP_REMEDY,
+            reasoned=False,
+        )
+        if problems:
+            return " ".join(problems)
     if kind == "touches":
         problems = entry_problems(
             entry_lines(unfenced(text.splitlines())),
@@ -1651,38 +1678,108 @@ def is_crate_change(files: list[dict], regions_for: RegionsFor) -> bool:
     return False
 
 
-def check_changelog(
-    files: list[dict], head_changelog: str | None, regions_for: RegionsFor
-) -> Finding | None:
-    """A crate change needs an added, non-blank line inside the Unreleased section of the pull
-    request's CHANGELOG.md, or a release heading the change itself adds with lines under it (a release
-    moves the entries under its version, added or left in place). A CHANGELOG.md diff too large for
-    the API to carry its hunks is taken as satisfying it."""
-    if not is_crate_change(files, regions_for):
-        return None
-    finding = Finding(
-        "changelog",
-        "A crate changes and `CHANGELOG.md` gains no line under `## [Unreleased]`: add the entry in the "
-        "grammar CONTRIBUTING.md gives for changelog entries.",
-    )
-    entry = next((f for f in files if f.get("filename") == "CHANGELOG.md"), None)
+def changelog_gains_a_line(files: list[dict], head_changelog: str | None) -> bool:
+    """Whether the change writes the changelog itself, as a release does: an added, non-blank line
+    inside the Unreleased section of its CHANGELOG.md, or a release heading the change adds with
+    lines under it (a release moves the entries under its version, added or left in place). A
+    CHANGELOG.md diff too large for the API to carry its hunks counts when lines changed."""
+    entry = next((f for f in files if f.get("filename") == CHANGELOG_PATH), None)
     if entry is None or entry.get("status") == "removed":
-        return finding
+        return False
     patch = entry.get("patch")
     if patch is None:
-        return None if file_changed(entry) else finding
+        return file_changed(entry)
     changelog = head_changelog or ""
     lines = changelog.splitlines()
     _removed, added = changed_lines(patch)
     unreleased = unreleased_range(changelog)
     if unreleased and any(unreleased[0] < n <= unreleased[1] and text.strip() for n, text in added):
-        return None
+        return True
     for n, text in added:
         if text.startswith("## [") and n <= len(lines):
             start, end = section_range(changelog, n)
             if any(lines[k - 1].strip() for k in range(start + 1, end + 1)):
-                return None
-    return finding
+                return True
+    return False
+
+
+def entry_text(entry: dict, source_for: SourceFor | None) -> str | None:
+    """The text of a changed entry file at the head: through `source_for`, else the added lines of
+    the patch of a file the change adds; None when neither gives it."""
+    text = source_for("new", entry.get("filename", "")) if source_for else None
+    if text is None and entry.get("status") == "added" and entry.get("patch") is not None:
+        text = "\n".join(line for _n, line in changed_lines(entry["patch"])[1])
+    return text
+
+
+def check_changelog(
+    files: list[dict],
+    head_changelog: str | None,
+    regions_for: RegionsFor,
+    source_for: SourceFor | None = None,
+) -> Finding | None:
+    """Every file the change adds or edits under `changelog.d/`, the directory's page apart, is an
+    entry file that parses; an entry file whose text cannot be read is taken as parsing. A crate
+    change needs such a file, or the changelog written as a release writes it
+    (`changelog_gains_a_line`). One finding states the problems of five files at most and counts
+    the rest, so the comment stays under the size the API takes."""
+    problems: list[str] = []
+    entries = 0
+    for entry in files:
+        path = entry.get("filename", "")
+        if not path.startswith(ENTRY_DIR) or path == ENTRY_PAGE or entry.get("status") == "removed":
+            continue
+        if not changelog_entries.is_entry_path(path):
+            problems.append(
+                f"{code(path)} is no changelog entry file: an entry file is `{ENTRY_DIR}<name>.md`, "
+                "directly in the directory, its name in letters, digits, `_`, `.` and `-`."
+            )
+            continue
+        text = entry_text(entry, source_for)
+        wrong = [] if text is None else changelog_entries.parse_entry(text)[1]
+        if wrong:
+            problems.append(
+                f"The changelog entry file {code(path)} does not parse ({'; '.join(wrong)}): write "
+                f"it as `{ENTRY_PAGE}` gives."
+            )
+        elif file_changed(entry):
+            entries += 1
+    if (
+        is_crate_change(files, regions_for)
+        and not entries
+        and not problems
+        and not changelog_gains_a_line(files, head_changelog)
+    ):
+        problems.append(
+            f"A crate changes and the change adds no changelog entry file: add `{ENTRY_DIR}<name>.md` "
+            f"with the entry's kind, its area and its one line, as `{ENTRY_PAGE}` gives."
+        )
+    if not problems:
+        return None
+    if len(problems) > 5:
+        more = len(problems) - 5
+        rest = f"And {more} more files under `{ENTRY_DIR}` are no entry file or do not parse."
+        problems[5:] = [rest]
+    return Finding("changelog", " ".join(problems))
+
+
+def check_changelog_edit(files: list[dict]) -> Finding | None:
+    """A change to CHANGELOG.md from outside the maintainers: a release writes that file from the
+    entry files, so a pull request states its entry in a file of its own and leaves CHANGELOG.md
+    as the base branch has it. The `admission-override` label holds the close, as for every
+    finding."""
+    touched = any(
+        CHANGELOG_PATH in (entry.get("filename"), entry.get("previous_filename")) for entry in files
+    )
+    if not touched:
+        return None
+    return Finding(
+        "changelog-edit",
+        f"The change edits `{CHANGELOG_PATH}`, which a release writes from the entry files: put "
+        f"the entry in a file under `{ENTRY_DIR}`, as `{ENTRY_PAGE}` gives, and restore "
+        f"`{CHANGELOG_PATH}` with `git checkout origin/main -- {CHANGELOG_PATH}` (from a fork "
+        "clone, `upstream/main`), committed as a new signed commit.",
+    )
 
 
 # --- the parity matrix ---------------------------------------------------------------------------
@@ -2025,7 +2122,8 @@ def sync_model_labels(gh: GitHub, number: int, labels: set[str], models: list[st
 
 def landed_at(gh: GitHub, base_ref: str, path: str = WORKFLOW_FILE) -> str | None:
     """The committer date of the first commit on the base branch that carries `path`: the workflow
-    file for the check as a whole, a fixture of the divergences rule for that rule."""
+    file for the check as a whole, a fixture of the divergences rule for that rule, the page of the
+    changelog entry files for the rule that leaves CHANGELOG.md to the maintainers."""
     commits = gh.paginate(f"/repos/{gh.repo}/commits", {"path": path, "sha": base_ref})
     if not commits:
         return None
@@ -2275,7 +2373,7 @@ def static_findings(
             source_for=source_for,
             mapped_closes=mapped_close,
         ),
-        check_changelog(files, head_changelog, regions_for),
+        check_changelog(files, head_changelog, regions_for, source_for),
         parity,
     ]
     return [finding for finding in checks if finding is not None]
@@ -2398,6 +2496,9 @@ def run_event(event: dict, gh: GitHub, git: Git, repo_dir: Path) -> int:
         mapped_close=not opened_before(gh, pr, IMPLEMENTATION_LANDING_PATH),
     )
     if not is_maintainer(pr.get("user") or {}, maintainers):
+        edit = check_changelog_edit(files)
+        if edit is not None and not opened_before(gh, pr, ENTRY_PAGE):
+            findings.append(edit)
         workflows = check_workflow_files(files)
         if workflows is not None:
             findings.append(workflows)
@@ -2609,13 +2710,13 @@ def run_local(repo_dir: Path, base: str, body_file: Path | None) -> int:
         source_for=git_source_for(git, head, merge_base),
     )
     report(findings)
-    workflows = check_workflow_files(files)
-    if workflows is not None:
-        print(
-            f"WARNING: [admission] {workflows.text} From outside the maintainers this closes the "
-            f"pull request unless a maintainer sets the `{OVERRIDE_LABEL}` label.",
-            file=sys.stderr,
-        )
+    for outside in (check_changelog_edit(files), check_workflow_files(files)):
+        if outside is not None:
+            print(
+                f"WARNING: [admission] {outside.text} From outside the maintainers this closes the "
+                f"pull request unless a maintainer sets the `{OVERRIDE_LABEL}` label.",
+                file=sys.stderr,
+            )
     if findings:
         print(f"admission: {len(findings)} miss(es) against {base}; fix them before pushing.")
         return 1

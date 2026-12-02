@@ -60,7 +60,8 @@ use crate::row_filter::RowFilters;
 use crate::stats;
 use crate::sv_source::{self, SvSource};
 use crate::transcript_index::{
-    LazyTranscriptIndexes, TranscriptIndex, TranscriptSet, UnreadNotations,
+    BatchTranscripts, ChromosomeIndexes, LazyTranscriptIndexes, Reach, TranscriptIndex,
+    TranscriptSet, UnreadNotations,
 };
 use crate::transcript_lookup::TranscriptLookup;
 use crate::variation_matcher::{self, ColocationRules};
@@ -2288,7 +2289,8 @@ impl Runner {
     /// The cache's transcript indexes, one lazy slot per chromosome, each
     /// restricted to the run's [`TranscriptSet`] as it loads, before the index
     /// is built over it, and carrying the exons' ids when a `--plugin` argument
-    /// names a plugin that prints them ([`crate::annotator::exon_ids_wanted`]).
+    /// names a plugin that prints them ([`crate::annotator::exon_ids_wanted`]),
+    /// and the SIFT and PolyPhen matrices only under `--sift` or `--polyphen`.
     fn transcript_indexes(
         &self,
         upstream_distance: u64,
@@ -2306,7 +2308,8 @@ impl Runner {
         let transcript_set = TranscriptSet::from_config(&self.config);
         let indexes = indexes
             .with_transcript_set(transcript_set)
-            .with_exon_ids(keep_exon_ids);
+            .with_exon_ids(keep_exon_ids)
+            .with_predictions(self.config.sift.is_some() || self.config.polyphen.is_some());
         if gene_models.is_empty() {
             return Ok(indexes);
         }
@@ -3152,7 +3155,10 @@ impl Runner {
             regulatory: annotation_resources.regulatory_source.as_deref(),
             synonyms: &self.cache.synonyms,
             prewarm_order: &prewarm_order,
-            prewarm_ahead: self.config.prewarm_ahead,
+            prewarm_ahead: self
+                .config
+                .prewarm_ahead
+                .for_compressed_bytes(crate::config::regular_file_bytes(&self.config.input_file)),
             checks: &checks,
             reader_core: pipeline::ReaderCorePolicy {
                 value: self.config.reader_core,
@@ -3222,7 +3228,6 @@ impl Runner {
             let mut run_stats = accumulators.into_run_stats();
             run_stats.set_lines_read(outcome.lines_read);
             run_stats.set_filtered(stats.records_filtered.load(Ordering::Relaxed));
-            run_stats.resolve_transcripts(&annotation_resources.transcripts);
             if !stats_files.is_empty() {
                 let ctx = stats::ReportContext {
                     vep_version: format!("{}.{}", vep_core::VEP_VERSION, vep_core::VEP_SUB_VERSION),
@@ -3431,8 +3436,12 @@ impl Runner {
                     }
                 })?;
                 reader = Box::new(Cursor::new(detection.consumed).chain(reader));
+                // Ensembl VEP's text (Parser.pm:151) with the flag that reads a
+                // file holding no data line, a header-only VCF among them.
                 let Some(format) = detection.format else {
-                    return Err(input_error("Can't detect input format"));
+                    return Err(input_error(
+                        "Can't detect input format (see --format; a VCF with no records needs --format vcf)",
+                    ));
                 };
                 debug!("No input file format specified - detected {format} format");
                 (format, detection.delimiter)
@@ -4099,8 +4108,32 @@ impl AnnotationResources {
     }
 
     /// Materialize chromosome-scoped caches before either streaming or batch workers run.
-    pub(crate) fn prewarm_chromosome(&self, chr: &str) -> anyhow::Result<()> {
-        pipeline::prewarm_chromosome(&self.transcripts, self.regulatory_source.as_deref(), chr)
+    /// One batch's transcript indexes over `reaches`
+    /// ([`LazyTranscriptIndexes::snapshot`]), with each chromosome's
+    /// regulatory features warmed under `--regulatory`.
+    pub(crate) fn hold_batch(
+        &self,
+        reaches: Vec<(String, Reach)>,
+    ) -> anyhow::Result<Arc<BatchTranscripts>> {
+        let names: Vec<String> = match self.regulatory_source {
+            Some(_) => reaches.iter().map(|(chr, _)| chr.clone()).collect(),
+            None => Vec::new(),
+        };
+        let batch = self.transcripts.snapshot(reaches)?;
+        if let Some(source) = self.regulatory_source.as_deref() {
+            for chr in &names {
+                source
+                    .prewarm(chr)
+                    .map_err(pipeline::regulatory_load_error)?;
+            }
+        }
+        Ok(Arc::new(batch))
+    }
+
+    /// Whether every record reaches its whole chromosome: `--nearest` reads
+    /// the start sites of the whole chromosome.
+    pub(crate) fn reaches_whole_chromosomes(&self) -> bool {
+        self.nearest.is_some()
     }
 
     pub(crate) fn synonyms(&self) -> &ChromosomeSynonyms {
@@ -4211,8 +4244,8 @@ pub(crate) fn prewarm_batch(
     batch: &[InputVariant],
     resources: &AnnotationResources,
     pool: &ThreadPool,
-) -> anyhow::Result<()> {
-    prewarm_chromosomes(batch, resources)?;
+) -> anyhow::Result<Arc<BatchTranscripts>> {
+    let transcripts = prewarm_chromosomes(batch, resources)?;
     if resources.known_variant_source_active() {
         let (variation, svs) = pool.install(|| fetch_known_variants(batch, resources, true));
         let mut prefetch = BatchPrefetch {
@@ -4222,7 +4255,7 @@ pub(crate) fn prewarm_batch(
         };
         install_prefetch(resources, &mut prefetch);
     }
-    Ok(())
+    Ok(transcripts)
 }
 
 /// Materializes every chromosome a batch touches, serially and outside the pool.
@@ -4244,15 +4277,26 @@ pub(crate) fn prewarm_batch(
 pub(crate) fn prewarm_chromosomes(
     batch: &[InputVariant],
     resources: &AnnotationResources,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Arc<BatchTranscripts>> {
+    let whole = resources.reaches_whole_chromosomes();
+    let mut reaches: Vec<(String, Reach)> = Vec::new();
+    let mut push =
+        |chr: &str, span: Option<(u64, u64)>| match reaches.iter_mut().find(|(c, _)| c == chr) {
+            Some((_, reach)) => reach.add(span),
+            None => reaches.push((chr.to_string(), Reach::of(span))),
+        };
     for variant in batch {
-        pipeline::prewarm_variant_chromosomes(
-            &resources.transcripts,
-            resources.regulatory_source.as_deref(),
-            variant,
-        )?;
+        let whole = whole || variant.is_structural || variant.mate_chr.is_some();
+        let (start, end) = structural_variant_bounds(variant);
+        push(
+            &variant.chr,
+            (!whole).then(|| resources.transcripts.reach(start, end)),
+        );
+        if let Some(mate_chr) = variant.mate_chr.as_deref() {
+            push(mate_chr, None);
+        }
     }
-    Ok(())
+    resources.hold_batch(reaches)
 }
 
 /// What was read ahead for one batch before its annotation: the variation
@@ -4269,6 +4313,8 @@ pub(crate) struct BatchPrefetch {
     svs: Option<sv_source::Prefetch>,
     plugins: Option<vep_builtins::PluginPrefetch>,
     custom: Option<custom::CustomPrefetch>,
+    /// The batch's transcript indexes ([`prewarm_chromosomes`]).
+    pub(crate) transcripts: Arc<BatchTranscripts>,
 }
 
 /// Reads ahead a batch's sources in parallel on `pool`, the pool `--fork`
@@ -4307,6 +4353,7 @@ pub(crate) fn fetch_batch(
         svs: spans?,
         plugins: plugin_prefetch,
         custom: custom_prefetch,
+        transcripts: Arc::default(),
     })
 }
 
@@ -4450,11 +4497,12 @@ impl RecordWarnings {
 pub(crate) fn annotate_one(
     variant: &mut InputVariant,
     resources: &AnnotationResources,
+    transcripts: &BatchTranscripts,
     failure: &ReadFailure,
 ) -> u64 {
     // Every record of the buffer, a breakend on its own chromosome and a record
     // with no allele to annotate included (AnnotationType/Transcript.pm:170-174).
-    crate::nearest::annotate(variant, resources.transcripts.as_ref(), resources.nearest);
+    crate::nearest::annotate(variant, transcripts, resources.nearest);
     if variant.no_allele {
         return 0;
     }
@@ -4479,7 +4527,7 @@ pub(crate) fn annotate_one(
             .unwrap_or(false);
     let transcript_filter = resources.transcript_filter.as_deref();
     if !is_interchrom_paired_breakend {
-        if let Some(chr_transcripts) = resources.transcripts.get(&variant.chr) {
+        if let Some(chr_transcripts) = transcripts.get(&variant.chr) {
             annotate_variant(
                 variant,
                 chr_transcripts,
@@ -4492,7 +4540,7 @@ pub(crate) fn annotate_one(
 
     append_bnd_mate_consequences(
         variant,
-        resources.transcripts.as_ref(),
+        transcripts,
         &resources.effects_config,
         transcript_filter,
     );
@@ -4663,6 +4711,7 @@ pub(crate) fn count_indels_on_edited_models(
 pub(crate) fn note_notations_the_reference_lacks(
     slice: &[InputVariant],
     resources: &AnnotationResources,
+    transcripts: &BatchTranscripts,
 ) {
     let config = &resources.effects_config;
     let Some(fasta) = config.reference_fasta.as_deref() else {
@@ -4711,7 +4760,9 @@ pub(crate) fn note_notations_the_reference_lacks(
                 .unwrap_or(variant);
             unread.hgvsg |= hgvsg_rows.hold(tc) && hgvsg_wants_the_reference(described);
             unread.hgvsc |= hgvsc_rows.hold(tc)
-                && tc.is_some_and(|tc| hgvsc_wants_the_reference(variant, tc, resources));
+                && tc.is_some_and(|tc| {
+                    hgvsc_wants_the_reference(variant, tc, resources, transcripts)
+                });
         }
         resources.transcripts.note_unread_notations(chr, unread);
     }
@@ -4756,6 +4807,7 @@ fn hgvsc_wants_the_reference(
     variant: &InputVariant,
     tc: &TranscriptConsequence,
     resources: &AnnotationResources,
+    transcripts: &BatchTranscripts,
 ) -> bool {
     if tc.hgvsc.is_some() || variant.is_structural {
         return false;
@@ -4764,8 +4816,7 @@ fn hgvsc_wants_the_reference(
         return false;
     };
     let (start, end) = structural_variant_bounds(variant);
-    let moved = resources
-        .transcripts
+    let moved = transcripts
         .get(&variant.chr)
         .and_then(|index| index.origin_shift(transcript, start, end))
         .map(|length| one_turn_on(variant, length));
@@ -5146,8 +5197,10 @@ pub(crate) fn annotate_batch(
     let BatchPrefetch {
         plugins: plugin_prefetch,
         custom: custom_prefetch,
+        transcripts,
         ..
     } = prefetch;
+    let transcripts: &BatchTranscripts = &transcripts;
     // The events the plugins and the sources raise over the batch, held on the
     // thread that runs each pass.
     let mut held: Vec<Held> = Vec::new();
@@ -5158,8 +5211,9 @@ pub(crate) fn annotate_batch(
     // order and not as its threads reach them.
     let drawn: Mutex<Vec<(usize, String)>> = Mutex::default();
     let annotate_one = |index: usize, variant: &mut InputVariant| -> u64 {
-        let (csqs, events) =
-            crate::warnings::holding_events(|| annotate_one(variant, resources, &failure));
+        let (csqs, events) = crate::warnings::holding_events(|| {
+            annotate_one(variant, resources, transcripts, &failure)
+        });
         if !events.is_empty() {
             drawn
                 .lock()
@@ -5298,10 +5352,28 @@ fn one_turn_on(variant: &InputVariant, length: u64) -> InputVariant {
     moved
 }
 
-/// Capacity a variant's `transcript_consequences` takes at its first row: a
-/// locus overlaps a handful of transcripts and rarely more than sixteen, so one
-/// allocation holds them all.
+/// Least capacity a variant's `transcript_consequences` takes with its first
+/// row: a locus overlaps a handful of transcripts and rarely more than sixteen.
 const TRANSCRIPT_ROWS_CAPACITY: usize = 16;
+
+/// Transcripts a variant's search lists without a heap allocation; the list
+/// holds one borrowed handle a transcript.
+const OVERLAPPING_INLINE: usize = 32;
+
+/// Room in `rows` for `listed` more rows: none for none, so a variant
+/// overlapping nothing never allocates, else the capacity a list reaches by
+/// doubling from [`TRANSCRIPT_ROWS_CAPACITY`], so the rows a later step
+/// appends (regulatory features, a breakend's mate) find the room that growth
+/// leaves them.
+fn reserve_transcript_rows(rows: &mut Vec<TranscriptConsequence>, listed: usize) {
+    if listed == 0 {
+        return;
+    }
+    let capacity = (rows.len() + listed)
+        .max(TRANSCRIPT_ROWS_CAPACITY)
+        .next_power_of_two();
+    rows.reserve_exact(capacity.saturating_sub(rows.len()));
+}
 
 /// Annotate a variant with transcript consequences and optional SIFT/PolyPhen
 /// predictions: the one implementation, which the library path (`annotator.rs`)
@@ -5325,14 +5397,35 @@ pub(crate) fn annotate_variant(
     // computed (`against_reference_allele` under --use_transcript_ref) carries
     // no finished row.
     let mut rows = std::mem::take(&mut variant.transcript_consequences);
+    let kept = |transcript: &Arc<vep_core::transcript::Transcript>| {
+        transcript_filter.is_none_or(|filter| filter.evaluate(transcript.as_ref()))
+    };
+    // The search lists its transcripts and the rows are computed after it, so
+    // one reservation holds them all and each row is built where it stays.
+    // For structural variants, use sv_end to query the full SV span so all
+    // overlapping transcripts are found (not just those at the 1bp anchor).
+    let mut overlapping: smallvec::SmallVec<
+        [&Arc<vep_core::transcript::Transcript>; OVERLAPPING_INLINE],
+    > = smallvec::SmallVec::new();
+    transcripts.for_each_overlapping(variant_start, variant_end, |transcript| {
+        // A transcript stored across the origin of a circular sequence that
+        // the record lies nearer one turn on takes its row below.
+        if transcripts
+            .origin_shift(transcript, variant_start, variant_end)
+            .is_none()
+            && kept(transcript)
+        {
+            overlapping.push(transcript);
+        }
+    });
+    reserve_transcript_rows(&mut rows, overlapping.len());
     let mut annotate = |variant: &InputVariant,
                         transcript: &Arc<vep_core::transcript::Transcript>| {
-        if transcript_filter.is_some_and(|filter| !filter.evaluate(transcript.as_ref())) {
-            return;
-        }
-        if let Some(mut tc) = vep_effects::calculate_consequences(variant, transcript, config) {
+        if let Some(tc) =
+            vep_effects::consequences::append_consequences(variant, transcript, config, &mut rows)
+        {
             if has_predictions {
-                lookup_predictions(&mut tc, transcript, prediction_config);
+                lookup_predictions(tc, transcript, prediction_config);
             }
             // LoFTEE's structural context is captured here because `transcript` is
             // out of scope in the plugin phase; gated so other runs pay nothing.
@@ -5345,33 +5438,24 @@ pub(crate) fn annotate_variant(
             if config.context_sequences.wants(&tc.consequences) {
                 tc.transcript_sequences = transcript_sequences(transcript, config);
             }
-            // Reserved at the first row rather than before the search, so a
-            // variant overlapping nothing never allocates.
-            if rows.capacity() == 0 {
-                rows.reserve_exact(TRANSCRIPT_ROWS_CAPACITY);
-            }
-            rows.push(tc);
         }
     };
-    // For structural variants, use sv_end to query the full SV span so all
-    // overlapping transcripts are found (not just those at the 1bp anchor).
-    transcripts.for_each_overlapping(variant_start, variant_end, |transcript| {
-        // A transcript stored across the origin of a circular sequence that
-        // the record lies nearer one turn on takes its row below.
-        if transcripts
-            .origin_shift(transcript, variant_start, variant_end)
-            .is_none()
-        {
-            annotate(variant, transcript);
-        }
-    });
+    for &transcript in &overlapping {
+        annotate(variant, transcript);
+    }
     // A record among the first bases of a circular sequence lies on a
     // transcript stored across the origin one sequence length on from where it
     // is written; its row is computed there and keeps the record's own
     // coordinates everywhere else.
     transcripts.for_each_across_origin(variant_start, variant_end, |transcript, length| {
-        annotate(&one_turn_on(variant, length), transcript);
+        if kept(transcript) {
+            annotate(&one_turn_on(variant, length), transcript);
+        }
     });
+    // A list that took no row holds no allocation.
+    if rows.is_empty() {
+        rows = Vec::new();
+    }
     variant.transcript_consequences = rows;
 
     // `<*>` without INFO/SVTYPE is a sequence allele at POS (Ensembl VEP's structural ALT regex
@@ -5495,7 +5579,7 @@ fn lookup_predictions(
 /// own, because two implementations of one behaviour diverge.
 pub(crate) fn append_bnd_mate_consequences(
     variant: &mut InputVariant,
-    transcripts_by_chr: &LazyTranscriptIndexes,
+    transcripts_by_chr: &impl ChromosomeIndexes,
     config: &vep_effects::EffectsConfig,
     transcript_filter: Option<&FilterSet>,
 ) {
@@ -5587,7 +5671,7 @@ pub(crate) fn warm_and_annotate_batch(
     stats: &PipelineStats,
     stats_enabled: bool,
 ) -> anyhow::Result<()> {
-    prewarm_batch(batch, resources, pool)?;
+    let transcripts = prewarm_batch(batch, resources, pool)?;
     annotate_batch(
         batch,
         resources,
@@ -5595,7 +5679,10 @@ pub(crate) fn warm_and_annotate_batch(
         use_parallel,
         stats,
         stats_enabled,
-        BatchPrefetch::default(),
+        BatchPrefetch {
+            transcripts,
+            ..BatchPrefetch::default()
+        },
     )
     .map(drop)
 }
@@ -7932,8 +8019,13 @@ mod tests {
             });
             let mut batch = parse_vcf_line(line, false).unwrap();
             let pool = build_thread_pool(1).unwrap();
-            prewarm_batch(&batch, &resources, &pool).unwrap();
-            annotate_one(&mut batch[0], &resources, &ReadFailure::default());
+            let transcripts = prewarm_batch(&batch, &resources, &pool).unwrap();
+            annotate_one(
+                &mut batch[0],
+                &resources,
+                &transcripts,
+                &ReadFailure::default(),
+            );
             let variant = batch.remove(0);
             assert_eq!(
                 variant.most_severe_consequence,
@@ -8401,7 +8493,12 @@ mod tests {
         batch.extend(parse_vcf_line("21\t1009\trs2\tT\tTGGC\t.\t.\t.", true).expect("parse"));
         batch.extend(parse_vcf_line("21\t1009\trs3\tT\tTGGG\t.\t.\t.", true).expect("parse"));
         for variant in batch.iter_mut() {
-            annotate_one(variant, &resources, &failure);
+            annotate_one(
+                variant,
+                &resources,
+                &resources.transcripts.snapshot_of_loaded(),
+                &failure,
+            );
         }
         assert!(marked(&batch[0]));
         assert!(!marked(&batch[1]));
@@ -8454,7 +8551,12 @@ mod tests {
             let mut batch = parse_vcf_line("21\t1009\trs1\tT\tTGGG\t.\t.\t.", true).expect("parse");
             batch.extend(parse_vcf_line("21\t1009\trs2\tT\tTGGG\t.\t.\t.", true).expect("parse"));
             for variant in batch.iter_mut() {
-                annotate_one(variant, &resources, &failure);
+                annotate_one(
+                    variant,
+                    &resources,
+                    &resources.transcripts.snapshot_of_loaded(),
+                    &failure,
+                );
             }
             apply_record_rules(&mut batch, None);
             batch
@@ -8546,7 +8648,12 @@ mod tests {
                 batch.extend(parse_vcf_line(line, true).expect("parse"));
             }
             for variant in batch.iter_mut() {
-                annotate_one(variant, models, &failure);
+                annotate_one(
+                    variant,
+                    models,
+                    &models.transcripts.snapshot_of_loaded(),
+                    &failure,
+                );
                 for tc in variant.transcript_consequences.iter_mut() {
                     tc.hgvsc = Some(format!("{}:c.10_11insGGG", tc.transcript_id()));
                 }
@@ -8764,7 +8871,12 @@ mod tests {
                 batch.extend(parse_vcf_line(line, true).expect("parse"));
             }
             for variant in batch.iter_mut() {
-                annotate_one(variant, models, &failure);
+                annotate_one(
+                    variant,
+                    models,
+                    &models.transcripts.snapshot_of_loaded(),
+                    &failure,
+                );
             }
             apply_record_rules(&mut batch, None);
             batch
@@ -8790,7 +8902,11 @@ mod tests {
             let mut resources = resources_over(Arc::new(LazyTranscriptIndexes::empty()));
             resources.effects_config = under_both_flags(&chromosome_1_alone);
             set(&mut resources);
-            note_notations_the_reference_lacks(batch, &resources);
+            note_notations_the_reference_lacks(
+                batch,
+                &resources,
+                &resources.transcripts.snapshot_of_loaded(),
+            );
             resources.transcripts.unread_notations()
         };
         let config = |set: fn(&mut FilterConfig)| {
@@ -8904,7 +9020,12 @@ mod tests {
         crate::individuals::add_reference_allele_row(&mut record);
         let over_models = models_with(None);
         for variant in record.iter_mut() {
-            annotate_one(variant, &over_models, &failure);
+            annotate_one(
+                variant,
+                &over_models,
+                &over_models.transcripts.snapshot_of_loaded(),
+                &failure,
+            );
         }
         apply_record_rules(&mut record, None);
         assert!(record[0].reference_allele_row && !record[1].reference_allele_row);
@@ -9327,16 +9448,31 @@ mod tests {
 
         let mut star = parse_vcf_line("21\t20000\tr_star\tA\t*\t.\t.\t.", true).expect("parse");
         assert!(star[0].no_allele);
-        annotate_one(&mut star[0], &resources, &failure);
+        annotate_one(
+            &mut star[0],
+            &resources,
+            &resources.transcripts.snapshot_of_loaded(),
+            &failure,
+        );
         assert_eq!(star[0].nearest, Some(vec!["ENSGCODING".to_string()]));
 
         let mut snv = parse_vcf_line("21\t20000\trs1\tA\tG\t.\t.\t.", true).expect("parse");
-        annotate_one(&mut snv[0], &resources, &failure);
+        annotate_one(
+            &mut snv[0],
+            &resources,
+            &resources.transcripts.snapshot_of_loaded(),
+            &failure,
+        );
         assert_eq!(snv[0].nearest, Some(vec!["ENSGCODING".to_string()]));
 
         resources.nearest = None;
         let mut plain = parse_vcf_line("21\t20000\trs1\tA\tG\t.\t.\t.", true).expect("parse");
-        annotate_one(&mut plain[0], &resources, &failure);
+        annotate_one(
+            &mut plain[0],
+            &resources,
+            &resources.transcripts.snapshot_of_loaded(),
+            &failure,
+        );
         assert_eq!(plain[0].nearest, None);
     }
 
@@ -9511,7 +9647,10 @@ mod tests {
             false,
             &stats,
             true,
-            BatchPrefetch::default(),
+            BatchPrefetch {
+                transcripts: Arc::new(resources.transcripts.snapshot_of_loaded()),
+                ..BatchPrefetch::default()
+            },
         )
         .expect("no variation window is read");
         assert!(batch[0].most_severe_consequence.is_some());
@@ -10189,6 +10328,134 @@ mod tests {
             default_rows(&[joined]),
             "snv\t21:1500\tG\t-\t-\t-\tintergenic_variant\t-\t-\t-\t-\t-\t-\tIMPACT=MODIFIER\n"
         );
+    }
+
+    /// `count` transcripts over 1000-1999 of chromosome 21, named in the order
+    /// the index is given them.
+    fn stacked_transcripts(count: usize) -> TranscriptIndex {
+        let transcripts = (0..count)
+            .map(|at| mapped_runner_test_transcript(&format!("ENST{at:03}"), "ENSGTEST", 1_000))
+            .collect();
+        TranscriptIndex::new(transcripts, 5_000, 5_000)
+    }
+
+    fn snv_on_21(position: u64) -> InputVariant {
+        InputVariant::new(
+            "21".into(),
+            position,
+            position,
+            b"A".to_vec(),
+            b"G".to_vec(),
+        )
+    }
+
+    fn row_ids(variant: &InputVariant) -> Vec<&str> {
+        variant
+            .transcript_consequences
+            .iter()
+            .map(|tc| tc.transcript_id())
+            .collect()
+    }
+
+    /// The rows of a variant stand in the order the search meets their
+    /// transcripts, whether the search's list of them fits its inline room or
+    /// spills to the heap, and the rows take one reservation: sixteen for up to
+    /// sixteen transcripts, else the capacity doubling from sixteen reaches,
+    /// which leaves a later step's rows the room that growth leaves them.
+    #[test]
+    fn annotate_variant_reserves_its_rows_once_and_keeps_the_search_order() {
+        let config = vep_effects::EffectsConfig::default();
+        let cases = [
+            (1, 16),
+            (16, 16),
+            (17, 32),
+            (OVERLAPPING_INLINE, 32),
+            (OVERLAPPING_INLINE + 1, 64),
+        ];
+        for (count, capacity) in cases {
+            let index = stacked_transcripts(count);
+            let mut searched = Vec::new();
+            index.for_each_overlapping(1_500, 1_500, |tx| searched.push(tx.stable_id.to_string()));
+            assert_eq!(searched.len(), count);
+
+            let mut variant = snv_on_21(1_500);
+            annotate_variant(
+                &mut variant,
+                &index,
+                &config,
+                &PredictionConfig::default(),
+                None,
+            );
+            assert_eq!(row_ids(&variant), searched, "{count} transcripts");
+            assert_eq!(
+                variant.transcript_consequences.capacity(),
+                capacity,
+                "{count} transcripts"
+            );
+        }
+    }
+
+    /// A variant that takes no row holds no allocation: one that overlaps
+    /// nothing, one whose every transcript fails the `--transcript_filter`,
+    /// and one whose list came with room.
+    #[test]
+    fn annotate_variant_without_a_row_holds_no_allocation() {
+        let index = stacked_transcripts(3);
+        let config = vep_effects::EffectsConfig::default();
+        let predictions = PredictionConfig::default();
+        let coding_only = FilterSet::transcript_filter(&["biotype is protein_coding"]).unwrap();
+
+        let mut far = snv_on_21(9_000_000);
+        annotate_variant(&mut far, &index, &config, &predictions, None);
+        let mut refused = snv_on_21(1_500);
+        annotate_variant(
+            &mut refused,
+            &index,
+            &config,
+            &predictions,
+            Some(&coding_only),
+        );
+        let mut roomy = snv_on_21(9_000_000);
+        roomy.transcript_consequences = Vec::with_capacity(8);
+        annotate_variant(&mut roomy, &index, &config, &predictions, None);
+        for variant in [&far, &refused, &roomy] {
+            assert!(variant.transcript_consequences.is_empty());
+            assert_eq!(variant.transcript_consequences.capacity(), 0);
+        }
+
+        let mut kept = snv_on_21(1_500);
+        annotate_variant(&mut kept, &index, &config, &predictions, None);
+        assert_eq!(row_ids(&kept), ["ENST000", "ENST001", "ENST002"]);
+    }
+
+    /// A transcript stored across the origin of a circular sequence takes the
+    /// row of a record among the sequence's first bases after the rows of the
+    /// search, and no row when the `--transcript_filter` refuses it.
+    #[test]
+    fn annotate_variant_filters_a_transcript_stored_across_the_origin() {
+        let mut across = mapped_runner_test_transcript("ENSTACROSS", "ENSGTEST", 9_500);
+        across.circular_length = Some(10_000);
+        let first_bases = mapped_runner_test_transcript("ENSTFIRST", "ENSGTEST", 50);
+        let index = TranscriptIndex::new(vec![across, first_bases], 0, 0);
+        let mut config = vep_effects::EffectsConfig::default();
+        config.upstream_distance = 0;
+        config.downstream_distance = 0;
+        let predictions = PredictionConfig::default();
+
+        let mut record = snv_on_21(100);
+        annotate_variant(&mut record, &index, &config, &predictions, None);
+        assert_eq!(row_ids(&record), ["ENSTFIRST", "ENSTACROSS"]);
+
+        let coding_only = FilterSet::transcript_filter(&["biotype is protein_coding"]).unwrap();
+        let mut refused = snv_on_21(100);
+        annotate_variant(
+            &mut refused,
+            &index,
+            &config,
+            &predictions,
+            Some(&coding_only),
+        );
+        assert!(refused.transcript_consequences.is_empty());
     }
 
     /// A transcript read from a gene-model file is annotated beside the cache's

@@ -5,23 +5,12 @@ body:
   - type: markdown
     attributes:
       value: |
-        A speed or memory figure is reproducible when it names the build, the machine, the input and the run count, so this form asks for each. The published figures and their protocol are on the [Current release](https://natera-open-source.github.io/vep-rs/benchmarks/current-release.html) page.
-  - type: dropdown
-    id: carried
-    attributes:
-      label: Already carried elsewhere
-      description: A release branch may carry a change in this area before it reaches `main`. Ask here before writing code; in-flight maintainer work closes a duplicate with credit rather than merging it.
-      options:
-        - "A report only: no change proposed"
-        - "No open pull request or release branch names this change, as far as I can see"
-        - "Unknown: please check before I start"
-    validations:
-      required: true
+        A speed or memory figure is reproducible when it names the build, the machine, the input and the run count, so this form asks for each. The published figures and their protocol are on the [Current release](https://natera-open-source.github.io/vep-rs/benchmarks/current-release.html) page. A release branch may carry a change in this area before it reaches `main`; a maintainer says on the issue whether one does, and in-flight maintainer work closes a duplicate with credit rather than merging it.
   - type: input
     id: version
     attributes:
       label: vep-rs version
-      description: Output of `vep --version`, or the commit you built from. For a comparison of two builds, both.
+      description: Output of `vep --version`, or the commit you built from. For a comparison of two builds, both. From 1.1.0 the second line of that output names the build (`generic`, `avx2`, `avx512`, `sve` or `sve2`); state it.
       placeholder: vep <version>; and the commit of the change
     validations:
       required: true
@@ -72,9 +61,10 @@ body:
     id: divergences
     attributes:
       label: Intended divergences
-      description: "[docs/intended-divergences.md](https://github.com/natera-open-source/vep-rs/blob/main/docs/intended-divergences.md) lists every behaviour where vep-rs deliberately differs from Ensembl VEP. A report or request touches an entry when it asks for a recorded behaviour to change or go, argues against the entry's reasoning, or asks vep-rs to match Ensembl VEP where the index says it deliberately does not. A new intended divergence may be proposed here too."
+      description: "[docs/intended-divergences.md](https://github.com/natera-open-source/vep-rs/blob/main/docs/intended-divergences.md) lists every behaviour where vep-rs deliberately differs from Ensembl VEP. A report or request touches an entry when it asks for that behaviour to change or go, argues against its reasoning, or asks vep-rs to match Ensembl VEP there. A proposed change keeps an entry when it changes only the code, the tests or the comparison rules that implement it."
       options:
         - Touches none of the intended divergences
+        - Touches existing intended divergences and keeps them (named below)
         - Touches existing intended divergences (named below, with the reasoning)
         - Proposes a new intended divergence (described below)
     validations:
@@ -83,7 +73,7 @@ body:
     id: divergence-entries
     attributes:
       label: Entries or proposed divergence
-      description: "For existing entries, one line each: the entry in backticks as the index's first column names it (the text of its row's first cell, inner backticks dropped), then what should change and why the index's reasoning is wrong for this case. For a proposed divergence: the input, what Ensembl VEP and vep-rs each write, and why vep-rs's output is the one to keep."
+      description: "For existing entries, one line each: the entry in backticks as the index's first column names it (the text of its row's first cell, inner backticks dropped). After the entry, say what should change and why the index's reasoning is wrong for this case or, for an entry the change keeps, how the change touches it. For a proposed divergence: the input, what Ensembl VEP and vep-rs each write, and why vep-rs's output is the one to keep."
       placeholder: "`<entry>`: remove it, because ..."
   - type: textarea
     id: notes

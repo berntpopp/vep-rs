@@ -17,12 +17,14 @@ overlaps no transcript in the corpus cache, `empty_score` and `scored`.
 
 `PrimateAI.pm` line 188 splits a row with no limit and line 196 reads the score
 at the column the header names, so an empty score cell with a filled cell after
-it is a defined empty string: it passes the check of line 198 and lines 204 to
+it is a defined empty string. It passes the check of line 198 and lines 204 to
 207 return it. The plugin's result prints on every row of the record, the
 intergenic row included.
 
-Ensembl VEP 116.3 wrote, on this fixture: for the two records whose score cell
-is empty, `PrimateAI=` in the default format, an empty cell in the tab format,
-an empty CSQ field in the VCF format and `"primateai": ""` in JSON
-(`VEP_output.pm` lines 117 to 119; `Tab.pm` line 128; `JSON.pm` line 327); for
-the scored record, the score in every format.
+Ensembl VEP 116.3 wrote, on this fixture:
+
+- for the two records whose score cell is empty, `PrimateAI=` in the default
+  format, an empty cell in the tab format, an empty CSQ field in the VCF format
+  and `"primateai": ""` in JSON (`VEP_output.pm` lines 117 to 119; `Tab.pm`
+  line 128; `JSON.pm` line 327);
+- for the scored record, the score in every format.

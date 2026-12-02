@@ -43,7 +43,7 @@ The table dumps add about 10 GB to the downloads of a GRCh38 installation, `vari
 The published files cause four differences from Ensembl VEP's own cache:
 
 - The published `variation_synonym` table does not record the order of one source's names in Ensembl's dump: of chromosome 21's 92,226 `var_synonyms` cells on GRCh38, 7,101 hold a source's names in another order and the other 85,125 are equal as stored.
-- A `pubmed` or `var_synonyms` list longer than 1,024 characters, which Ensembl VEP's cache [cuts there](divergences/colocated-list-cut-at-cache-cap.md), is stored at its whole items within that length, as a run prints it: 2 of chromosome 21's 10,539 `pubmed` cells are equal as printed and not as stored.
+- A `pubmed` or `var_synonyms` list longer than 1,024 bytes, which Ensembl VEP's cache [cuts there](divergences/colocated-list-cut-at-cache-cap.md), is stored at its whole items within that length, as a run prints it: 2 of chromosome 21's 10,539 `pubmed` cells are equal as printed and not as stored.
 - Chromosome 21 of GRCh38 holds all 178 failed records of Ensembl VEP's cache, 169 of them added from the failed-variants file, which gives no 1000 Genomes frequency where that cache has one on 9 and no clinical significance where it has one on 1.
 - The `variation_feature` table is read for a sequence without a VCF record alone, so yeast's `IX`, which has VCF records, lacks the one displayed row no VCF or GVF holds: 261,055 of the 261,056 nuclear records of Ensembl VEP's cache.
 

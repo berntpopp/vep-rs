@@ -333,16 +333,53 @@ fn short_help_and_version_are_this_versions_own_and_win_the_same_way() {
     }
 }
 
-/// `--version` prints the crate version and exits 0.
+/// `--help` lists `--prewarm_ahead`, a documented flag: its text names `all`
+/// as the value that loads every indexed chromosome ahead, `1` and `0` as the
+/// counts that lower peak memory, and the default, `auto`, as the choice
+/// between `all` and `1` by the input file's size, with the size in bytes. A
+/// hidden tuning flag (`--pipeline_depth`) stays out of the help.
+#[test]
+fn help_lists_prewarm_ahead_with_its_default_and_its_lower_memory_values() {
+    let help = text(&vep().arg("--help").output().unwrap().stdout);
+    let at = help
+        .find("--prewarm_ahead <PREWARM_AHEAD>")
+        .expect("--help lists --prewarm_ahead");
+    let entry = help[at..].split_whitespace().collect::<Vec<_>>().join(" ");
+    for sentence in [
+        "`all` loads every indexed chromosome the cache holds from the start of the run and \
+         holds each whole until the input has left it",
+        "A count lowers peak memory: `1` loads only the next chromosome ahead and `0` the \
+         reached chromosome alone",
+        "The default, `auto`, is `all` for an input file of at least ",
+        " bytes and `1` for a smaller file or an input that is not a regular file",
+        "[default: auto]",
+    ] {
+        assert!(entry.contains(sentence), "{sentence}: {entry}");
+    }
+    assert!(
+        !help.contains("--pipeline_depth"),
+        "a hidden flag is listed"
+    );
+}
+
+/// `--version` prints the crate version on its first line, the build the
+/// binary is on its second, and exits 0; the help opens with the same first
+/// line and no build line.
 #[test]
 fn version_prints_crate_version_and_exits_0() {
     let output = vep().arg("--version").output().unwrap();
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(
-        text(&output.stdout),
-        format!("vep {}\n", env!("CARGO_PKG_VERSION"))
-    );
+    let stdout = text(&output.stdout);
+    let (first, rest) = stdout.split_once('\n').unwrap();
+    assert_eq!(first, concat!("vep ", env!("CARGO_PKG_VERSION")));
+    assert_eq!(rest, format!("{}\n", vep_core::cpu_floor::BUILD.line()));
+    assert!(rest.starts_with("build: "), "{rest}");
     assert!(output.stderr.is_empty());
+
+    let help = text(&vep().arg("--help").output().unwrap().stdout);
+    let mut lines = help.lines();
+    assert_eq!(lines.next(), Some(first));
+    assert!(!help.contains("build: "), "{help}");
 }
 
 fn run_to(output_args: &[&str], cwd: &Path) -> Output {

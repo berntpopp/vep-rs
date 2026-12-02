@@ -382,9 +382,9 @@ fn the_deleted_bases_warning_stands_in_its_records_place() {
 /// the cache lacks, record 150, in the second batch, is out of order and
 /// record 230, in the third, lies inside the deleted coding bases of
 /// `NM_198689.3`: every run is refused at record 150 and its warnings file
-/// holds the skip of record 30 alone. A streaming run at the built-in
-/// `--pipeline_depth` starts no batch beyond the third when its writer ends
-/// in the second, so the third is the later batch both modes annotate.
+/// holds the skip of record 30 alone. A run at the built-in `--pipeline_depth`
+/// takes the third batch before its writer ends in the second, so the third
+/// is a later batch both modes annotate.
 #[cfg(feature = "parquet")]
 #[test]
 fn a_run_that_ends_early_leaves_no_deleted_bases_warning_of_a_later_batch() {

@@ -30,14 +30,18 @@ use clap::{ArgAction, CommandFactory, Parser};
 /// stays symbolic.
 pub(crate) const DEFAULT_MAX_SV_SIZE: i64 = vep_core::sv_record::DEFAULT_MAX_SV_SIZE as i64;
 
-/// The help's first line is the binary's name and version, as `--version` prints.
-const HELP_TEMPLATE: &str =
-    "{name} {version}\n{about-with-newline}\n{usage-heading} {usage}\n\n{all-args}{after-help}";
+/// The help's first line is the binary's name and version, the first line
+/// `--version` prints.
+const HELP_TEMPLATE: &str = concat!(
+    "{name} ",
+    env!("CARGO_PKG_VERSION"),
+    "\n{about-with-newline}\n{usage-heading} {usage}\n\n{all-args}{after-help}"
+);
 
 #[derive(Parser, Debug)]
 #[command(
     name = "vep",
-    version = env!("CARGO_PKG_VERSION"),
+    version = vep_core::cpu_floor::version(env!("CARGO_PKG_VERSION")),
     about = "Ensembl Variant Effect Predictor (Rust implementation)",
     long_about = "Predict functional effects of genomic variants.\n\n\
                   Usage: vep -i input.vcf -o output.txt --json_cache <dir>",
@@ -562,17 +566,20 @@ pub struct Args {
     )]
     pub parse_threads: u64,
 
-    /// Chromosomes the prewarm helper loads ahead of the one the reader has
-    /// reached, in the order of the bgzipped input's index: a count (0 loads
-    /// the reached chromosome alone), or `all` to queue every indexed
-    /// chromosome the cache holds when the reader starts. A plain or unindexed
-    /// input has no order to read ahead in. The value changes nothing in the
-    /// output but the command line it records
+    /// Chromosomes loaded ahead of the one the reader has reached, in the order
+    /// of the bgzipped input's index. `all` loads every indexed chromosome the
+    /// cache holds from the start of the run and holds each whole until the
+    /// input has left it, which uses the most memory and can be faster. A
+    /// count lowers peak memory: `1` loads only the next chromosome ahead and
+    /// `0` the reached chromosome alone. The default, `auto`, is `all` for an
+    /// input file of at least 32768 bytes and `1` for a smaller file or an
+    /// input that is not a regular file. A plain or unindexed input has no
+    /// order to read ahead in. The value changes nothing in the output but the
+    /// command line it records
     #[arg(
         help_heading = "Runtime",
         long = "prewarm_ahead",
-        default_value = "1",
-        hide = true,
+        default_value = "auto",
         value_parser = crate::config::prewarm_ahead_text
     )]
     pub prewarm_ahead: String,
@@ -617,7 +624,7 @@ pub struct Args {
     pub pipeline_mode: String,
 
     /// Batches a pipeline stage may hold ahead of the next one, at most 1024; 0 is
-    /// the built-in depth
+    /// the built-in depth, 8
     #[arg(
         help_heading = "Runtime",
         long = "pipeline_depth",
@@ -1569,6 +1576,33 @@ mod tests {
         assert!(args.cache.is_none());
         assert!(!args.offline);
         assert!(!args.everything);
+    }
+
+    /// `--prewarm_ahead` is listed in the help and defaults to `auto`, and its
+    /// help states the file size `auto` decides by as the constant holds it.
+    #[test]
+    fn prewarm_ahead_help_states_the_size_auto_decides_by() {
+        let mut command = Args::command_with_error_table();
+        command.build();
+        let flag = command
+            .get_arguments()
+            .find(|a| a.get_long() == Some("prewarm_ahead"))
+            .unwrap();
+        assert_eq!(flag.get_default_values(), ["auto"]);
+        assert!(!flag.is_hide_set());
+        let help = flag
+            .get_long_help()
+            .or(flag.get_help())
+            .unwrap()
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let stated = format!(
+            "an input file of at least {} bytes",
+            crate::config::PREWARM_ALL_FROM_COMPRESSED_BYTES
+        );
+        assert!(help.contains(&stated), "{stated}: {help}");
     }
 
     /// The default species is Ensembl VEP's (`Config.pm:290`). The help says

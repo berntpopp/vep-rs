@@ -774,16 +774,17 @@ fn install_pl_auto_subset_is_documented() {
              and FASTA steps alone",
             "`--dir_cache` is `--CACHEDIR`, `--release` is `--CACHE_VERSION` and `--site` \
              stands for both `--CACHEURL` and `--FASTAURL`",
-            "Of what that archive carries beside the transcripts, an `--auto` install brings \
-             each part that a file of the release carries for the genome: the known variants \
-             with their 1000 Genomes frequencies, PubMed identifiers, synonyms and failed flag, \
-             the SIFT and PolyPhen matrices and the regulatory and motif features with their \
-             cell-type activity and matrix counts.",
-            "It ends on one warning for each part left out, with the reason, and on warnings \
-             for the cells it did not bring: the gnomAD frequencies, which no file of the \
-             release carries, and each cell whose file or table the genome's tree lacks, as \
-             the GRCh37 tree lacks the tables of the PubMed identifiers and the variant \
-             synonyms; a conversion of that archive carries each.",
+            "Of what that archive carries beside the transcripts, an `--auto` install brings each \
+             part that a file of the release carries for the genome.",
+            "The parts are the known variants with their 1000 Genomes frequencies, PubMed \
+             identifiers, synonyms and failed flag, the SIFT and PolyPhen matrices and the \
+             regulatory and motif features with their cell-type activity and matrix counts.",
+            "It ends on one warning for each part left out, with the reason, and on warnings for \
+             the cells it did not bring.",
+            "Those cells are the gnomAD frequencies, which no file of the release carries, and \
+             each cell whose file or table the genome's tree lacks, as the GRCh37 tree lacks the \
+             tables of the PubMed identifiers and the variant synonyms.",
+            "A conversion of that archive carries each.",
             "`--include-variations` changes nothing beside `--auto`, and `--include-predictions` \
              fetches the matrices from Ensembl's MySQL server instead of the release's table \
              dumps, the route to the GRCh37 matrices, whose key table the GRCh37 tree does not \
@@ -867,11 +868,11 @@ fn sequences_an_installation_read_no_variation_record_on_are_documented() {
         "crates/vep-cache-builder/README.md",
         &cache_builder_readme(),
         &[
-            "Between the warnings of the parts and of those cells, one of the same form names \
-             the sequences of the cache that hold no known variant, the first ten by name and \
-             the rest by their count: `sequences_without_known_variants` reads them from the \
-             built cache, each sequence of `contig_order` whose variation file is absent or \
-             holds no record.",
+            "Between the warnings of the parts and of those cells, one of the same form names the \
+             sequences of the cache that hold no known variant, the first ten by name and the rest \
+             by their count.",
+            "`sequences_without_known_variants` reads them from the built cache, each sequence of \
+             `contig_order` whose variation file is absent or holds no record.",
             "Between the two it names, in one warning, the sequences of the cache it read no \
              variation record on, where a conversion of that archive carries any known variant \
              the archive holds.",
@@ -999,11 +1000,11 @@ fn fasta_download_and_indexing_subset_is_documented() {
         "crates/vep-cache-builder/README.md",
         &cache_builder_readme(),
         &[
-            "The FASTA step takes `dna_index/` before `dna/` whatever the protocol, keeps a \
-             `dna/` file that is already BGZF, reads GRCh37 from `pub/grch37/release-<N>/` \
-             rather than release 75, and writes a bgzip-compressed file with `.fai` and `.gzi` \
-             only, never the plain `.fa` with a `Bio::DB::Fasta` index `INSTALL.pl` writes \
-             without htslib",
+            "The FASTA step takes `dna_index/` before `dna/` whatever the protocol, keeps a `dna/` \
+             file that is already BGZF and reads GRCh37 from `pub/grch37/release-<N>/` rather than \
+             release 75.",
+            "It writes a bgzip-compressed file with `.fai` and `.gzi` only, never the plain `.fa` \
+             with a `Bio::DB::Fasta` index `INSTALL.pl` writes without htslib",
         ],
     );
     assert_page_states(
@@ -3145,7 +3146,7 @@ fn exit_status_table_rows_name_the_faults_their_components_end_a_run_on() {
     let no_data_line = write("empty.txt", b"");
     refusals.push(refused(
         run_reading(&cache, &text(&no_data_line), &["--no_fasta"], &[]),
-        "ERROR: [input] Can't detect input format".to_string(),
+        "ERROR: [input] Can't detect input format (see --format; a VCF with no records needs --format vcf)".to_string(),
     ));
     let malformed_block = fixture("malformed/bgzf_isize_over_limit.vcf.gz");
     refusals.push(refused(
@@ -8208,9 +8209,10 @@ fn tandem_repeat_page_says_when_the_tract_term_of_the_run_is_set_aside() {
         &readme,
         &[
             "It reads the cache for one term: a `splice_polypyrimidine_tract_variant` on the \
-             symbolic reading alone is representation where a transcript's structure shows \
-             that the run overlaps the tract of an intron and no exon, and that the literal \
-             reading's span overlaps no tract; the term stays charged without a cache.",
+             symbolic reading alone is representation where a transcript's structure shows that \
+             the run overlaps the tract of an intron and no exon, and that the literal reading's \
+             span overlaps no tract.",
+            "The term stays charged without a cache.",
         ],
     );
 }
@@ -10211,10 +10213,12 @@ fn fasta_readme_names_every_call_the_crate_makes_through_tracing() {
         &readme,
         &[
             "`vep-fasta` itself uses `memmap2`, `noodles` (its `bgzf` module), `flate2` (the RAZF \
-             blocks), `thiserror`, `tracing` (the report of a BGZF block that does not inflate as \
-             its `.gzi` says, the report of a RAZF block that does not inflate to its length, the \
-             debug line that a file is being indexed and the warning of a sequence name a file \
-             gives again) and `vep-core` (the `ChromosomeSynonyms` table `add_synonyms` reads).",
+             blocks), `thiserror`, `tracing` and `vep-core` (the `ChromosomeSynonyms` table \
+             `add_synonyms` reads).",
+            "It uses `tracing` for the report of a BGZF block that does not inflate as its `.gzi` \
+             says and the report of a RAZF block that does not inflate to its length.",
+            "It also uses `tracing` for the debug line that a file is being indexed and the \
+             warning of a sequence name a file gives again.",
         ],
     );
     assert!(
@@ -15677,12 +15681,13 @@ fn readme() -> String {
         .join(" ")
 }
 
-/// `species_statement`: the README and the species page state the genomes the
+/// `species_statement`: the species page states the genomes the
 /// concordance measurement covers (human on both assemblies and the other
 /// species with a golden corpus), what every other genome with a ready-made
 /// cache gets (one comparison on a small generated input), what a cache built
 /// from a GFF3 gets (the codon tables it names, no measurement), and how the
-/// flags that read human-only data behave on another cache.
+/// flags that read human-only data behave on another cache. The README states
+/// the genomes the measurement covers in one sentence.
 #[test]
 fn species_statement_is_documented() {
     let statements = [
@@ -15701,7 +15706,14 @@ fn species_statement_is_documented() {
          that reads data Ensembl ships for human alone runs there as [the flag table](",
         "cli/cache-species-runtime.md#flags-that-read-data-ensembl-ships-for-human-alone) states.",
     ];
-    assert_states("README.md", &readme(), &statements);
+    assert_states(
+        "README.md",
+        &readme(),
+        &[
+            "vep-rs is verified by concordance against Ensembl VEP 116.3 on human GRCh37 and GRCh38 \
+             and on 35 other species, among them mouse, fruit fly, Arabidopsis thaliana and yeast",
+        ],
+    );
     assert_page_states("cache-species.md", &statements);
 }
 
@@ -15989,10 +16001,10 @@ fn os_and_architecture_table_is_documented() {
         "getting-started/installation.md",
         &[
             "| Platform | Archive or image | Runs on |",
-            "| Linux x86_64 | `x86_64-unknown-linux-gnu` (measured, `x86-64-v3`) and \
-             `x86_64-unknown-linux-gnu-v2` (generic, `x86-64-v2`) | glibc 2.17 or later |",
-            "| Linux aarch64 | `aarch64-unknown-linux-gnu` (measured, `neoverse-v1`) and \
-             `aarch64-unknown-linux-gnu-generic` (generic, Armv8.0-A) | glibc 2.17 or later |",
+            "| Linux x86_64 | `x86_64-unknown-linux-gnu-generic` (`x86-64-v2`), `-avx2` \
+             (`x86-64-v3`) and `-avx512` (`x86-64-v4`, measured) | glibc 2.17 or later |",
+            "| Linux aarch64 | `aarch64-unknown-linux-gnu-generic` (Armv8.0-A), `-sve` \
+             (`neoverse-v1`) and `-sve2` (`neoverse-v2`, measured) | glibc 2.17 or later |",
             "| macOS on Apple silicon | `aarch64-apple-darwin` | macOS 11 or later |",
             "| macOS on Intel | `x86_64-apple-darwin` (`x86-64-v3`) | an Intel Mac with AVX2 (every \
              Intel Mac macOS 26 supports) |",
@@ -16007,24 +16019,131 @@ fn os_and_architecture_table_is_documented() {
     );
 }
 
+/// The installation page tables the eight downloads of a release from 1.1.0, each
+/// Linux one under the name of its build, with who it is for, what it needs (the
+/// instruction set, then the compiler's target name) and what it does on a
+/// processor without it. It states the one-line stop, the measured builds, the
+/// builds compiled from a training profile and the names release 1.0.0 gave its
+/// downloads, and the README names the six Linux builds. Neither page nor the bug
+/// form speaks of a fault on an older processor.
+#[test]
+fn linux_downloads_are_documented_by_the_name_of_their_build() {
+    assert_page_states(
+        "getting-started/installation.md",
+        &[
+            "From 1.1.0 each Linux architecture has three downloads, each named for what a machine \
+             must have: `generic`, `avx2` and `avx512` on x86_64, and `generic`, `sve` and `sve2` on \
+             aarch64.",
+            "| Download | For | Needs | On a processor without it |",
+            "| `x86_64-unknown-linux-gnu-generic` | Any x86 machine with SSE4.2: laptops, desktops, \
+             older servers, virtual machines that hide newer instructions | SSE4.2 and POPCNT \
+             (`x86-64-v2`): Intel from Nehalem (2008), AMD from Bulldozer (2011) | Stops with one line \
+             that names a build from source; no download runs there |",
+            "| `x86_64-unknown-linux-gnu-avx2` | Machines with AVX2 | AVX2, BMI2 and FMA \
+             (`x86-64-v3`): Intel from Haswell (2013), AMD from Zen; AWS c6a | Stops with one line \
+             that names the `generic` download |",
+            "| `x86_64-unknown-linux-gnu-avx512` | Servers with AVX-512; a measured build | AVX-512 F, \
+             BW, CD, DQ and VL (`x86-64-v4`): Intel Xeon from Skylake-SP (2017), AMD from Zen 4; AWS \
+             c5, c6i, c7a and c8a | Stops with one line that names the `avx2` download and the \
+             `generic` build |",
+            "| `aarch64-unknown-linux-gnu-generic` | Any 64-bit Arm machine: Linux containers on \
+             Apple-silicon Macs, older Arm servers, small boards | NEON (`generic`): AWS Graviton2, \
+             Ampere Altra and AmpereOne, Raspberry Pi | No such processor: every 64-bit Arm processor \
+             has NEON |",
+            "| `aarch64-unknown-linux-gnu-sve` | Arm servers with SVE | SVE (`neoverse-v1`): AWS \
+             Graviton3 and newer | Stops with one line that names the `generic` download |",
+            "| `aarch64-unknown-linux-gnu-sve2` | Arm servers with SVE2; a measured build | SVE2 \
+             (`neoverse-v2`): AWS Graviton4 and newer, Google Axion, Azure Cobalt 200; Azure Cobalt \
+             100 by its published feature list and a start under emulation, not a run on one | Stops \
+             with one line that names the `sve` download and the `generic` build |",
+            "| `aarch64-apple-darwin` | Apple-silicon Macs | Any Apple M-series (`apple-m1`) | No such \
+             Mac: every Apple-silicon Mac runs it |",
+            "| `x86_64-apple-darwin` | Intel Macs | AVX2, BMI2 and FMA (`x86-64-v3`): every Intel Mac \
+             macOS 26 supports | An Intel Mac without AVX2 is not supported |",
+            "On Linux, a build started on a processor that lacks what it needs stops before it \
+             starts, with exit status 1 and one `ERROR:` line.",
+            "The `avx512` build of 1.1.0 on a processor without AVX-512 prints `ERROR: [vep] this is \
+             the avx512 build and this processor has no AVX-512; use \
+             vep-1.1.0-x86_64-unknown-linux-gnu-avx2.tar.gz or the generic build`.",
+            "The line says which build it is, what the processor lacks and what to use instead: \
+             another download or, for the x86_64 `generic` build, a build from source.",
+            "A processor that has the named instruction set and lacks another feature of the build's \
+             target gets a line that says so.",
+            "A build from source compiled for one of those targets stops the same way, and the two \
+             macOS downloads have no such check.",
+            "`vep --version` prints the build on its second line, as in `build: avx512 (x86-64-v4), \
+             for servers with AVX-512`; `vep-cache-builder` and `vep-cache-converter` print the same \
+             line.",
+            "Not sure which to take: the `generic` download runs on every 64-bit Arm machine and on \
+             every x86 machine with SSE4.2.",
+            "The `avx512` and `sve2` builds are the measured builds: the release measurement times \
+             them, and every other build writes the same bytes.",
+            "From 1.1.0 the six Linux downloads are compiled with profile-guided optimisation, each \
+             from its own profile of training runs on public inputs.",
+            "The macOS downloads are compiled without a profile, as are the Bioconda package, `cargo \
+             install` and a build from a checkout.",
+            "In 1.0.0 the `avx2` build is `vep-1.0.0-x86_64-unknown-linux-gnu.tar.gz` and the `sve` \
+             build `vep-1.0.0-aarch64-unknown-linux-gnu.tar.gz`.",
+            "Its x86_64 `generic` build is `vep-1.0.0-x86_64-unknown-linux-gnu-v2.tar.gz`, and it has \
+             no `avx512` or `sve2` build.",
+            "The package is built from source without a release's training profiles",
+        ],
+    );
+    let readme = readme();
+    assert_states(
+        "README.md",
+        &readme,
+        &[
+            "From 1.1.0 each Linux architecture has three downloads, each named for what a machine \
+             must have: `generic`, `avx2` and `avx512` on x86_64, and `generic`, `sve` and `sve2` on \
+             aarch64.",
+            "the `generic` ones run on any 64-bit Arm machine and any x86 machine with SSE4.2.",
+        ],
+    );
+    let form = std::fs::read_to_string(format!(
+        "{}/../../.github/ISSUE_TEMPLATE/bug_report.yml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect(".github/ISSUE_TEMPLATE/bug_report.yml is read");
+    assert!(
+        form.contains("(`generic`, `avx2`, `avx512`, `sve` or `sve2`)"),
+        "the bug form names the builds a report can come from"
+    );
+    for (name, text) in [
+        (
+            "docs/getting-started/installation.md",
+            page_text("getting-started/installation.md"),
+        ),
+        ("README.md", readme),
+        (".github/ISSUE_TEMPLATE/bug_report.yml", form),
+    ] {
+        assert!(
+            !text.contains("illegal-instruction"),
+            "{name} says a build faults on a processor without what it needs"
+        );
+    }
+}
+
 /// `docker-image`: the installation page and the README state the image's
 /// platforms and tags (the multi-platform tags over linux/amd64 and
-/// linux/arm64 with the generic binaries, the single-platform tags with the
-/// measured ones), its contents and its attestation.
+/// linux/arm64 with the `generic` builds, the single-platform tags with one
+/// other build each), its contents and its attestation.
 #[test]
 fn container_image_platforms_are_documented() {
     assert_page_states(
         "getting-started/installation.md",
         &[
-            "The `X.Y.Z`, `X.Y` and `latest` tags carry the generic Linux binaries (`x86-64-v2` on \
+            "The `X.Y.Z`, `X.Y` and `latest` tags carry the `generic` Linux builds (`x86-64-v2` on \
              linux/amd64, generic aarch64 on linux/arm64)",
-            "The `X.Y.Z-x86-64-v3` and `X.Y.Z-neoverse-v1` tags carry the measured binaries for hosts \
-             that meet their CPU floors.",
+            "From 1.1.0 four single-platform tags carry one build each, for hosts that have its \
+             instruction set: `X.Y.Z-avx2`, `X.Y.Z-avx512`, `X.Y.Z-sve` and `X.Y.Z-sve2`.",
             "Every image holds the release's own `vep`, `vep-cache-builder` and `vep-cache-converter`",
             "add `bgzip` and `tabix`",
             "Tags are `X.Y.Z`, `X.Y` (the newest patch of that line) and `latest`, each a manifest list \
-             over linux/amd64 and linux/arm64, plus the single-platform `X.Y.Z-x86-64-v3` (linux/amd64) \
-             and `X.Y.Z-neoverse-v1` (linux/arm64).",
+             over linux/amd64 and linux/arm64, plus the single-platform `X.Y.Z-avx2` and \
+             `X.Y.Z-avx512` (linux/amd64) and `X.Y.Z-sve` and `X.Y.Z-sve2` (linux/arm64).",
+            "The releases from 0.5.0 to 1.0.0 have two single-platform tags, `X.Y.Z-x86-64-v3` (the \
+             `avx2` build) and `X.Y.Z-neoverse-v1` (the `sve` build), which stay as published.",
             "On Apple silicon the multi-platform tags run natively as linux/arm64.",
             "Each image carries a build-provenance attestation:",
             "gh attestation verify oci://ghcr.io/natera-open-source/vep-rs:",
@@ -16036,9 +16155,9 @@ fn container_image_platforms_are_documented() {
         "README.md",
         &readme(),
         &[
-            "the `X.Y.Z`, `X.Y` and `latest` tags carry the generic Linux binaries for linux/amd64 and \
-             linux/arm64 and run on Apple silicon and Graviton2 without a platform flag; \
-             `X.Y.Z-x86-64-v3` and `X.Y.Z-neoverse-v1` carry the measured binaries.",
+            "the `X.Y.Z`, `X.Y` and `latest` tags carry the `generic` Linux builds for linux/amd64 and \
+             linux/arm64 and run on Apple silicon and Graviton2 without a platform flag;",
+            "from 1.1.0 `X.Y.Z-avx2`, `X.Y.Z-avx512`, `X.Y.Z-sve` and `X.Y.Z-sve2` carry one build each.",
         ],
     );
 }
@@ -16162,8 +16281,8 @@ fn comparison_tool_default_release_is_stated_as_the_tools_declare_it() {
 /// The `implementation` table of a reproduction record: every record under
 /// `scripts/divergences/reproductions/` holds one, and the registry check of
 /// `tools/vep-divergence-reevaluate` refuses a record without it and a record that no row
-/// of the index names. The three texts that list what a record holds (the index, the row
-/// of the re-evaluation tool in `scripts/README.md` and that tool's README) name the
+/// of the index names. The three texts that list what a record holds (the index, the note
+/// on the re-evaluation tool in `scripts/README.md` and that tool's README) name the
 /// table among the record's parts, the `--check` clause of `scripts/README.md` names both
 /// refusals among what the check holds, and none of the three keeps a list that ends
 /// before the table.
@@ -16280,7 +16399,7 @@ fn texts_that_list_what_a_reproduction_holds_name_its_implementation_table() {
 
 /// `scripts/genomes/check_genome.sh` gives both engines `--use_given_ref` on a
 /// cache whose converted `info.json` names an alignment file under `bam`, and
-/// on no other cache, so the job's row of `scripts/README.md` names that
+/// on no other cache, so the job's note in `scripts/README.md` names that
 /// option beside the default flags.
 #[test]
 fn genome_job_row_names_the_option_given_on_a_cache_that_names_an_alignment_file() {
@@ -16332,9 +16451,9 @@ fn singularity_and_apptainer_pull_is_documented() {
         &[
             "### Singularity and Apptainer",
             "`apptainer pull docker://ghcr.io/natera-open-source/vep-rs:X.Y.Z` writes `vep-rs_X.Y.Z.sif` \
-             from the image for the host's architecture: the generic binary under the multi-platform tags, \
-             the measured one under `X.Y.Z-x86-64-v3` or `X.Y.Z-neoverse-v1` on a host that meets its CPU \
-             floor.",
+             from the image for the host's architecture: the `generic` build under the multi-platform \
+             tags, another build under its own tag, such as `X.Y.Z-avx512` or `X.Y.Z-sve2`, on a host \
+             that has its instruction set.",
             "The container runs as the invoking user with the host's current directory, home directory and \
              `/tmp` mounted, so the image's own user and `/data` working directory do not apply.",
             "A cache or output directory anywhere else is mounted with `--bind`:",
@@ -16393,28 +16512,76 @@ fn concordance_readme_names_the_engine_run_beside_ensembl_vep() {
 }
 
 /// `memory_footprint_statement`: the installation page states the loading model
-/// (the transcript index per chromosome, resident for the run; the variation
-/// files per chromosome; an identifier input's name list) and where the two
+/// (the transcript shards a batch reaches, the cases that load a chromosome
+/// whole, the release of a chromosome the input has left; the variation files
+/// per chromosome; an identifier input's name list; the allocator keeping the
+/// memory a run frees) and where the two
 /// measured figures live, the README's per-chromosome bound and the release
 /// page's single-file bound; the README carries the per-chromosome bound as its
-/// Peak memory row and points at the page.
+/// Peak memory row and points at the page. The two counts the page states are
+/// the constants of the code.
 #[test]
 fn memory_statement_and_loading_model_are_documented() {
     assert_page_states(
         "getting-started/installation.md",
         &[
-            "The transcript index is loaded one chromosome at a time, and every chromosome a run \
-             touches stays resident until the run ends.",
+            "The transcript cache is read in shards, the region files of a chromosome.",
+            "On a VCF input, a batch loads the shards its records reach.",
+            "It loads the whole chromosome instead when they are half its shards or more, when the \
+             chromosome has eight shards or fewer, and for a structural variant or `--nearest`.",
+            "Any other input format loads each record's chromosome whole.",
+            "A run without `--sift` or `--polyphen` skips the SIFT and PolyPhen matrices of the shards.",
+            "A VCF input with 256 records in a row on one chromosome loads that chromosome whole.",
+            "A chromosome's transcripts are released once a batch holds none of its records, while a \
+             batch in flight keeps what it loaded until it is written.",
+            "An input that returns to a chromosome it has left loads it again and, once that load is \
+             the whole chromosome, keeps it until the run ends, so an unsorted input can hold every \
+             chromosome it touches.",
+            "A bgzipped input with an index beside it is loaded ahead of its records, and how far \
+             depends on the size of its file.",
+            "A file of at least the size the help of `--prewarm_ahead` states loads every chromosome \
+             its index names whole, one after another from the start of the run, and each stays \
+             loaded until the input has reached and left it.",
+            "A smaller file, one of a few hundred records at most, loads ahead only the chromosome \
+             after one it loads whole.",
+            "The flag overrides the choice",
             "Variation files are read per chromosome as needed, and an identifier input holds every \
              name of the list while it reads the variation files once.",
-            "The index is the part of the peak that grows with the chromosomes an input touches.",
+            "So a coordinate-sorted input without an index peaks at the transcripts of the chromosome \
+             it is reading, plus the batches in flight",
+            "An indexed input of at least that size peaks at up to the transcripts of every \
+             chromosome its index names.",
+            "For a lower peak on an indexed input above that size, `--prewarm_ahead 1` loads only the \
+             next chromosome ahead, as a smaller file does: a coordinate-sorted input then holds the \
+             chromosome it is reading and the next one.",
+            "`--prewarm_ahead 0` loads none ahead, and under either count the run can be slower",
             "The README's Peak memory row is the largest per-chromosome median of the release \
              measurement, one chromosome per input file at 16 threads.",
-            "A whole genome in one input file holds every chromosome's index at once.",
+            "A coordinate-sorted whole genome in one input file releases each chromosome as the input \
+             leaves it.",
             "The release page states the measured peak of gnomAD v4.1 GRCh38 as a single file per \
              architecture, beside the per-dataset peaks of its wall-time table",
+            "The allocator keeps the memory a run frees and reuses it, returning none to the \
+             operating system before the run ends, so resident memory does not fall when a \
+             chromosome is released.",
+            "The environment variable `MIMALLOC_PURGE_DELAY` sets the milliseconds the allocator \
+             waits before it returns freed memory instead.",
         ],
     );
+    for (file, constant) in [
+        ("pipeline.rs", "const DENSE_RECORDS: usize = 256;"),
+        (
+            "transcript_index.rs",
+            "const WHOLE_UP_TO_SHARDS: usize = 8;",
+        ),
+    ] {
+        let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
+        let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert!(
+            source.contains(constant),
+            "crates/vep-cli/src/{file} lacks {constant:?}, the count the installation page states"
+        );
+    }
     let readme = readme();
     let row = readme
         .split_once("| **Peak memory** | ")
@@ -18463,8 +18630,8 @@ fn storable_tool_texts_say_what_holds_their_output() {
             &[
                 "The manifest of a reference run is the one perl wrote, with the keys of every \
                  object in the order of their names and, in a run whose sample spans several \
-                 files, the number of the ids under `parity_gap_examples` in the place of the \
-                 ids; standard error and the exit code are fixed to the byte.",
+                 files, the number of the ids under `parity_gap_examples` in the place of the ids.",
+                "Standard error and the exit code are fixed to the byte.",
                 "holds the tool's bytes for it, the ids of the second case excepted.",
                 "in, as `File::Find` reports them: the same cache copied to another file system \
                  can give another sample for one seed. The reference run of such a sample \
@@ -18567,9 +18734,10 @@ fn storable_converter_readme_says_what_the_message_of_a_refused_regulatory_shard
         &[
             "A shard of another shape, a feature without a required key, an activity outside the \
              five values, a motif whose sequence does not fill its span, and a matrix that differs \
-             from an earlier copy under the same id each stop the run with a message that names \
-             the shard. After the shard, the message for an activity, for a span and for a missing \
-             key a motif alone carries names the feature by its stable id. For a missing key every \
+             from an earlier copy under the same id each stop the run. The run stops with a \
+             message that names the shard.",
+            "After the shard, the message for an activity, for a span and for a missing key a \
+             motif alone carries names the feature by its stable id. For a missing key every \
              feature carries, it names the feature class and the key; for a matrix, its id and the \
              shard that holds the earlier copy; for a shape, the part of another shape (the image, \
              a chromosome entry or a feature list).",
@@ -19445,7 +19613,7 @@ fn stats_existing_variants_check_frequency_divergence_is_documented() {
 /// `[Consequences (all)]` that names no consequence type, in a run under a
 /// `--custom` source keyed `Consequence`, to
 /// `stats_consequences_custom_key_named_consequence`, and
-/// `compare_summary_sections` compares both as written. `CONTRIBUTING.md`,
+/// `compare_summary_sections` compares both as written. `docs/developers/golden-corpus.md`,
 /// `scripts/concordance/README.md` and the doc comments of the harness's
 /// comparison and of its test name the exception. The two reports of the
 /// tool's case `frequency_check_sets_the_row_aside`, and those of its case
@@ -19496,7 +19664,7 @@ fn golden_harness_statistics_comparison_names_the_rules_the_tool_alone_holds() {
             &read(&format!("{fixtures}/consequence_key_actual.summary.log")),
         ),
         "  [Consequences (all)]: MISSING in vep-rs: exact_3\t9\n",
-        "the harness's comparison of the key moved: CONTRIBUTING.md, \
+        "the harness's comparison of the key moved: docs/developers/golden-corpus.md, \
          scripts/concordance/README.md and two doc comments state {exception:?}"
     );
     assert_eq!(
@@ -19506,14 +19674,14 @@ fn golden_harness_statistics_comparison_names_the_rules_the_tool_alone_holds() {
         ),
         "  [General statistics]: Novel / existing variants: expected \"0 (0.0) / 11 (100.0)\", \
          vep-rs \"1 (9.1) / 10 (90.9)\"\n",
-        "the harness's comparison of the row moved: CONTRIBUTING.md, \
+        "the harness's comparison of the row moved: docs/developers/golden-corpus.md, \
          scripts/concordance/README.md and two doc comments state {exception:?}"
     );
     let collapsed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let guide = collapsed(&read("CONTRIBUTING.md"));
+    let page = collapsed(&read("docs/developers/golden-corpus.md"));
     assert_states(
-        "CONTRIBUTING.md",
-        &guide,
+        "docs/developers/golden-corpus.md",
+        &page,
         &[
             "which the harness compares with the run's as `tools/vep-stats-compare` does, its \
              rules for the two documented differences excepted: the volatile rows by key \
@@ -19521,12 +19689,12 @@ fn golden_harness_statistics_comparison_names_the_rules_the_tool_alone_holds() {
         ],
     );
     assert!(
-        !guide.contains("as `tools/vep-stats-compare` does: the volatile rows"),
-        "CONTRIBUTING.md says the harness compares as the tool does and names no exception"
+        !page.contains("as `tools/vep-stats-compare` does: the volatile rows"),
+        "docs/developers/golden-corpus.md says the harness compares as the tool does and names no exception"
     );
     assert!(
-        !guide.contains("its rule for the documented row"),
-        "CONTRIBUTING.md names one documented row where the tool holds two differences"
+        !page.contains("its rule for the documented row"),
+        "docs/developers/golden-corpus.md names one documented row where the tool holds two differences"
     );
     assert_states(
         "scripts/concordance/README.md",

@@ -289,14 +289,60 @@ pub fn calculate_consequences(
     transcript: &Arc<Transcript>,
     config: &EffectsConfig,
 ) -> Option<TranscriptConsequence> {
+    let mut row = None;
+    consequences_into(variant, transcript, config, &mut row);
+    row
+}
+
+/// The row of [`calculate_consequences`], built at the end of `rows` and
+/// handed back where it lies there, so a caller that keeps its rows in a list
+/// never moves one. `rows` is left as it was when there is no row.
+#[doc(hidden)]
+pub fn append_consequences<'r>(
+    variant: &InputVariant,
+    transcript: &Arc<Transcript>,
+    config: &EffectsConfig,
+    rows: &'r mut Vec<TranscriptConsequence>,
+) -> Option<&'r mut TranscriptConsequence> {
+    consequences_into(variant, transcript, config, rows)
+}
+
+/// Where a row is built: the end of a list of rows, or a slot that holds one.
+trait RowSlot {
+    /// `row` put in its place and handed back where it lies there.
+    fn put(&mut self, row: TranscriptConsequence) -> &mut TranscriptConsequence;
+}
+
+impl RowSlot for Vec<TranscriptConsequence> {
+    fn put(&mut self, row: TranscriptConsequence) -> &mut TranscriptConsequence {
+        self.push(row);
+        let last = self.len() - 1;
+        &mut self[last]
+    }
+}
+
+impl RowSlot for Option<TranscriptConsequence> {
+    fn put(&mut self, row: TranscriptConsequence) -> &mut TranscriptConsequence {
+        self.insert(row)
+    }
+}
+
+/// The row of [`calculate_consequences`], built in `rows` and handed back
+/// where it lies there; `rows` is left as it was when there is no row.
+fn consequences_into<'r, R: RowSlot>(
+    variant: &InputVariant,
+    transcript: &Arc<Transcript>,
+    config: &EffectsConfig,
+    rows: &'r mut R,
+) -> Option<&'r mut TranscriptConsequence> {
     let structural = variant.is_structural || variant.variant_class.is_structural();
     let completed = (!structural)
         .then(|| crate::coding::completed_by_polyadenylation(transcript))
         .flatten();
     let Some(completed) = completed else {
-        return consequences_on_the_model(variant, transcript, config);
+        return consequences_on_the_model(variant, transcript, config, rows);
     };
-    let mut row = consequences_on_the_model(variant, &Arc::new(completed), config)?;
+    let row = consequences_on_the_model(variant, &Arc::new(completed), config, rows)?;
     row.transcript = Some(Arc::clone(transcript));
     let cached_coding_length = transcript
         .vefc
@@ -307,16 +353,20 @@ pub fn calculate_consequences(
     Some(row)
 }
 
-/// The row of `variant` against `transcript` as its record stands;
-/// [`calculate_consequences`] states what it is given.
-fn consequences_on_the_model(
+/// The row of `variant` against `transcript` as its record stands, built in
+/// `rows`; [`calculate_consequences`] states what it is given.
+fn consequences_on_the_model<'r, R: RowSlot>(
     variant: &InputVariant,
     transcript: &Arc<Transcript>,
     config: &EffectsConfig,
-) -> Option<TranscriptConsequence> {
-    let mut row = consequences_of_the_record(variant, transcript, config)?;
-    let as_an_insertion = insertion_between_kept_bases(variant, transcript)
-        .and_then(|insertion| consequences_of_the_record(&insertion, transcript, config));
+    rows: &'r mut R,
+) -> Option<&'r mut TranscriptConsequence> {
+    let row = consequences_of_the_record(variant, transcript, config, rows)?;
+    let as_an_insertion = insertion_between_kept_bases(variant, transcript).and_then(|insertion| {
+        let mut read: Option<TranscriptConsequence> = None;
+        consequences_of_the_record(&insertion, transcript, config, &mut read);
+        read
+    });
     if let Some(read) = as_an_insertion {
         row.consequences = read.consequences;
         row.impact = read.impact;
@@ -411,12 +461,14 @@ fn insertion_between_kept_bases(
 }
 
 /// The row of `variant` against `transcript`, read on the record as it is
-/// written; [`calculate_consequences`] states what it is given.
-fn consequences_of_the_record(
+/// written and built in `rows`; [`calculate_consequences`] states what it is
+/// given.
+fn consequences_of_the_record<'r, R: RowSlot>(
     variant: &InputVariant,
     transcript: &Arc<Transcript>,
     config: &EffectsConfig,
-) -> Option<TranscriptConsequence> {
+    rows: &'r mut R,
+) -> Option<&'r mut TranscriptConsequence> {
     // Under `--shift_3prime 1` the allele is analysed where the shift leaves it:
     // every predicate reads the moved span (`get_all_OverlapConsequences` moves
     // the feature's start and end for each one, BaseVariationFeatureOverlapAllele.pm:269-282,
@@ -462,14 +514,20 @@ fn consequences_of_the_record(
         }
         _ => reference.to_vec(),
     };
-    let (placed, input): (Cow<InputVariant>, Cow<InputVariant>) = match &used_ref {
-        Some(reference) if *reference != placed.ref_allele => (
-            Cow::Owned(placed.against_reference_allele(reference)),
-            Cow::Owned(variant.against_reference_allele(&on_input_strand(reference))),
-        ),
-        _ => (Cow::Borrowed(placed), Cow::Borrowed(variant)),
+    // The rewritten pair exists only where the transcript's reference allele
+    // differs, and both names are plain references: a pair of `Cow`s bound by
+    // its halves moves two values the size of a variant for every transcript.
+    let against_the_transcript = match &used_ref {
+        Some(reference) if *reference != placed.ref_allele => Some((
+            placed.against_reference_allele(reference),
+            variant.against_reference_allele(&on_input_strand(reference)),
+        )),
+        _ => None,
     };
-    let (placed, input) = (placed.as_ref(), input.as_ref());
+    let (placed, input) = match &against_the_transcript {
+        Some((placed, input)) => (placed, input),
+        None => (placed, variant),
+    };
     let shifted = consequence_shift(placed, variant.strand, transcript, config);
     let shifted_allele = shifted.and_then(|span| {
         if placed.reference_allele_row {
@@ -489,14 +547,14 @@ fn consequences_of_the_record(
         }
     });
     let analysed = shifted_allele.as_ref().unwrap_or(placed);
-    let mut tc = calculate_terms(analysed, input, transcript, config)?;
+    let tc = calculate_terms(analysed, input, transcript, config, rows)?;
     let mut fields = crate::display::display_fields(analysed, transcript);
     let translation_span = fields.translation_span;
     if config.domains {
         tc.domains = domains_overlapping_protein_position(transcript, translation_span);
     }
     fields.record_span_positions(variant, transcript);
-    fields.write_to(&mut tc);
+    fields.write_to(tc);
     if config.compute_exon_intron_numbers {
         (tc.exon, tc.intron) = crate::display::exon_intron_numbers(analysed, placed, transcript);
     }
@@ -513,7 +571,7 @@ fn consequences_of_the_record(
         tc.shift_length,
     );
     if config.protein_version {
-        append_translation_version(&mut tc, transcript);
+        append_translation_version(tc, transcript);
     }
     tc.mirna = mirna_structure_terms(analysed, transcript);
     tc.transcript_assembly_mismatch =
@@ -533,7 +591,7 @@ fn consequences_of_the_record(
             analysed.end,
         ) || intronic_allele_reads_as_coding(transcript, analysed));
         let as_given = match used_ref_rotation(
-            &tc,
+            tc,
             translation_span,
             config.process_ref_homs,
             reference_rewritten,
@@ -1098,20 +1156,24 @@ const INTRON_EFFECT_TERMS: [Consequence; 7] = [
 /// Consequence terms and the fields the analysis derives alongside them.
 /// `variant` is the allele as analysed, `input` the allele as the input gave
 /// it, span and strand; the spans differ only under `--shift_3prime 1`. The
-/// transcript window, DISTANCE and the HGVS notations read `input`.
-fn calculate_terms(
+/// transcript window, DISTANCE and the HGVS notations read `input`. The row
+/// is put in `rows` once every test that can refuse it has passed, and is
+/// filled where it lies there.
+fn calculate_terms<'r, R: RowSlot>(
     variant: &InputVariant,
     input: &InputVariant,
     transcript: &Arc<Transcript>,
     config: &EffectsConfig,
-) -> Option<TranscriptConsequence> {
+    rows: &'r mut R,
+) -> Option<&'r mut TranscriptConsequence> {
     if variant.is_structural || variant.variant_class.is_structural() {
-        return crate::sv::calculate_sv_consequences(
+        let row = crate::sv::calculate_sv_consequences(
             variant,
             transcript,
             config.upstream_distance,
             config.downstream_distance,
-        );
+        )?;
+        return Some(rows.put(row));
     }
 
     let insertion = matches!(
@@ -1169,7 +1231,7 @@ fn calculate_terms(
             crate::hgvs::HgvsNotation::default()
         };
         return Some({
-            let mut consequence = TranscriptConsequence::for_transcript(transcript);
+            let consequence = rows.put(TranscriptConsequence::for_transcript(transcript));
             consequence.consequences = smallvec![Consequence::TranscriptAblation];
             consequence.impact = Impact::HIGH;
             consequence.hgvsc = hgvs.hgvsc;
@@ -1494,7 +1556,7 @@ fn calculate_terms(
     };
 
     Some({
-        let mut consequence = TranscriptConsequence::for_transcript(transcript);
+        let consequence = rows.put(TranscriptConsequence::for_transcript(transcript));
         consequence.consequences = consequences;
         consequence.impact = impact;
         consequence.distance = fields.distance;
@@ -4923,13 +4985,78 @@ mod tests {
     use vep_core::coordinate::Strand;
 
     /// [`super::calculate_consequences`] on a transcript the test owns: the row
-    /// shares a copy of it, as the index shares its handle.
+    /// shares a copy of it, as the index shares its handle. Every test that
+    /// reads a row through it holds [`append_consequences`] to the same row,
+    /// built at the end of a list.
     fn calculate_consequences(
         variant: &InputVariant,
         transcript: &Transcript,
         config: &EffectsConfig,
     ) -> Option<TranscriptConsequence> {
-        super::calculate_consequences(variant, &Arc::new(transcript.clone()), config)
+        let transcript = Arc::new(transcript.clone());
+        let row = super::calculate_consequences(variant, &transcript, config);
+        let mut rows = Vec::new();
+        let appended = append_consequences(variant, &transcript, config, &mut rows)
+            .map(|appended| format!("{appended:?}"));
+        assert_eq!(appended, row.as_ref().map(|row| format!("{row:?}")));
+        assert_eq!(rows.len(), usize::from(row.is_some()));
+        row
+    }
+
+    /// [`append_consequences`] builds each row after the rows the list holds
+    /// and leaves those as they were, at each place a row is created: a
+    /// sequence variant's, a deletion's that covers the transcript and a
+    /// structural variant's. A variant outside the transcript's window gets no
+    /// row and leaves the list as it was.
+    #[test]
+    fn append_consequences_builds_each_row_after_the_rows_the_list_holds() {
+        let tx = Arc::new(make_test_transcript());
+        let config = EffectsConfig::default();
+        let snv = |position: u64| {
+            InputVariant::new(
+                "21".into(),
+                position,
+                position,
+                b"C".to_vec(),
+                b"A".to_vec(),
+            )
+        };
+        let covering = InputVariant::new(
+            "21".into(),
+            24_999_000,
+            25_007_000,
+            b"AAAA".to_vec(),
+            b"-".to_vec(),
+        );
+        let mut breakend = snv(25_001_000);
+        breakend.variant_class = vep_core::variant::VariantClass::Translocation;
+        breakend.is_structural = true;
+        breakend.mate_id = Some("bnd_mate".into());
+        let with_a_row = [snv(25_000_054), snv(24_999_000), covering, breakend];
+        let outside = snv(26_000_000);
+
+        // Two rows are compared as text formatted at one moment: the text
+        // prints the cells the shared transcript fills on first use, which a
+        // variant further down the list can fill.
+        let alone: Vec<TranscriptConsequence> = with_a_row
+            .iter()
+            .map(|variant| super::calculate_consequences(variant, &tx, &config).expect("a row"))
+            .collect();
+        let mut rows = Vec::new();
+        for (at, variant) in with_a_row.iter().enumerate() {
+            assert!(append_consequences(&outside, &tx, &config, &mut rows).is_none());
+            assert_eq!(rows.len(), at);
+            let row = append_consequences(variant, &tx, &config, &mut rows).expect("a row");
+            assert_eq!(format!("{row:?}"), format!("{:?}", alone[at]));
+        }
+        let listed: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
+        let alone: Vec<String> = alone.iter().map(|row| format!("{row:?}")).collect();
+        assert_eq!(listed, alone);
+        assert_eq!(
+            rows[2].consequences.as_slice(),
+            [Consequence::TranscriptAblation]
+        );
+        assert!(super::calculate_consequences(&outside, &tx, &config).is_none());
     }
 
     /// A one-exon 85-base miRNA transcript at 1000-1084 carrying the `ncRNA`

@@ -377,6 +377,7 @@ implementation	vep_cli::config::PrewarmAhead	impl core::fmt::Display for vep_cli
 implementation	vep_cli::config::PrewarmAhead	impl core::marker::Copy for vep_cli::config::PrewarmAhead
 implementation	vep_cli::config::PrewarmAhead	impl core::str::traits::FromStr for vep_cli::config::PrewarmAhead { type Err = alloc::string::String }
 variant	vep_cli::config::PrewarmAhead::All	no fields
+variant	vep_cli::config::PrewarmAhead::Auto	no fields
 variant	vep_cli::config::PrewarmAhead::Chromosomes	1 positional field
 field	vep_cli::config::PrewarmAhead::Chromosomes::0	usize
 auto traits	vep_cli::config::ReaderCore	RefUnwindSafe, Send, Sync, Unpin, UnwindSafe

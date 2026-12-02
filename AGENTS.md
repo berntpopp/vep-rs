@@ -80,8 +80,10 @@ parts that fail CI or review when missed.
   source names the input record a warning is about through the event field `input_record`, as in
   `warn!(input_record = variant.input_record, "...")`, so the warnings file lists the line with
   that record's warnings.
-- `CHANGELOG.md` entries follow the grammar in CONTRIBUTING.md's Changelog entries. The trailing
-  `(#N)` is added in a commit after the pull request exists.
+- A changelog entry is a file of its own, `changelog.d/<name>.md`, in the shape and the grammar
+  [changelog.d/README.md](changelog.d/README.md) gives: its kind, its area and one line, with no
+  pull request number, which the release adds. Leave `CHANGELOG.md` as `main` has it: the
+  admission check closes a pull request from outside the maintainers that edits it.
 - Before reporting or changing a difference from Ensembl VEP, read `docs/intended-divergences.md`
   and search its pages for the flag, field or shape: the entries are Ensembl VEP defects vep-rs
   deliberately does not reproduce and differences in what it writes or reads, and a change that
@@ -134,9 +136,11 @@ parts that fail CI or review when missed.
   over 45, a table over 4 columns, a code line over 80 characters, a broken relative link, a
   redirect in `book.toml` to a page or heading the site lacks, a page under `docs/` the built site lacks (one with no line in `docs/SUMMARY.md`), or a
   repository link naming a missing path fails the Pages job. So does a chapter title another page has, or an opening paragraph that begins with the same 160 characters as another page's. A page added to `docs/SUMMARY.md` has a title no other page has and opens with a paragraph of 80 to 160 characters that says what the page covers; the site shows that paragraph as the page's description in a search result. `CHANGELOG.md` and `CONTRIBUTING.md`
-  are site pages exempt from the paragraph and sentence caps (`CHANGELOG.md` from the page cap too);
-  of `README.md` only the sections the site includes are measured, inside the pages that include
-  them.
+  are site pages exempt from the paragraph and sentence caps (`CHANGELOG.md` from the page cap too).
+  Every `README.md` of the repository is held to the page, paragraph, sentence and table caps, and
+  the top-level one to 2,000 words over the whole file. A code line over 80 characters fails no
+  README, and `WORD_CAPS` of `site_metrics.py` gives four long reference READMEs a word ceiling of
+  their own.
 - A `Cargo.toml` change is checked with `cargo package --list -p <crate>` for every workspace crate,
   reading the list for what the package ships. `cargo package` takes the files under the crate's own
   directory plus the file its manifest's `license-file` names, so the repository's `LICENSE` and
@@ -226,7 +230,7 @@ Cut the branch from the repository's freshly fetched `main`, and before pushing 
 a fork clone, with the repository added as the `upstream` remote, `--base upstream/main`). It
 applies the admission check's static rules to the local branch against that base: current with
 `main`, a test gaining a line beside every code change, every commit signed off, the model declared
-with a trailer form under Gotchas, the changelog line, the parity matrix, and the description's
+with a trailer form under Gotchas, the changelog entry file, the parity matrix, and the description's
 Intended divergences section (without `--body-file` the run certifies none on its own, which a
 change to an item a reproduction's `implementation` table lists then fails).
 CONTRIBUTING.md's Pull Requests says what the `Admission` check closes and how a closed pull request
@@ -252,20 +256,27 @@ else.
   the target it gets; a contributor who finds such an item without a row proposes it on an issue
   with the parity-row form, and closes the row only when it is open. A flag vep-rs adds beyond
   Ensembl VEP's gets its row in the change that declares it.
-- Before taking a divergence, a plugin or a performance item, ask on its issue whether a release
-  branch already carries it; in-flight maintainer work closes a duplicate with credit rather than
-  merging it.
+- Before taking a divergence, a plugin or a performance item, open its issue: a maintainer says
+  there whether a release branch already carries it; in-flight maintainer work closes a duplicate
+  with credit rather than merging it.
 - One issue per branch, cut from `origin/main`: one divergence entry, one plugin, one performance
   change. Items that share one mechanism, one message shape or one docs sentence (`gff` and `gtf`; two
   plugins of one data layout) are a **family** and land together in one branch.
+- Several changes at once follow CONTRIBUTING.md's Sending several changes: an issue for each; one
+  pull request, or one each, which the maintainers may take together into a pull request of their
+  own that names you as co-author, closing each single one with a pointer to it; a description
+  says which change its own builds on; a commit message cites this repository's issues alone, as
+  `#N`, and an issue of a fork by its full name, `owner/repository#N`; a changelog entry states
+  what the tool does; a merged change ships with the release that follows it.
 - A pull request is squash-merged: its body is written at merge from the commit messages, so wording
   fixes to commits need no force-push.
 - A row's `target` is the maintainers' call. When the Perl source or the code shows the target is
   wrong, or another row contradicts it, stop and report it as a **target decision**, with the
   evidence, and keep the row as it is.
-- Parallel branches collide on `tests/parity/matrix.tsv`, `CHANGELOG.md`,
+- Parallel branches collide on `tests/parity/matrix.tsv`,
   `crates/vep-cli/src/args.rs`, `crates/vep-cli/src/config.rs`, `docs/cli-reference.md`,
-  `docs/cli/`, `docs/intended-divergences.md` and the support table of `docs/plugins.md`. Rebase onto
+  `docs/cli/`, `docs/intended-divergences.md` and the support table of `docs/plugins.md`; a
+  changelog entry file of its own collides with nothing. Rebase onto
   `origin/main` before the first push; once the pull request exists, merge `origin/main` in instead.
   Regenerate the CLI reference after either.
 - Releases and dependency bumps stay with the maintainers: the version in `Cargo.toml`, tags,

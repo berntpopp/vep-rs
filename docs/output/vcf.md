@@ -57,7 +57,7 @@ The input's meta lines are kept, minus any earlier definition of the INFO field 
 
 ```
 ##VEP="v116.3" API="v116" time="[TIME]" cache="[PATH]/116" ensembl=116.0d85231 ensembl-compara=116.4038708 ensembl-funcgen=116.90049ea ensembl-io=116.6afb5dc ensembl-variation=116.db7394a 1000genomes="phase3" COSMIC="98" ...
-##vep-rs=1.0.0
+##vep-rs=1.1.0
 ##INFO=<ID=CSQ,Number=.,Type=String,Description="Consequence annotations from Ensembl VEP. Format: Allele|Consequence|IMPACT|SYMBOL|Gene|Feature_type|Feature|BIOTYPE|EXON|INTRON|HGVSc|HGVSp|cDNA_position|CDS_position|Protein_position|Amino_acids|Codons|Existing_variation|DISTANCE|STRAND|FLAGS|SYMBOL_SOURCE|HGNC_ID">
 ##VEP-command-line='vep --assembly GRCh37 ...'
 #CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO
@@ -76,6 +76,13 @@ A record of another input format (Ensembl default, region, HGVS, SPDI, ID) has n
 A balanced change keeps its position and alleles (`21 30282169 multi C A,T`). An insertion or deletion takes the base before it as an anchor, from `--fasta` when the run has one and `N` otherwise, and its POS moves one base back. So the deletion `TA/-` at 30348410 is `21 30348409 NTA N` without a FASTA. A record on the reverse strand has its alleles reverse-complemented, in the ALT and REF columns and in the `Allele` field of its CSQ entries, where the default and tab outputs print the allele as written.
 
 A structural class word (`DEL`, `DUP`, `INS`, `TDUP`, `INV` and the rest) is written as `<DEL>`, `<DUP>`, `<INS>` or `<TDUP>`, or as its class term in angle brackets (`<inversion>`), one base before its span with `END=` in INFO. The `GRCh38-input-ensembl`, `GRCh38-input-hgvs` and `GRCh38-input-spdi` corpora compare these lines with Ensembl VEP 116.3's. A COSMIC or HGMD identifier resolved from the cache, whose stored allele is the word `COSMIC_MUTATION` or `HGMD_MUTATION`, takes that word in angle brackets as its ALT ([Identifier input](../divergences/id-input.md)).
+
+The header of such a run has no `##contig` line, as Ensembl VEP 116.3 writes none, so htslib refuses to write the file as BCF (`Contig '21' is not defined in the header`). Adding the contig lines from the reference's FASTA index first lets `bcftools view -Ob` and `bcftools index` read it:
+
+```shell
+bcftools reheader --fai reference.fa.fai out.vcf -o with-contigs.vcf
+bcftools view -Ob -o out.bcf with-contigs.vcf
+```
 
 ## Keeping an earlier annotation (`--keep_csq`)
 

@@ -18,5 +18,5 @@ looks a row up by the transcript's stable id, which carries none.
 
 A corpus under `tests/golden/116/` that runs one of these plugins commits its
 own cut of the file under `plugin_data/`, holding the rows of the genes or
-transcripts its records reach, so the corpus stays small and Ensembl VEP's run
+transcripts its records reach. So the corpus stays small and Ensembl VEP's run
 over the bundled file and vep-rs's run over the cut write the same rows.

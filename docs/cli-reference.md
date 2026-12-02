@@ -31,7 +31,7 @@ Every flag has a row on one of these pages, grouped by the `--help` heading the 
 
 A repeated single-value flag keeps its last value, as Getopt::Long does. `-o` accumulates and the last wins with a warning, as the `vep` script does (vep:32-33). A long option is also read in any case, after one dash and as a unique prefix, which is resolved against the flags of the release that reads it ([option spellings](cli/compatibility.md#option-spellings-configpm62)), and from the `--config` file, `vep.ini` and the `VEP_*` variables ([configuration sources](cli/compatibility.md#configuration-sources)).
 
-`--help` prints the flag list and exits 0, as does a command line with no argument at all (vep:29); `--version` prints `vep <version>` and exits 0.
+`--help` prints the flag list and exits 0, as does a command line with no argument at all (vep:29); `--version` prints `vep <version>`, then a line that names the build, and exits 0.
 
 ## Option rules
 

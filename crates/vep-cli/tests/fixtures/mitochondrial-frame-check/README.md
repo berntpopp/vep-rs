@@ -1,7 +1,7 @@
 # Mitochondrial frame check fixture
 
 Every file here is made up. On GRCh37 `MT` and `chrMT` name the assembly's
-mitochondrial sequence and `chrM` and `M` another one, so a plugin's table that
+mitochondrial sequence and `chrM` and `M` another one. So a plugin's table that
 names its contig `M` is read for a record on `MT` only where its rows state the
 bases the run's reference sequence holds at their own positions. The fixture
 holds a reference, two records and three tables that differ in the name of the
@@ -51,7 +51,8 @@ vep -i variants.vcf -o <out> --offline --cache --dir_cache <cache> \
   --cache_version 116 --species homo_sapiens --assembly GRCh37 --format vcf \
   --buffer_size 5000 --fork 1 --no_stats --quiet --force_overwrite \
   --dir_plugins /work/corpus \
-  --plugin BayesDel,file=/work/corpus/scores_<name>_synthetic.txt.gz --no_headers
+  --plugin BayesDel,file=/work/corpus/scores_<name>_synthetic.txt.gz \
+  --no_headers
 ```
 
 `BayesDel.pm` line 144 hands the record's own name to
@@ -76,13 +77,14 @@ columns in the layout `dbNSFP.pm` reads on GRCh37: `#chr`, `pos(1-based)`,
 `Ensembl_transcriptid` and one value column, `synthetic_score`. It is sorted
 and indexed on the `hg19` pair, `tabix -s 8 -b 9 -e 9`, the preparation the
 module documents (lines 72 to 74), and its name carries a version because the
-module refuses a name without one (lines 197 to 211). It names the contig `M`
-and holds the 690 rows of the score files above, each stating the reference's
-base one position on, as `scores_one_position_on_synthetic.txt.gz` does. The
-amino acids of a row are those of a record at the row's own position with the
-row's alternate base, so the module's amino-acid comparison (lines 340 to 344)
-passes wherever its position and alternate-allele comparison (lines 335 to 338)
-does.
+module refuses a name without one (lines 197 to 211).
+
+It names the contig `M` and holds the 690 rows of the score files above, each
+stating the reference's base one position on, as
+`scores_one_position_on_synthetic.txt.gz` does. The amino acids of a row are
+those of a record at the row's own position with the row's alternate base, so
+the module's amino-acid comparison (lines 340 to 344) passes wherever its
+position and alternate-allele comparison (lines 335 to 338) does.
 
 The row at 3577 with the alternate base `C` states `G` as its reference, the
 reference's base at 3578, and carries the score derived for 3578, `0.14313`.

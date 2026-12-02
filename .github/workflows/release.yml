@@ -5,10 +5,22 @@ name: Release
 # dry run: the same build, packaging, checksums and rendered body on the
 # current branch, uploaded as a workflow artifact, with no attestation and no
 # release.
+#
+# The Linux archives are trained builds: each `vep` is compiled with the
+# profile of its archive, a member of `vep-X.Y.Z-training-profiles.tar.zst`,
+# which the release's draft holds before this workflow runs
+# (scripts/release/train_profile.sh states how a profile is made). This
+# workflow never trains. It holds the file to TRAINING_PROFILES_SHA256, lists
+# it in SHA256SUMS, attests it and keeps it on the release, so a rebuild from
+# the tag with the release's own files gives the release's binaries.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      draft_release_id:
+        description: Id of the draft release that holds the training profiles, for a draft its tag name does not find
+        required: false
 
 permissions:
   contents: read
@@ -23,50 +35,148 @@ env:
   ZIG_SHA256_X86_64_LINUX: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
   ZIG_SHA256_AARCH64_LINUX: 9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
   CARGO_ZIGBUILD_VERSION: 0.23.4
+  # The sha256 of `vep-X.Y.Z-training-profiles.tar.zst`. The profiles are a
+  # build input as the lockfile is: two trainings give different profiles and
+  # different binaries, and one profile gives one binary.
+  TRAINING_PROFILES_SHA256: "aad1b39fd9e3a95c5dd51f68f3dd3eaa80fc9a43e4f5365c34b501ae63adfff9"
+  # A row unpacks its profile to `<this directory>/<that checksum>/<profile>`,
+  # one path on every machine, because the path is a build input: it is part
+  # of `-Cprofile-use`, cargo names each compiled crate by a hash that takes
+  # in the compiler's flags, and a build with the same profile at another
+  # path can lay the same code out in another order. The checksum in the path
+  # keeps one path from naming two profiles, which zig's cache of compiled C
+  # objects does not tell apart: it keys an object on the profile's path, not
+  # on its bytes.
+  TRAINING_PROFILES_DIR: /tmp/vep-training-profiles
+  # Cargo's home on the Linux rows, at the path a GitHub-hosted runner has it
+  # at. It is a build input: cargo unpacks the sources of the registry's
+  # crates under it, and the binaries carry those paths as text. A build
+  # elsewhere by this recipe sets the same path to give the same bytes.
+  LINUX_CARGO_HOME: /home/runner/.cargo
 
 jobs:
+  # The training profiles are fetched once, by the one job that reads the
+  # release's draft, and handed to the Linux rows as a workflow artifact. `gh`
+  # looks the draft up under the tag's name first; a dry run started with
+  # `draft_release_id` reads that draft when the name finds none. A draft is
+  # shown only to a token that may write the repository's contents, so this
+  # job holds that access, runs nothing of the tree, and no build row holds
+  # it.
+  profiles:
+    name: Fetch the training profiles
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve the release version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(sed -nE 's/^version = "([^"]+)"$/\1/p' Cargo.toml | head -1)"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Download the training profiles from the release's draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DRAFT_RELEASE_ID: ${{ inputs.draft_release_id }}
+        run: |
+          bundle="vep-$VERSION-training-profiles.tar.zst"
+          if ! gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "$bundle"; then
+            case "$DRAFT_RELEASE_ID" in
+              "") echo "ERROR: [release] no release or draft under v$VERSION holds $bundle, and no draft_release_id names one" >&2; exit 1 ;;
+              *[!0-9]*) echo "ERROR: [release] draft_release_id '$DRAFT_RELEASE_ID' is not a release id" >&2; exit 1 ;;
+            esac
+            asset="$(gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_RELEASE_ID" --jq ".assets[] | select(.name == \"$bundle\") | .id")"
+            [ -n "$asset" ] || { echo "ERROR: [release] release $DRAFT_RELEASE_ID holds no $bundle" >&2; exit 1; }
+            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset" -H "Accept: application/octet-stream" > "$bundle"
+          fi
+          echo "$TRAINING_PROFILES_SHA256  $bundle" | sha256sum --check --strict -
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vep-${{ steps.version.outputs.version }}-training-profiles
+          path: vep-${{ steps.version.outputs.version }}-training-profiles.tar.zst
+          if-no-files-found: error
+
   build:
     name: Build ${{ matrix.name }}
+    needs: profiles
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       # One row per archive. `name` is the archive's suffix after `vep-X.Y.Z-`,
-      # `cpu` its `-C target-cpu`, `openssl` the conda-forge OpenSSL package the
-      # Linux build links (the install step below says why). The two Linux
-      # targets each ship twice: the measured build (the CPU floor the release
-      # page states) and a generic build for the multi-platform container image
-      # and for hosts below that floor. Every target builds on a runner of its
-      # own architecture, so every binary is smoke-tested on the architecture it
-      # was built for.
+      # `cpu` its `-C target-cpu`, `profile` its member of the training
+      # profiles, `openssl` the conda-forge OpenSSL package the Linux build
+      # links (the install step below says why). Each Linux target ships three
+      # times, each build named for what a processor must have: `generic`
+      # (x86-64-v2, generic 64-bit Arm), which the multi-platform container
+      # image packages and any machine of the architecture runs; `avx2`
+      # (x86-64-v3) and `sve` (neoverse-v1); and `avx512` (x86-64-v4) and `sve2`
+      # (neoverse-v2), the builds a release's figures are taken on. The
+      # two macOS rows build once each, without a profile. Every target builds
+      # on a runner of its own architecture, and a binary is started there
+      # where the runner's processor meets its build.
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            name: x86_64-unknown-linux-gnu
-            cpu: x86-64-v3
+            name: x86_64-unknown-linux-gnu-generic
+            cpu: x86-64-v2
+            profile: x86_64-unknown-linux-gnu-generic.profdata
             os: ubuntu-latest
             zig: x86_64-linux
             openssl: linux-64/openssl-3.6.5-h781a0a9_0.conda
             openssl_sha256: 9c1533f1cf784f0e250919c0c9762d0b0e6bc727a79290ffb7cea1ceca1d038c
             glibc_image: quay.io/pypa/manylinux2014_x86_64@sha256:2bd80fa8fca6b775a913b7e42fa410c5f2246fb6f7f8f3280b5d562e5ca5d63f
           - target: x86_64-unknown-linux-gnu
-            name: x86_64-unknown-linux-gnu-v2
-            cpu: x86-64-v2
+            name: x86_64-unknown-linux-gnu-avx2
+            cpu: x86-64-v3
+            profile: x86_64-unknown-linux-gnu-avx2.profdata
+            os: ubuntu-latest
+            zig: x86_64-linux
+            openssl: linux-64/openssl-3.6.5-h781a0a9_0.conda
+            openssl_sha256: 9c1533f1cf784f0e250919c0c9762d0b0e6bc727a79290ffb7cea1ceca1d038c
+            glibc_image: quay.io/pypa/manylinux2014_x86_64@sha256:2bd80fa8fca6b775a913b7e42fa410c5f2246fb6f7f8f3280b5d562e5ca5d63f
+          - target: x86_64-unknown-linux-gnu
+            name: x86_64-unknown-linux-gnu-avx512
+            cpu: x86-64-v4
+            profile: x86_64-unknown-linux-gnu-avx512.profdata
             os: ubuntu-latest
             zig: x86_64-linux
             openssl: linux-64/openssl-3.6.5-h781a0a9_0.conda
             openssl_sha256: 9c1533f1cf784f0e250919c0c9762d0b0e6bc727a79290ffb7cea1ceca1d038c
             glibc_image: quay.io/pypa/manylinux2014_x86_64@sha256:2bd80fa8fca6b775a913b7e42fa410c5f2246fb6f7f8f3280b5d562e5ca5d63f
           - target: aarch64-unknown-linux-gnu
-            name: aarch64-unknown-linux-gnu
-            cpu: neoverse-v1
+            name: aarch64-unknown-linux-gnu-generic
+            cpu: generic
+            profile: aarch64-unknown-linux-gnu-generic.profdata
             os: ubuntu-24.04-arm
             zig: aarch64-linux
             openssl: linux-aarch64/openssl-3.6.5-he6ad1d5_0.conda
             openssl_sha256: 238136f1df197ecd89bafd728a34d0642176f3170423d13d8276746d675a9485
             glibc_image: quay.io/pypa/manylinux2014_aarch64@sha256:01984696ca71627d9f61991da836e5d542aa21695e8337ab0dc1f27a4559502f
           - target: aarch64-unknown-linux-gnu
-            name: aarch64-unknown-linux-gnu-generic
-            cpu: generic
+            name: aarch64-unknown-linux-gnu-sve
+            cpu: neoverse-v1
+            profile: aarch64-unknown-linux-gnu-sve.profdata
+            os: ubuntu-24.04-arm
+            zig: aarch64-linux
+            openssl: linux-aarch64/openssl-3.6.5-he6ad1d5_0.conda
+            openssl_sha256: 238136f1df197ecd89bafd728a34d0642176f3170423d13d8276746d675a9485
+            glibc_image: quay.io/pypa/manylinux2014_aarch64@sha256:01984696ca71627d9f61991da836e5d542aa21695e8337ab0dc1f27a4559502f
+          - target: aarch64-unknown-linux-gnu
+            name: aarch64-unknown-linux-gnu-sve2
+            cpu: neoverse-v2
+            profile: aarch64-unknown-linux-gnu-sve2.profdata
             os: ubuntu-24.04-arm
             zig: aarch64-linux
             openssl: linux-aarch64/openssl-3.6.5-he6ad1d5_0.conda
@@ -97,6 +207,13 @@ jobs:
             version="$(sed -nE 's/^version = "([^"]+)"$/\1/p' Cargo.toml | head -1)"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Every later step of a Linux row that starts cargo reads this home.
+      - name: Set cargo's home for the archive
+        if: matrix.zig
+        run: |
+          mkdir -p "$LINUX_CARGO_HOME"
+          echo "CARGO_HOME=$LINUX_CARGO_HOME" >> "$GITHUB_ENV"
 
       # zig links the Linux binaries against glibc stubs of GLIBC_FLOOR, so a
       # binary built on a runner with a newer glibc still runs on the floor
@@ -153,20 +270,71 @@ jobs:
         if: matrix.cpu
         run: echo "RUSTFLAGS=-C target-cpu=${{ matrix.cpu }}" >> "$GITHUB_ENV"
 
+      # A trained row reads its profile from the file the job `profiles`
+      # fetched, held to the same checksum again on this runner, and unpacks
+      # it to the path TRAINING_PROFILES_DIR states.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.profile
+        with:
+          name: vep-${{ steps.version.outputs.version }}-training-profiles
+          path: ${{ runner.temp }}/profiles
+
+      - name: Unpack the archive's training profile
+        if: matrix.profile
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          bundle="vep-$VERSION-training-profiles"
+          echo "$TRAINING_PROFILES_SHA256  $RUNNER_TEMP/profiles/$bundle.tar.zst" | sha256sum --check --strict -
+          dir="$TRAINING_PROFILES_DIR/$TRAINING_PROFILES_SHA256"
+          mkdir -p "$dir"
+          tar --zstd -xf "$RUNNER_TEMP/profiles/$bundle.tar.zst" -C "$dir" --strip-components=1 "$bundle/$PROFILE" ||
+            { echo "ERROR: [release] $bundle.tar.zst holds no $bundle/$PROFILE" >&2; exit 1; }
+          [ -s "$dir/$PROFILE" ] ||
+            { echo "ERROR: [release] $bundle/$PROFILE is empty" >&2; exit 1; }
+          echo "TRAINING_PROFILE=$dir/$PROFILE" >> "$GITHUB_ENV"
+
       # `--locked` refuses to resolve dependencies afresh: a release built from a
       # source commit alone is not reproducible, because a fresh resolution can
       # select later patch versions than the ones Cargo.lock records. The
-      # published build pin is the commit, the lockfile and the binary digest
-      # together, and only a `--locked` build honours all three.
+      # published build pin is the commit, the lockfile, the training profiles
+      # and the binary digest together, and only a `--locked` build honours them.
       #
       # Three binaries ship: `vep` (the annotator), `vep-cache-builder` (builds
       # the transcript cache the README tells users to build) and
       # `vep-cache-converter` (validates caches and converts plugin data).
-      - name: Build (zig, glibc floor)
+      #
+      # A profile describes `vep` alone, the binary the training ran, so the
+      # two cache tools build first, without it.
+      - name: Build the cache tools (zig, glibc floor)
         if: matrix.zig
         run: >-
           cargo zigbuild --release --locked --target ${{ matrix.target }}.${{ env.GLIBC_FLOOR }}
-          --bin vep --bin vep-cache-builder --bin vep-cache-converter
+          --bin vep-cache-builder --bin vep-cache-converter
+
+      # `vep` builds by the command and flags of the instrumented build the
+      # training ran (scripts/release/train_profile.sh), with `-Cprofile-use`
+      # in place of its `-Cprofile-generate`. The flag steers the C libraries
+      # as well as the Rust code: the build scripts hand it to the C compiler.
+      # A function the profile lacks, or one whose control flow differs from
+      # the profiled one, means the profile was trained on another source, by
+      # another build command or with other flags: the compiler warns of each
+      # such function of the workspace's own crates (cargo silences the
+      # warnings of every other crate), both kinds are counted, and a count
+      # above 0 fails the row.
+      - name: Build vep with its training profile (zig, glibc floor)
+        if: matrix.zig
+        shell: bash
+        run: |
+          RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$TRAINING_PROFILE -Cllvm-args=-pgo-warn-missing-function" \
+            cargo zigbuild --release --locked --target ${{ matrix.target }}.${{ env.GLIBC_FLOOR }} --bin vep \
+            2>&1 | tee "$RUNNER_TEMP/trained-build.log"
+          missing="$(grep -c 'no profile data available for function' "$RUNNER_TEMP/trained-build.log")" || missing=0
+          changed="$(grep -c 'function control flow change detected' "$RUNNER_TEMP/trained-build.log")" || changed=0
+          echo "functions the profile lacks: $missing; functions whose control flow differs from the profile: $changed"
+          [ "$missing" -eq 0 ] && [ "$changed" -eq 0 ] ||
+            { echo "ERROR: [release] ${{ matrix.profile }} is not a profile of this build: $missing functions missing, $changed changed" >&2; exit 1; }
 
       - name: Build (native)
         if: "!matrix.zig"
@@ -185,15 +353,18 @@ jobs:
           done
           tar -C dist -czf "$name.tar.gz" "$name"
 
-      # Every Linux binary is held to the floor by its ELF version needs, then
-      # run: the three binaries start on the runner, and `vep` annotates the
-      # bundled GRCh37 corpus both on the runner and inside a glibc 2.17
-      # container (manylinux2014, CentOS 7), the two outputs equal, then the
-      # bundled GRCh37 example against the corpus cache, every record getting a
-      # row. The container carries no OpenSSL 3, so vep-cache-builder, which
-      # loads the host's libssl.so.3, is started on the runner alone. Running
-      # the binaries needs a runner whose CPU meets the archive's floor: the
-      # neoverse-v1 row needs SVE, which the arm runners' Neoverse cores have.
+      # Every Linux binary is held to the floor by its ELF version needs. The
+      # binaries are then run where the runner's processor meets the archive's
+      # build (scripts/release/build_start.sh reads the processor's flags; a
+      # `generic` build needs none): the three binaries start on the runner,
+      # and `vep` annotates the bundled GRCh37 corpus both on the runner and
+      # inside a glibc 2.17 container (manylinux2014, CentOS 7), the two
+      # outputs equal, then the bundled GRCh37 example against the corpus
+      # cache, every record getting a row. The container carries no OpenSSL 3,
+      # so vep-cache-builder, which loads the host's libssl.so.3, is started on
+      # the runner alone. On a processor below the build nothing can be run:
+      # each binary is held to its refusal instead, one `ERROR: [` line and
+      # exit status 1, and the row publishes binaries no step here ran.
       - name: Smoke-test the Linux binaries on the glibc floor
         if: matrix.zig
         env:
@@ -201,6 +372,13 @@ jobs:
         run: |
           dir="$PWD/dist/vep-${{ steps.version.outputs.version }}-${{ matrix.name }}"
           python3 scripts/release/check_glibc_floor.py --floor "$GLIBC_FLOOR" "$dir"/vep "$dir"/vep-cache-builder "$dir"/vep-cache-converter
+          meets="$(scripts/release/build_start.sh meets "${{ matrix.name }}")"
+          if [ "$meets" != true ]; then
+            scripts/release/build_start.sh refuses "$dir/vep" --version
+            scripts/release/build_start.sh refuses "$dir/vep-cache-builder" --help
+            scripts/release/build_start.sh refuses "$dir/vep-cache-converter" --help
+            exit 0
+          fi
           "$dir/vep" --version
           "$dir/vep-cache-builder" --help >/dev/null
           "$dir/vep-cache-converter" --help >/dev/null
@@ -303,12 +481,15 @@ jobs:
           git archive --format=tar.gz --prefix="vep-rs-$v/" -o "vep-rs-$v.tar.gz" "$GITHUB_SHA"
           sha256sum "vep-rs-$v.tar.gz" > "vep-rs-$v.tar.gz.sha256"
 
-      # One checksum file over every archive, in the format `sha256sum -c` and
+      # One checksum file over every archive and the training profiles the
+      # Linux rows built with, in the format `sha256sum -c` and
       # `shasum -a 256 -c` read; the paper reports the binaries it measured by
       # md5, and those are different builds, so no md5 is published here.
       - name: Write checksums
         run: |
-          sha256sum -- vep-*.tar.gz > SHA256SUMS
+          profiles="vep-${{ steps.meta.outputs.version }}-training-profiles.tar.zst"
+          echo "$TRAINING_PROFILES_SHA256  $profiles" | sha256sum --check --strict -
+          sha256sum -- vep-*.tar.gz "$profiles" > SHA256SUMS
           cat SHA256SUMS
 
       - name: Attest every file in SHA256SUMS
@@ -338,6 +519,7 @@ jobs:
           name: release-dry-run
           path: |
             vep-*.tar.gz
+            vep-*-training-profiles.tar.zst
             vep-rs-*.tar.gz
             vep-rs-*.tar.gz.sha256
             SHA256SUMS
@@ -345,6 +527,8 @@ jobs:
             release-body.md
 
       # A draft: visible to write-holders only until a maintainer publishes it.
+      # The action finds a draft by its tag name, so the draft that holds the
+      # training profiles is the one this step fills, and no second one is made.
       - name: Create the draft release
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
@@ -355,6 +539,7 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             vep-*.tar.gz
+            vep-*-training-profiles.tar.zst
             vep-rs-*.tar.gz
             vep-rs-*.tar.gz.sha256
             SHA256SUMS

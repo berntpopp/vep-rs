@@ -37,6 +37,7 @@ on:
   pull_request:
     paths:
       - README.md
+      - "**/README.md"
       - CHANGELOG.md
       - CONTRIBUTING.md
       - book.toml

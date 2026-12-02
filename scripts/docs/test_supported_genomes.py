@@ -696,9 +696,8 @@ def test_the_species_page_counts_the_species_the_corpora_give():
     corpora = genomes.read_corpora(ROOT)
     species = {genome for genome, _, _ in corpora if not genomes.is_human(genome)}
     for stated in (SPECIES_PAGE, ROOT / "README.md"):
-        text = stated.read_text(encoding="utf-8")
-        assert f"and on {len(species)} other species" in text, stated
-        assert f"Each of the {len(species)} has a golden corpus of its own" in text, stated
+        assert f"and on {len(species)} other species" in stated.read_text(encoding="utf-8"), stated
+    assert f"Each of the {len(species)} has a golden corpus of its own" in SPECIES_PAGE.read_text(encoding="utf-8")
     assert f"The {len(species)} genomes exercise tables " in SPECIES_PAGE.read_text(encoding="utf-8")
     assert f"The {len(species)} other species with a committed corpus" in PAGE.read_text(encoding="utf-8")
 

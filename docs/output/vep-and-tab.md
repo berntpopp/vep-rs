@@ -10,7 +10,7 @@ One line per (allele, transcript) consequence, plus one intergenic line per alle
 
 ```
 ## ENSEMBL VARIANT EFFECT PREDICTOR v116.3
-## vep-rs 1.0.0
+## vep-rs 1.1.0
 ## Output produced at [TIME]
 ## Using cache in [PATH]/116
 ## Using API version 116, DB version ?

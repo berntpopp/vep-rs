@@ -4,7 +4,8 @@
 # installs and `python3` record the downloads, the install, the build and the
 # ELF check the script asks for and leave three fabricated binaries, the
 # archive argument picks the row whose
-# recipe is followed, the build's clock is the time of the tree's one commit,
+# recipe is followed, the build takes no training profile and says so,
+# the build's clock is the time of the tree's one commit,
 # and each fail-closed gate (archive, existing
 # destination or tools directory, host architecture, a tree with no commit of
 # its own, failed download,
@@ -54,15 +55,20 @@ OPENSSL_SUM=$(sha256sum <"$TMP/sums/openssl" | cut -d' ' -f1)
 {
     printf '%s\n' 'env:' '  RUST_TOOLCHAIN: 1.2.3' '  GLIBC_FLOOR: "2.99"' '  ZIG_VERSION: 0.1.2' \
         "  ZIG_SHA256_X86_64_LINUX: $ZIG_SUM" "  ZIG_SHA256_AARCH64_LINUX: $ZIG_SUM" '  CARGO_ZIGBUILD_VERSION: 4.5.6' \
+        "  TRAINING_PROFILES_SHA256: \"$ZIG_SUM\"" '  TRAINING_PROFILES_DIR: /fabricated/profiles' \
+        '  LINUX_CARGO_HOME: /fabricated/cargo-home' \
         'jobs:' '  build:' '    strategy:' '      matrix:' '        include:'
     while read -r name target cpu zig package; do
-        printf '%s\n' "          - target: $target" "            name: $name" "            cpu: $cpu" "            zig: $zig" \
+        printf '%s\n' "          - target: $target" "            name: $name" "            cpu: $cpu" \
+            "            profile: $name.profdata" "            zig: $zig" \
             "            openssl: $package/openssl-9.9.9-habc_0.conda" "            openssl_sha256: $OPENSSL_SUM"
     done <<'ROWS'
-x86_64-unknown-linux-gnu x86_64-unknown-linux-gnu x86-64-v3 x86_64-linux linux-64
-x86_64-unknown-linux-gnu-v2 x86_64-unknown-linux-gnu x86-64-v2 x86_64-linux linux-64
-aarch64-unknown-linux-gnu aarch64-unknown-linux-gnu neoverse-v1 aarch64-linux linux-aarch64
+x86_64-unknown-linux-gnu-generic x86_64-unknown-linux-gnu x86-64-v2 x86_64-linux linux-64
+x86_64-unknown-linux-gnu-avx2 x86_64-unknown-linux-gnu x86-64-v3 x86_64-linux linux-64
+x86_64-unknown-linux-gnu-avx512 x86_64-unknown-linux-gnu x86-64-v4 x86_64-linux linux-64
 aarch64-unknown-linux-gnu-generic aarch64-unknown-linux-gnu generic aarch64-linux linux-aarch64
+aarch64-unknown-linux-gnu-sve aarch64-unknown-linux-gnu neoverse-v1 aarch64-linux linux-aarch64
+aarch64-unknown-linux-gnu-sve2 aarch64-unknown-linux-gnu neoverse-v2 aarch64-linux linux-aarch64
 ROWS
     printf '%s\n' '          - target: aarch64-apple-darwin' '            name: aarch64-apple-darwin'
 } >"$TREE/.github/workflows/release.yml"
@@ -220,7 +226,7 @@ bash -n "$STAGE" && ok "stage_tree.sh parses" || bad "stage_tree.sh has a syntax
 
 dest="$TMP/ctx-good"
 tools="$TMP/tools-good"
-if run "$dest" "$tools" >/dev/null 2>&1 &&
+if run "$dest" "$tools" >"$TMP/stdout-good" 2>/dev/null &&
     [[ -x "$dest/vep" && -x "$dest/vep-cache-builder" && -x "$dest/vep-cache-converter" &&
         "$(cat "$dest/LICENSE")" == license && "$(cat "$dest/NOTICE")" == notice &&
         "$(cat "$dest/vep-cache-converter")" == "vep-cache-converter aarch64-unknown-linux-gnu" ]]; then
@@ -247,6 +253,11 @@ grep -qxF "zigbuild args=zigbuild --release --locked --target aarch64-unknown-li
     grep -qxF "zigbuild rustflags=-C target-cpu=generic" "$LOG" &&
     ok "the build links against the recipe's glibc floor with the row's target-cpu" ||
     bad "the build: $(grep '^zigbuild ' "$LOG")"
+[[ "$(grep -c '^zigbuild args=' "$LOG")" -eq 1 && "$(grep -c '^curl ' "$LOG")" -eq 2 ]] && ! grep -q 'profile' "$LOG" &&
+    ! grep -v '^ *#' "$HERE/stage_tree.sh" | grep -e 'profile-use' -e 'training-profiles' >/dev/null &&
+    grep -qxF "staged the tree's build for aarch64-unknown-linux-gnu-generic (target-cpu generic, glibc floor 2.99, without the training profile aarch64-unknown-linux-gnu-generic.profdata) in $dest" "$TMP/stdout-good" &&
+    ok "the build takes no training profile: one build, no download beyond zig and OpenSSL, no profile flag, and the run says which profile it leaves out" ||
+    bad "the untrained build: $(grep -E '^(curl|zigbuild args=|zigbuild rustflags=)' "$LOG"; cat "$TMP/stdout-good")"
 grep -qxF "zigbuild self=$tools/cargo/bin/cargo-zigbuild" "$LOG" && ! grep -q '^decoy ' "$LOG" &&
     grep -q "^zigbuild path=$tools/zig:" "$LOG" &&
     grep -qxF "zigbuild openssl=AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_DIR=$tools/openssl " "$LOG" &&
@@ -289,10 +300,12 @@ else
     bad "CARGO_TARGET_DIR was not honoured: $(ls -l "$dest" 2>&1)"
 fi
 
-expect_build "the generic x86_64 archive builds for x86-64-v2" x86_64-unknown-linux-gnu-v2 x86_64-unknown-linux-gnu x86-64-v2
-expect_build "the measured x86_64 archive builds for x86-64-v3" x86_64-unknown-linux-gnu x86_64-unknown-linux-gnu x86-64-v3
+expect_build "the generic x86_64 archive builds for x86-64-v2" x86_64-unknown-linux-gnu-generic x86_64-unknown-linux-gnu x86-64-v2
+expect_build "the avx2 archive builds for x86-64-v3" x86_64-unknown-linux-gnu-avx2 x86_64-unknown-linux-gnu x86-64-v3
+expect_build "the avx512 archive builds for x86-64-v4" x86_64-unknown-linux-gnu-avx512 x86_64-unknown-linux-gnu x86-64-v4
 expect_build "the generic arm64 archive builds for the generic CPU" aarch64-unknown-linux-gnu-generic aarch64-unknown-linux-gnu generic
-expect_build "the measured arm64 archive builds for neoverse-v1" aarch64-unknown-linux-gnu aarch64-unknown-linux-gnu neoverse-v1
+expect_build "the sve archive builds for neoverse-v1" aarch64-unknown-linux-gnu-sve aarch64-unknown-linux-gnu neoverse-v1
+expect_build "the sve2 archive builds for neoverse-v2" aarch64-unknown-linux-gnu-sve2 aarch64-unknown-linux-gnu neoverse-v2
 
 # The tree's own release.yml in the fabricated tree, behind a sha256sum that
 # records the checksum it is handed: `name target cpu zig openssl
@@ -342,9 +355,9 @@ while read -r name triple cpu zig openssl openssl_sha256; do
         grep -qF -- "--version $zigbuild --root " "$LOG" &&
         grep -qF "/conda-forge/$openssl" "$LOG" && grep -qxF "sha256sum $openssl_sha256  $tools/openssl.conda" "$LOG" || wrong+=" $name"
 done <<<"$rows"
-[[ "$count" -eq 4 && -n "$floor" && -z "$wrong" ]] &&
+[[ "$count" -eq 6 && -n "$floor" && -z "$wrong" ]] &&
     ok "every Linux archive builds by its release.yml row: target, cpu, glibc floor, zig, cargo-zigbuild and OpenSSL, each checksum the recorded one" ||
-    bad "$count Linux rows read from release.yml, 4 expected; built otherwise:$wrong"
+    bad "$count Linux rows read from release.yml, 6 expected; built otherwise:$wrong"
 
 archives=$(sed -nE 's/^  ARCHIVES: (.+)$/\1/p' "$DOCKER_YML")
 count=0
@@ -355,11 +368,13 @@ for name in $archives; do
     read -r _ triple _ <<<"$row"
     real "$name" "$triple" "$TMP/tools-docker-$count" || wrong+=" $name"
 done
-[[ "$count" -eq 4 && -z "$wrong" ]] && ok "every archive docker.yml packages is one stage_tree.sh builds" ||
-    bad "$count archives read from docker.yml, 4 expected; not built, or not in release.yml:$wrong"
+[[ "$count" -eq 6 && -z "$wrong" ]] && ok "every archive docker.yml packages is one stage_tree.sh builds" ||
+    bad "$count archives read from docker.yml, 6 expected; not built, or not in release.yml:$wrong"
 
 # The commands of release.yml's install and build steps, which stage_tree.sh
-# repeats with the same variable names.
+# repeats with the same variable names. release.yml builds the cache tools and
+# `vep` in two commands, the second with the profile; stage_tree.sh builds the
+# three in one, with none.
 missing=""
 while IFS= read -r fragment; do
     grep -qF -- "$fragment" "$RELEASE_YML" && grep -qF -- "$fragment" "$HERE/stage_tree.sh" || missing+=" [$fragment]"
@@ -375,7 +390,7 @@ cargo install cargo-zigbuild --locked --version "$CARGO_ZIGBUILD_VERSION"
 | tr 'a-z-' 'A-Z_')_OPENSSL_DIR=
 -C target-cpu=
 zigbuild --release --locked --target
---bin vep --bin vep-cache-builder --bin vep-cache-converter
+--bin vep-cache-builder --bin vep-cache-converter
 SOURCE_DATE_EPOCH=
 log -1 --format=%ct
 check_glibc_floor.py
@@ -385,7 +400,8 @@ FRAGMENTS
     bad "a command release.yml and stage_tree.sh do not share:$missing"
 
 # release.yml's own clock: one unconditional step of the job `build`, ahead
-# of both build steps, writes the commit's time for every later step.
+# of the three build steps (the cache tools, `vep` and the native build),
+# writes the commit's time for every later step.
 verdict=$(awk '
     /^  [a-z][a-z0-9_-]*:$/ { job = $1 }
     job != "build:" { next }
@@ -394,8 +410,8 @@ verdict=$(awk '
     index($0, "echo \"SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)\" >> \"$GITHUB_ENV\"") { clocks++; clock = step }
     /^ +cargo (zig)?build --release --locked --target / { builds++; if (!first) first = step }
     END { print clocks + 0, builds + 0, (clock && first && clock < first && !conditional[clock]) ? "ahead" : "not ahead" }' "$RELEASE_YML")
-if [[ "$verdict" == "1 2 ahead" ]]; then
-    ok "release.yml writes SOURCE_DATE_EPOCH, the commit's time, to GITHUB_ENV in an unconditional step ahead of both build steps"
+if [[ "$verdict" == "1 3 ahead" ]]; then
+    ok "release.yml writes SOURCE_DATE_EPOCH, the commit's time, to GITHUB_ENV in an unconditional step ahead of the three build steps"
 else
     bad "release.yml's build clock (clock steps, build steps, order): $verdict"
 fi
