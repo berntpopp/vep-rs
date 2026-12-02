@@ -2182,7 +2182,10 @@ impl BinaryStoreStream {
             let (file, sha256) = direct.finish().map_err(write_err)?;
             let length = self.direct_bytes;
             let sampled = sampled_digest(&file, length).map_err(unread)?;
-            (length, ContentIdentity::with_sampled(sha256, length, sampled))
+            (
+                length,
+                ContentIdentity::with_sampled(sha256, length, sampled),
+            )
         } else {
             let mut data_offset = BinaryStoreWriter::header_size(&self.column_names);
             for &number in &order {
