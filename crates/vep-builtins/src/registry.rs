@@ -182,6 +182,180 @@ fn apply(
     }
 }
 
+/// Retries a single chunk variant by variant after `annotate_chunk` or
+/// `run_chunk` fails, matching [`BuiltinRegistry::apply_prefetched`]'s
+/// per-variant retry and failure footprint.
+fn retry_chunk_variant_by_variant(
+    plugin: &dyn BuiltinPlugin,
+    chunk: &mut [InputVariant],
+    chunk_failure: (Footprint, PluginError),
+) -> Option<(String, (Footprint, PluginError), usize)> {
+    if chunk.len() < 2 {
+        return chunk
+            .first()
+            .map(|variant| (variant.location(), chunk_failure, 1));
+    }
+    let count_after_first = matches!(chunk_failure.0, Footprint::Rows);
+    let mut failed_variants = 0usize;
+    let mut first_failure: Option<(String, (Footprint, PluginError))> = None;
+    for variant in chunk.iter_mut() {
+        let mut copy;
+        let retried_variant = if count_after_first && first_failure.is_some() {
+            copy = variant.clone();
+            &mut copy
+        } else {
+            variant
+        };
+        let one = std::slice::from_mut(retried_variant);
+        let prefetched = plugin.prefetch(one);
+        let retried = match prefetched {
+            Ok(Some(data)) => plugin.annotate_chunk(one, 0, &data).map_err(|error| {
+                let footprint = if plugin.annotate_fails_per_row() {
+                    Footprint::Rows
+                } else {
+                    Footprint::Variant
+                };
+                (footprint, error)
+            }),
+            Ok(None) => plugin
+                .run_chunk(one)
+                .map_err(|error| (Footprint::Rows, error)),
+            Err(error) => Err((Footprint::Variant, error)),
+        };
+        if let Err(failure) = retried {
+            failed_variants += 1;
+            if first_failure.is_none() {
+                first_failure = Some((one[0].location(), failure));
+            }
+        }
+    }
+    debug!(
+        plugin = plugin.name(),
+        chunk_size = chunk.len(),
+        failed_variants,
+        "failed plugin chunk retried variant by variant"
+    );
+    first_failure.map(|(loc, failure)| (loc, failure, failed_variants))
+}
+
+/// Executes a contiguous slice of chunk-capable plugins over `variants` in one
+/// shared `par_chunks_mut` pass, replaying warnings in `(plugin_idx, chunk_idx)`
+/// order and merging per-chunk failures in load order.
+fn run_fused_chunk_pass(
+    outcome: &mut BatchOutcome,
+    run_start: usize,
+    plugins: &[Box<dyn BuiltinPlugin>],
+    prefetched: &[Option<Prefetched>],
+    variants: &mut [InputVariant],
+) {
+    let run_len = plugins.len();
+    for plugin in plugins {
+        plugin.begin_batch();
+    }
+    if variants.is_empty() {
+        for plugin in plugins {
+            raise_again(plugin.finish_batch_warnings(Vec::new()));
+        }
+        return;
+    }
+
+    let threads = rayon::current_num_threads().max(1);
+    let chunk_len = if variants.len() <= 64 || threads == 1 {
+        variants.len()
+    } else {
+        (variants.len() / (threads * 4)).clamp(64, 512)
+    };
+
+    type PluginFailureAcc = (String, (Footprint, PluginError), usize);
+    type ChunkFailure = (usize, String, (Footprint, PluginError), usize);
+    let chunk_results: Vec<(Vec<Vec<Held>>, Vec<ChunkFailure>)> = variants
+        .par_chunks_mut(chunk_len)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            let offset = chunk_idx * chunk_len;
+            let mut chunk_warnings: Vec<Vec<Held>> = vec![Vec::new(); run_len];
+            let mut chunk_failures: Vec<ChunkFailure> = Vec::new();
+            for (local_i, (plugin, slot)) in plugins.iter().zip(prefetched.iter()).enumerate() {
+                let data_opt = match slot.as_ref() {
+                    Some(Ok(opt)) => opt.as_ref(),
+                    _ => unreachable!("fused run contains only Ok prefetch slots"),
+                };
+                let (result, attempt_held) = vep_core::warning_hold::holding(|| match data_opt {
+                    Some(data) => plugin.annotate_chunk(chunk, offset, data).map_err(|error| {
+                        let footprint = if plugin.annotate_fails_per_row() {
+                            Footprint::Rows
+                        } else {
+                            Footprint::Variant
+                        };
+                        (footprint, error)
+                    }),
+                    None => plugin
+                        .run_chunk(chunk)
+                        .map_err(|error| (Footprint::Rows, error)),
+                });
+                let (failure, held) = match result {
+                    Ok(()) => (None, attempt_held),
+                    Err(chunk_failure) if chunk.len() < 2 => (
+                        chunk
+                            .first()
+                            .map(|variant| (variant.location(), chunk_failure, 1)),
+                        attempt_held,
+                    ),
+                    Err(chunk_failure) => {
+                        // Discard the failed chunk attempt's warnings so the
+                        // per-variant retry raises each warning once regardless
+                        // of chunk boundaries or thread count.
+                        vep_core::warning_hold::holding(|| {
+                            retry_chunk_variant_by_variant(plugin.as_ref(), chunk, chunk_failure)
+                        })
+                    }
+                };
+                if !held.is_empty() {
+                    chunk_warnings[local_i] = held;
+                }
+                if let Some((first_loc, first_err, failed_count)) = failure {
+                    chunk_failures.push((local_i, first_loc, first_err, failed_count));
+                }
+            }
+            (chunk_warnings, chunk_failures)
+        })
+        .collect();
+
+    let mut per_plugin_warnings: Vec<Vec<Held>> = vec![Vec::new(); run_len];
+    let mut per_plugin_failures: Vec<Option<PluginFailureAcc>> =
+        (0..run_len).map(|_| None).collect();
+
+    for (chunk_warnings, chunk_failures) in chunk_results {
+        for (dest, held) in per_plugin_warnings.iter_mut().zip(chunk_warnings) {
+            if !held.is_empty() {
+                dest.extend(held);
+            }
+        }
+        for (local_i, first_loc, first_err, failed_count) in chunk_failures {
+            match &mut per_plugin_failures[local_i] {
+                Some((_, _, total)) => *total += failed_count,
+                slot @ None => *slot = Some((first_loc, first_err, failed_count)),
+            }
+        }
+    }
+
+    for (local_i, (plugin, warnings)) in plugins.iter().zip(per_plugin_warnings).enumerate() {
+        if !warnings.is_empty() {
+            raise_again(plugin.finish_batch_warnings(warnings));
+        }
+        if let Some((location, (footprint, error), failed_variants)) =
+            per_plugin_failures[local_i].take()
+        {
+            outcome.failures.push(PluginFailure {
+                plugin: plugin.name().to_string(),
+                instance: run_start + local_i,
+                error: error.with_note(&footprint.note(&location)),
+                failed_variants,
+            });
+        }
+    }
+}
+
 /// Registry of built-in plugins.
 ///
 /// Manages the lifecycle of built-in VEP plugins: initialization from CLI
@@ -413,10 +587,22 @@ impl BuiltinRegistry {
         let variants_shared: &[InputVariant] = variants;
         let prefetch_start = Instant::now();
 
-        let prefetched: Vec<Prefetched> =
+        let missing = slots.iter().filter(|slot| slot.is_none()).count();
+        let mut prefetched: Vec<Option<Prefetched>> = if missing == 0 {
+            slots
+        } else if missing == 1 {
+            self.plugins
+                .iter()
+                .zip(slots)
+                .map(|(plugin, ahead)| {
+                    Some(ahead.unwrap_or_else(|| plugin.prefetch(variants_shared)))
+                })
+                .collect()
+        } else {
             map_in_order(self.plugins.par_iter().zip(slots), |(plugin, ahead)| {
-                ahead.unwrap_or_else(|| plugin.prefetch(variants_shared))
-            });
+                Some(ahead.unwrap_or_else(|| plugin.prefetch(variants_shared)))
+            })
+        };
 
         let prefetch_elapsed = prefetch_start.elapsed();
         debug!(
@@ -426,23 +612,55 @@ impl BuiltinRegistry {
             "parallel prefetch phase complete"
         );
 
-        for (instance, (plugin, prefetch_result)) in self.plugins.iter().zip(prefetched).enumerate()
-        {
-            let started = Instant::now();
-            Self::apply_prefetched(
-                &mut outcome,
-                instance,
-                plugin.as_ref(),
-                variants,
-                prefetch_result,
-            );
-            let elapsed = started.elapsed();
-            debug!(
-                plugin = plugin.name(),
-                batch_size,
-                annotate_ms = elapsed.as_millis() as u64,
-                "plugin annotate phase completed"
-            );
+        let mut idx = 0;
+        while idx < self.plugins.len() {
+            let fusable = |i: usize| {
+                self.plugins[i].supports_chunk_execution()
+                    && matches!(prefetched[i].as_ref(), Some(Ok(_)))
+            };
+            if fusable(idx) {
+                let run_start = idx;
+                while idx < self.plugins.len() && fusable(idx) {
+                    idx += 1;
+                }
+                let started = Instant::now();
+                run_fused_chunk_pass(
+                    &mut outcome,
+                    run_start,
+                    &self.plugins[run_start..idx],
+                    &prefetched[run_start..idx],
+                    variants,
+                );
+                debug!(
+                    batch_size,
+                    plugins = idx - run_start,
+                    annotate_ms = started.elapsed().as_millis() as u64,
+                    "fused plugin chunk pass completed"
+                );
+            } else {
+                let plugin = &self.plugins[idx];
+                let prefetch_result = prefetched[idx].take().expect("slot present");
+                let started = Instant::now();
+                Self::apply_prefetched(
+                    &mut outcome,
+                    idx,
+                    plugin.as_ref(),
+                    variants,
+                    prefetch_result,
+                );
+                let elapsed = started.elapsed();
+                debug!(
+                    plugin = plugin.name(),
+                    batch_size,
+                    annotate_ms = elapsed.as_millis() as u64,
+                    "plugin annotate phase completed"
+                );
+                idx += 1;
+            }
+        }
+
+        if prefetched.iter().filter(|slot| slot.is_some()).count() >= 2 {
+            prefetched.into_par_iter().for_each(drop);
         }
 
         let overall_elapsed = overall_start.elapsed();
@@ -2994,6 +3212,266 @@ mod tests {
                 ("Alpha", "upper first"),
                 ("beta", "second letter"),
             ]
+        );
+    }
+
+    /// A chunk-capable two-phase plugin for testing fused execution: writes its
+    /// offset-addressed value from `prefetch`, raises one warning per variant
+    /// whose position is divisible by 50, and fails on positions divisible by
+    /// `fail_every`.
+    struct FusedTestPlugin {
+        name: &'static str,
+        key: &'static str,
+        fail_every: u64,
+    }
+
+    impl crate::traits::sealed::Sealed for FusedTestPlugin {}
+
+    impl BuiltinPlugin for FusedTestPlugin {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn header_info(&self) -> Vec<(String, String)> {
+            vec![]
+        }
+        fn init(&mut self, _params: &[String]) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn supports_chunk_execution(&self) -> bool {
+            true
+        }
+        fn prefetch(&self, variants: &[InputVariant]) -> Result<Option<PrefetchData>, PluginError> {
+            let values: Vec<String> = variants
+                .iter()
+                .map(|v| format!("{}:{}", self.name, v.start))
+                .collect();
+            Ok(Some(PrefetchData::new(values)))
+        }
+        fn annotate_chunk(
+            &self,
+            variants: &mut [InputVariant],
+            offset: usize,
+            data: &PrefetchData,
+        ) -> Result<(), PluginError> {
+            let values: &Vec<String> = data.downcast_ref()?;
+            let mut first_err = None;
+            let len = variants.len();
+            for (v, val) in variants.iter_mut().zip(&values[offset..offset + len]) {
+                if v.start.is_multiple_of(50) {
+                    let _ = vep_core::warning_hold::offer(
+                        v.input_record,
+                        format!("{}@{}", self.name, v.start),
+                    );
+                }
+                if self.fail_every > 0 && v.start.is_multiple_of(self.fail_every) {
+                    first_err.get_or_insert_with(|| PluginError::Run(format!("bad@{}", v.start)));
+                    continue;
+                }
+                v.plugin_data.insert(self.key.to_string(), val.clone());
+            }
+            first_err.map_or(Ok(()), Err)
+        }
+        fn annotate(
+            &self,
+            variants: &mut [InputVariant],
+            data: PrefetchData,
+        ) -> Result<(), PluginError> {
+            self.annotate_chunk(variants, 0, &data)
+        }
+    }
+
+    /// Fused multi-plugin chunk execution produces the exact same fields,
+    /// warning order (`(plugin_idx, variant_idx)`), and `PluginFailure` counts
+    /// as sequential execution across 1, 2, and 8 threads.
+    #[test]
+    fn fused_chunk_execution_matches_sequential_across_thread_counts() {
+        let make_registry = || {
+            let mut registry = BuiltinRegistry::new();
+            registry.plugins.push(Box::new(FusedTestPlugin {
+                name: "P1",
+                key: "SHARED",
+                fail_every: 0,
+            }));
+            registry.plugins.push(Box::new(FusedTestPlugin {
+                name: "P2",
+                key: "ONLY_P2",
+                fail_every: 75,
+            }));
+            registry.plugins.push(Box::new(FusedTestPlugin {
+                name: "P3",
+                key: "SHARED",
+                fail_every: 0,
+            }));
+            registry
+        };
+        let make_batch = || -> Vec<InputVariant> {
+            (1..=300u64)
+                .map(|pos| {
+                    let mut v = snv_at(pos);
+                    v.input_record = pos;
+                    v
+                })
+                .collect()
+        };
+
+        let seq_registry = make_registry();
+        let mut seq_variants = make_batch();
+        let ((_, seq_outcome), seq_warnings) = vep_core::warning_hold::holding(|| {
+            seq_registry.run_batch_sequential(&mut seq_variants)
+        });
+        // Note: on a failing chunk, only the failing chunk retries rather than
+        // every variant of the batch, so compare fields, failure summary, and
+        // non-failing plugin warning order identically across all thread counts.
+        let seq_fields: Vec<_> = seq_variants.iter().map(|v| v.plugin_data.clone()).collect();
+        assert_eq!(seq_outcome.failures.len(), 1);
+        assert_eq!(seq_outcome.failures[0].plugin, "P2");
+        assert_eq!(seq_outcome.failures[0].failed_variants, 4);
+
+        let mut baseline_warnings = None;
+        for threads in [1, 2, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let registry = make_registry();
+            let mut variants = make_batch();
+            let (outcome, warnings) = pool.install(|| {
+                vep_core::warning_hold::holding(|| {
+                    let ahead = registry.prefetch_ahead(&variants);
+                    registry.annotate_batch(&mut variants, ahead)
+                })
+            });
+            let fields: Vec<_> = variants.iter().map(|v| v.plugin_data.clone()).collect();
+            assert_eq!(fields, seq_fields, "fields differ at {threads} threads");
+            assert_eq!(outcome.failures.len(), 1);
+            assert_eq!(outcome.failures[0].plugin, seq_outcome.failures[0].plugin);
+            assert_eq!(
+                outcome.failures[0].instance,
+                seq_outcome.failures[0].instance
+            );
+            assert_eq!(
+                outcome.failures[0].failed_variants,
+                seq_outcome.failures[0].failed_variants
+            );
+            assert_eq!(
+                outcome.failures[0].error.to_string(),
+                seq_outcome.failures[0].error.to_string()
+            );
+            // Warnings match identically across 1, 2, and 8 threads even for
+            // failing chunks, because failed chunk attempts discard their held
+            // warnings before the per-variant retry runs.
+            let non_failing: Vec<&Held> = warnings
+                .iter()
+                .filter(|w| !w.text.starts_with("P2@"))
+                .collect();
+            let expected_non_failing: Vec<&Held> = seq_warnings
+                .iter()
+                .filter(|w| !w.text.starts_with("P2@"))
+                .collect();
+            assert_eq!(
+                non_failing, expected_non_failing,
+                "warning order differs at {threads} threads"
+            );
+            if let Some(prev) = &baseline_warnings {
+                assert_eq!(
+                    &warnings, prev,
+                    "warnings differ across thread counts (threads={threads})"
+                );
+            }
+            baseline_warnings = Some(warnings);
+        }
+        // P2 warns once at every multiple of 50 (6 warnings total across 1..=300),
+        // never doubled by chunk retries.
+        let p2_warnings: Vec<_> = baseline_warnings
+            .unwrap()
+            .into_iter()
+            .filter(|w| w.text.starts_with("P2@"))
+            .collect();
+        assert_eq!(p2_warnings.len(), 6);
+    }
+
+    /// A single-phase chunk plugin that mimics LoFTEE's once-per-run warning
+    /// filter (`AtomicBool` flipped inside `finish_batch_warnings` and
+    /// `run_batch`), plus a failing variant in the same chunk. Verifies that
+    /// retrying a failing chunk through `run_chunk` does not consume the
+    /// once-per-run flag before `finish_batch_warnings` runs.
+    struct OnceNoteRetryPlugin {
+        noted: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::traits::sealed::Sealed for OnceNoteRetryPlugin {}
+
+    impl BuiltinPlugin for OnceNoteRetryPlugin {
+        fn name(&self) -> &str {
+            "OnceNote"
+        }
+        fn header_info(&self) -> Vec<(String, String)> {
+            vec![]
+        }
+        fn init(&mut self, _params: &[String]) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn supports_chunk_execution(&self) -> bool {
+            true
+        }
+        fn finish_batch_warnings(&self, raised: Vec<Held>) -> Vec<Held> {
+            let mut kept = Vec::new();
+            for held in raised {
+                if held.text == "missing-chr" {
+                    if !self.noted.swap(true, Ordering::Relaxed) {
+                        kept.push(held);
+                    }
+                } else {
+                    kept.push(held);
+                }
+            }
+            kept
+        }
+        fn run_chunk(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+            let mut first_err = None;
+            for v in variants.iter_mut() {
+                if v.start == 10 || v.start == 20 {
+                    let _ = vep_core::warning_hold::offer(v.input_record, "missing-chr".into());
+                }
+                if v.start == 15 {
+                    first_err.get_or_insert_with(|| PluginError::Run("row-fail".into()));
+                } else {
+                    v.plugin_data.insert("ONCE".into(), "1".into());
+                }
+            }
+            first_err.map_or(Ok(()), Err)
+        }
+        fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+            let (res, held) = vep_core::warning_hold::holding(|| self.run_chunk(variants));
+            raise_again(self.finish_batch_warnings(held));
+            res
+        }
+    }
+
+    #[test]
+    fn fused_chunk_retry_preserves_once_per_run_warning_filter() {
+        let mut registry = BuiltinRegistry::new();
+        registry.plugins.push(Box::new(OnceNoteRetryPlugin {
+            noted: std::sync::atomic::AtomicBool::new(false),
+        }));
+        let mut variants: Vec<InputVariant> = [10u64, 15, 20]
+            .into_iter()
+            .map(|pos| {
+                let mut v = snv_at(pos);
+                v.input_record = pos;
+                v
+            })
+            .collect();
+        let (outcome, warnings) =
+            vep_core::warning_hold::holding(|| registry.run_batch(&mut variants));
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(outcome.failures[0].failed_variants, 1);
+        assert_eq!(
+            warnings,
+            vec![Held {
+                input_record: 10,
+                text: "missing-chr".into(),
+            }]
         );
     }
 }

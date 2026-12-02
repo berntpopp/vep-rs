@@ -141,19 +141,31 @@ impl BuiltinPlugin for Blosum62Plugin {
         parse_none(self.name(), params)
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn run_into(
+        &self,
+        consequence: &TranscriptConsequence,
+        variant: &InputVariant,
+        out: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), PluginError> {
+        if variant.is_structural {
+            return Ok(());
+        }
+        if let Some(score) = consequence.amino_acids.as_deref().and_then(score) {
+            out.push((OUTPUT_FIELD.to_string(), score.to_string(), false));
+        }
+        Ok(())
+    }
+
     fn run(
         &self,
         consequence: &TranscriptConsequence,
         variant: &InputVariant,
     ) -> Result<IndexMap<String, String>, PluginError> {
-        let mut result = IndexMap::new();
-        if variant.is_structural {
-            return Ok(result);
-        }
-        if let Some(score) = consequence.amino_acids.as_deref().and_then(score) {
-            result.insert(OUTPUT_FIELD.to_string(), score.to_string());
-        }
-        Ok(result)
+        crate::traits::run_into_map(self, consequence, variant)
     }
 }
 

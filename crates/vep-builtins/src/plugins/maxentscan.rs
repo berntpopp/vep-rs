@@ -42,7 +42,6 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
-use rayon::prelude::*;
 use vep_core::codon::{reverse_complement, seq_is_dna};
 use vep_core::consequence::{LofteeContext, TranscriptConsequence};
 use vep_core::transcript::{Exon, Intron};
@@ -1140,6 +1139,28 @@ impl BuiltinPlugin for MaxEntScanPlugin {
         self.reference_fasta = fasta;
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn run_chunk(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+        let (Some(tables), Some(fasta)) = (self.tables.as_ref(), self.reference_fasta.as_ref())
+        else {
+            return Ok(());
+        };
+        let mut ncss_cache = NcssCache::new();
+        let mut first_death: Option<Died> = None;
+        for variant in variants.iter_mut() {
+            if let Some(died) = self.annotate_variant(tables, fasta, &mut ncss_cache, variant) {
+                first_death.get_or_insert(died);
+            }
+        }
+        match first_death {
+            Some(died) => Err(PluginError::Run(format!("{NAME}: {died}"))),
+            None => Ok(()),
+        }
+    }
+
     /// `run` (MaxEntScan.pm:221-254) over the batch: one reference window per
     /// variant, the sliding-window fields once per variant and strand, the
     /// nearest-site fields once per transcript and ordinal, the canonical-window
@@ -1148,88 +1169,82 @@ impl BuiltinPlugin for MaxEntScanPlugin {
     /// drops the result of a call that died (OutputFactory.pm:2234-2253); every
     /// other row is written, and the first failure is the batch's.
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
-        let (Some(tables), Some(fasta)) = (self.tables.as_ref(), self.reference_fasta.as_ref())
-        else {
-            return Ok(());
-        };
-        // A variant reads the shared tables and reference alone, so the variants
-        // run side by side, each pool thread with its own NCSS cache: a cached
-        // value depends on its key alone. The first death is the first in
-        // variant order.
-        let deaths: Vec<Option<Died>> = variants
-            .par_iter_mut()
-            .map_init(NcssCache::new, |ncss_cache, variant| {
-                let mut first_death: Option<Died> = None;
-                // The plugin declares `VariationFeature` rows alone (`variant_feature_types`,
-                // BaseVepPlugin.pm:100), so Ensembl VEP never runs it on a structural variant.
-                if variant.is_structural
-                    || !variant
-                        .transcript_consequences
-                        .iter()
-                        .any(|tc| self.annotates_row(tc))
-                {
-                    return None;
-                }
-                let chr_start = variant
-                    .start
-                    .min(variant.end)
-                    .saturating_sub(WINDOW_FLANK)
-                    .max(1);
-                let chr_end = variant.start.max(variant.end) + WINDOW_FLANK;
-                let bases = fasta
-                    .sequence(&variant.chr, chr_start, chr_end)
-                    .or_else(|| {
-                        let length = fasta.sequence_length(&variant.chr)?;
-                        fasta.sequence(&variant.chr, chr_start, chr_end.min(length))
-                    })?;
-                let window = Window {
-                    chr_start: chr_start as i64,
-                    bases,
-                };
-                let feature_seqs = [
-                    Self::feature_seq(variant, 1),
-                    Self::feature_seq(variant, -1),
-                ];
-                let mut swa_cache: [Option<Result<Fields, Died>>; 2] = [None, None];
-                for tc_idx in 0..variant.transcript_consequences.len() {
-                    let tc = &variant.transcript_consequences[tc_idx];
-                    if !self.annotates_row(tc) {
-                        continue;
-                    }
-                    let Some(ctx) = tc.loftee_ctx.as_deref() else {
-                        continue;
-                    };
-                    let side = usize::from(ctx.strand < 0);
-                    let row = Row {
-                        tables,
-                        fasta,
-                        window: &window,
-                        variant,
-                        strand: ctx.strand,
-                        feature_seq: &feature_seqs[side],
-                        verbose: self.verbose,
-                    };
-                    let fields =
-                        match self.row_fields(&row, tc, ctx, &mut swa_cache[side], ncss_cache) {
-                            Ok(fields) => fields,
-                            Err(died) => {
-                                first_death.get_or_insert(died);
-                                continue;
-                            }
-                        };
-                    let row = &mut variant.transcript_consequences[tc_idx];
-                    row.plugin_data.reserve(fields.len());
-                    for (key, value) in fields {
-                        row.set_plugin_value(key.to_string(), value, false);
-                    }
-                }
-                first_death
-            })
-            .collect();
-        match deaths.into_iter().flatten().next() {
-            Some(died) => Err(PluginError::Run(format!("{NAME}: {died}"))),
-            None => Ok(()),
+        crate::traits::run_chunk_in_parallel(self, variants)
+    }
+}
+
+impl MaxEntScanPlugin {
+    fn annotate_variant(
+        &self,
+        tables: &Tables,
+        fasta: &vep_fasta::IndexedFasta,
+        ncss_cache: &mut NcssCache,
+        variant: &mut InputVariant,
+    ) -> Option<Died> {
+        let mut first_death: Option<Died> = None;
+        // The plugin declares `VariationFeature` rows alone (`variant_feature_types`,
+        // BaseVepPlugin.pm:100), so Ensembl VEP never runs it on a structural variant.
+        if variant.is_structural
+            || !variant
+                .transcript_consequences
+                .iter()
+                .any(|tc| self.annotates_row(tc))
+        {
+            return None;
         }
+        let chr_start = variant
+            .start
+            .min(variant.end)
+            .saturating_sub(WINDOW_FLANK)
+            .max(1);
+        let chr_end = variant.start.max(variant.end) + WINDOW_FLANK;
+        let bases = fasta
+            .sequence(&variant.chr, chr_start, chr_end)
+            .or_else(|| {
+                let length = fasta.sequence_length(&variant.chr)?;
+                fasta.sequence(&variant.chr, chr_start, chr_end.min(length))
+            })?;
+        let window = Window {
+            chr_start: chr_start as i64,
+            bases,
+        };
+        let feature_seqs = [
+            Self::feature_seq(variant, 1),
+            Self::feature_seq(variant, -1),
+        ];
+        let mut swa_cache: [Option<Result<Fields, Died>>; 2] = [None, None];
+        for tc_idx in 0..variant.transcript_consequences.len() {
+            let tc = &variant.transcript_consequences[tc_idx];
+            if !self.annotates_row(tc) {
+                continue;
+            }
+            let Some(ctx) = tc.loftee_context() else {
+                continue;
+            };
+            let side = usize::from(ctx.strand < 0);
+            let row = Row {
+                tables,
+                fasta,
+                window: &window,
+                variant,
+                strand: ctx.strand,
+                feature_seq: &feature_seqs[side],
+                verbose: self.verbose,
+            };
+            let fields = match self.row_fields(&row, tc, ctx, &mut swa_cache[side], ncss_cache) {
+                Ok(fields) => fields,
+                Err(died) => {
+                    first_death.get_or_insert(died);
+                    continue;
+                }
+            };
+            let row = &mut variant.transcript_consequences[tc_idx];
+            row.plugin_data.reserve(fields.len());
+            for (key, value) in fields {
+                row.set_plugin_value(key.to_string(), value, false);
+            }
+        }
+        first_death
     }
 }
 

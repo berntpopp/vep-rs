@@ -22,7 +22,6 @@
 use std::borrow::Cow;
 
 use indexmap::IndexMap;
-use rayon::prelude::*;
 use tracing::{debug, warn};
 
 use crate::annotation_store::{check_table_or_store, open_best_store_with, AnnotationStore};
@@ -719,45 +718,45 @@ impl BuiltinPlugin for CaddPlugin {
         Ok(Some(PrefetchData::new(batch_results)))
     }
 
-    /// Scores each variant from the first matching row of its region
-    /// (`first_match`). A variant whose rows hold, before that row, one whose
-    /// alternate allele is undefined is the variant Ensembl VEP's `run` dies on
-    /// (CADD.pm:237-253, Sequence.pm:968).
-    fn annotate(
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
         &self,
         variants: &mut [InputVariant],
-        data: PrefetchData,
+        _offset: usize,
+        data: &PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch_results: Vec<BatchQueryResult> = data.downcast()?;
-
-        // A variant reads the batch's records alone, so the variants run side
-        // by side; its warning and the first failure keep their input order.
-        map_in_order(variants.par_iter_mut(), |variant| {
+        let batch_results: &Vec<BatchQueryResult> = data.downcast_ref()?;
+        if batch_results.iter().all(BatchQueryResult::is_empty) {
+            return Ok(());
+        }
+        let mut records: Vec<Vec<&TabixRecord>> = vec![Vec::new(); batch_results.len()];
+        let mut first_error = None;
+        for variant in variants.iter_mut() {
             let Some(side) = self.variant_side(variant) else {
-                return Ok(());
+                continue;
             };
             let (start, end) = side.region(variant);
-            let records: Vec<Vec<&TabixRecord>> = batch_results
-                .iter()
-                .map(|batch| batch.lookup(table_contig(variant, self.assembly), start, end))
-                .collect();
-            // The cap counts every row the files answered for the region, as
-            // the plugin counts its fetched rows (CADD.pm:230).
-            let answered: usize = records.iter().map(Vec::len).sum();
+            let contig = table_contig(variant, self.assembly);
+            let mut answered = 0usize;
+            for (slot, batch) in records.iter_mut().zip(batch_results.iter()) {
+                slot.clear();
+                slot.extend(batch.lookup_iter(contig, start, end));
+                answered += slot.len();
+            }
+            if answered == 0 {
+                continue;
+            }
             if answered > RECORD_CAP && !self.force_annotate {
                 warn!(
                     input_record = variant.input_record,
                     "{}",
                     record_cap_warning(&variant.original_chr, side.position, variant.end, answered)
                 );
-                return Ok(());
+                continue;
             }
-            // The first row of the first file that matches writes the fields its
-            // file carries (CADD.pm:237-253, 270-275): every column of the
-            // header is a key of the row's hash (:263), so a cell the row lacks
-            // is the undefined value, the empty value here, and an empty cell
-            // before a filled one the empty string, named in the record's
-            // `plugin_empty_strings`.
             let forms = side.alleles().trimmed_forms(side.case);
             match first_match(&self.sources, &records, &forms, side.case) {
                 Ok(Some((source, record))) => {
@@ -778,13 +777,24 @@ impl BuiltinPlugin for CaddPlugin {
                     }
                 }
                 Ok(None) => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
-            Ok(())
-        })
-        .into_iter()
-        .find(Result::is_err)
-        .unwrap_or(Ok(()))
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Scores each variant from the first matching row of its region
+    /// (`first_match`). A variant whose rows hold, before that row, one whose
+    /// alternate allele is undefined is the variant Ensembl VEP's `run` dies on
+    /// (CADD.pm:237-253, Sequence.pm:968).
+    fn annotate(
+        &self,
+        variants: &mut [InputVariant],
+        data: PrefetchData,
+    ) -> Result<(), PluginError> {
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {

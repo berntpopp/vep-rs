@@ -190,23 +190,35 @@ impl BuiltinPlugin for NearestExonJbPlugin {
         };
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn run_into(
+        &self,
+        consequence: &TranscriptConsequence,
+        variant: &InputVariant,
+        out: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), PluginError> {
+        if variant.is_structural {
+            return Ok(());
+        }
+        let Some(ctx) = consequence.loftee_context() else {
+            return Ok(());
+        };
+        let items = self.items(ctx, consequence, variant);
+        if !items.is_empty() {
+            out.push((OUTPUT_FIELD.to_string(), items, false));
+        }
+        Ok(())
+    }
+
     fn run(
         &self,
         consequence: &TranscriptConsequence,
         variant: &InputVariant,
     ) -> Result<IndexMap<String, String>, PluginError> {
-        let mut result = IndexMap::new();
-        if variant.is_structural {
-            return Ok(result);
-        }
-        let Some(ctx) = consequence.loftee_ctx.as_deref() else {
-            return Ok(result);
-        };
-        let items = self.items(ctx, consequence, variant);
-        if !items.is_empty() {
-            result.insert(OUTPUT_FIELD.to_string(), items);
-        }
-        Ok(result)
+        crate::traits::run_into_map(self, consequence, variant)
     }
 }
 
@@ -248,7 +260,7 @@ impl NearestExonJbPlugin {
             Some(distance) if (distance as f64) < self.max_range => Some(distance),
             _ => self.at_range,
         };
-        let ids = consequence.exon_ids.as_deref().unwrap_or(&[]);
+        let ids = consequence.exon_ids_slice();
         let mut items = String::new();
         for junction in junctions
             .iter()

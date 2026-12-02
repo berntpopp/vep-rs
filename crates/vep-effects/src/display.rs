@@ -79,7 +79,7 @@ impl Segment {
 /// order. Exon intervals are disjoint, so sorted by start they are sorted by
 /// end too and the overlapping pairs are one contiguous run of the prebuilt
 /// index; without a valid index the pairs are sorted and filtered here.
-fn for_each_overlapping_pair<'a>(
+pub(crate) fn for_each_overlapping_pair<'a>(
     ecm: &'a ExonCoordMapper,
     start: i64,
     end: i64,

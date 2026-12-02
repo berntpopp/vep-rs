@@ -19,6 +19,9 @@
 //! - `compute_peptide_alleles`: full CDS translation with trimmed peptide comparison
 //! - `compute_codon_window_peptide_alleles`: Ensembl VEP-style local codon-window translation
 
+use std::cell::OnceCell;
+
+use smallvec::SmallVec;
 use vep_core::codon::{
     is_start_codon, is_ter_codon, seq_is_dna, translate_codon, translate_codon_with_table,
 };
@@ -1338,6 +1341,122 @@ pub(crate) fn frameshift_stop_gained_full_cds(
     alt_local[..scan_limit].contains(&b'*')
 }
 
+/// Codon-change summary for consequence classification, without allocating
+/// display codon strings that `consequences` does not read.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CodonChangeSummary {
+    pub ref_amino_acid: u8,
+    pub alt_amino_acid: u8,
+    pub is_frameshift: bool,
+}
+
+struct SnvCodonRaw {
+    ref_codon: [u8; 3],
+    alt_codon: [u8; 3],
+    pos_in_codon: usize,
+    codon_number: u64,
+    ref_amino_acid: u8,
+    alt_amino_acid: u8,
+}
+
+/// Stack-only SNV codon evaluation shared by [`get_codon_change_summary`] and
+/// [`get_codon_change`].
+fn snv_codon_raw(
+    variant: &InputVariant,
+    transcript: &Transcript,
+    cds_pos: u64,
+) -> Option<SnvCodonRaw> {
+    let vefc = transcript.vefc.as_ref()?;
+    let seq_bytes = vefc.translateable_seq.as_ref()?.as_bytes();
+    if cds_pos == 0 {
+        return None;
+    }
+    let cds_idx = (cds_pos - 1) as usize;
+    let codon_number = (cds_idx / 3 + 1) as u64;
+    let pos_in_codon = cds_idx % 3;
+    let codon_start = cds_idx - pos_in_codon;
+    if codon_start + 3 > seq_bytes.len() {
+        return None;
+    }
+
+    let ref_codon = [
+        seq_bytes[codon_start],
+        seq_bytes[codon_start + 1],
+        seq_bytes[codon_start + 2],
+    ];
+    let mut alt_codon = ref_codon;
+    let alt_base = variant.alt_allele()[0];
+    let effective_alt = if variant.strand != transcript.strand {
+        vep_core::codon::complement_base(alt_base)
+    } else {
+        alt_base
+    };
+    alt_codon[pos_in_codon] = effective_alt.to_ascii_uppercase();
+
+    let table = codon_table_for(transcript);
+    let mut ref_amino_acid = translate_codon_with_table(&ref_codon, table);
+    let mut alt_amino_acid = translate_codon_with_table(&alt_codon, table);
+
+    if !vefc.seq_edits.is_empty() {
+        let mut ref_aa = vec![ref_amino_acid];
+        let pos = codon_number as i64;
+        if apply_seq_edits(&mut ref_aa, &vefc.seq_edits, pos, pos) {
+            ref_amino_acid = ref_aa[0];
+        }
+    } else if let Some(pep_seq) = vefc.peptide.as_deref() {
+        let mut ref_aa = [ref_amino_acid];
+        overlay_seq_edits(
+            &mut ref_aa,
+            pep_seq.as_bytes(),
+            codon_number as i64,
+            seq_bytes.len(),
+        );
+        ref_amino_acid = ref_aa[0];
+    }
+    // The reference row of `--process_ref_homs` reads the edited peptide for its
+    // allele as well (TranscriptVariationAllele.pm:716, 742-770).
+    if variant.reference_allele_row {
+        alt_amino_acid = ref_amino_acid;
+    }
+    Some(SnvCodonRaw {
+        ref_codon,
+        alt_codon,
+        pos_in_codon,
+        codon_number,
+        ref_amino_acid,
+        alt_amino_acid,
+    })
+}
+
+/// [`get_codon_change`] returning only amino acids and frameshift status,
+/// avoiding heap allocations on the coding SNV hot path.
+pub(crate) fn get_codon_change_summary(
+    variant: &InputVariant,
+    transcript: &Transcript,
+    cds_pos: u64,
+) -> Option<CodonChangeSummary> {
+    let ref_allele = &variant.ref_allele;
+    let alt_allele = variant.alt_allele();
+    let ref_is_dash = ref_allele == b"-" || ref_allele.is_empty();
+    let alt_is_dash = alt_allele == b"-" || alt_allele.is_empty();
+
+    if ref_is_dash || alt_is_dash || ref_allele.len() != 1 || alt_allele.len() != 1 {
+        let cc = get_codon_change(variant, transcript, cds_pos)?;
+        return Some(CodonChangeSummary {
+            ref_amino_acid: cc.ref_amino_acid,
+            alt_amino_acid: cc.alt_amino_acid,
+            is_frameshift: cc.is_frameshift,
+        });
+    }
+
+    let raw = snv_codon_raw(variant, transcript, cds_pos)?;
+    Some(CodonChangeSummary {
+        ref_amino_acid: raw.ref_amino_acid,
+        alt_amino_acid: raw.alt_amino_acid,
+        is_frameshift: false,
+    })
+}
+
 /// Get the codon change for a coding variant.
 ///
 /// For SNVs, extracts the affected codon from the translateable sequence,
@@ -1370,35 +1489,15 @@ pub fn get_codon_change(
         return get_indel_codon_change(variant, seq_bytes, cds_pos, transcript.strand);
     }
 
-    let mut cc = get_snv_codon_change(
-        variant,
-        seq_bytes,
-        cds_pos,
-        transcript.strand,
-        codon_table_for(transcript),
-    )?;
-    if !vefc.seq_edits.is_empty() {
-        let mut ref_aa = vec![cc.ref_amino_acid];
-        let pos = cc.codon_number as i64;
-        if apply_seq_edits(&mut ref_aa, &vefc.seq_edits, pos, pos) {
-            cc.ref_amino_acid = ref_aa[0];
-        }
-    } else if let Some(pep_seq) = vefc.peptide.as_deref() {
-        let mut ref_aa = [cc.ref_amino_acid];
-        overlay_seq_edits(
-            &mut ref_aa,
-            pep_seq.as_bytes(),
-            cc.codon_number as i64,
-            seq_bytes.len(),
-        );
-        cc.ref_amino_acid = ref_aa[0];
-    }
-    // The reference row of `--process_ref_homs` reads the edited peptide for its
-    // allele as well (TranscriptVariationAllele.pm:716, 742-770).
-    if variant.reference_allele_row {
-        cc.alt_amino_acid = cc.ref_amino_acid;
-    }
-    Some(cc)
+    let raw = snv_codon_raw(variant, transcript, cds_pos)?;
+    Some(CodonChange {
+        ref_codon: format_codon_display(&raw.ref_codon, raw.pos_in_codon),
+        alt_codon: format_codon_display(&raw.alt_codon, raw.pos_in_codon),
+        ref_amino_acid: raw.ref_amino_acid,
+        alt_amino_acid: raw.alt_amino_acid,
+        codon_number: raw.codon_number,
+        is_frameshift: false,
+    })
 }
 
 /// NCBI translation table for a transcript, defaulting to 1 as Ensembl VEP does.
@@ -1412,56 +1511,6 @@ pub(crate) fn codon_table_for(transcript: &Transcript) -> u8 {
         .vefc
         .as_ref()
         .map_or(1, |v| if v.codon_table == 0 { 1 } else { v.codon_table })
-}
-
-fn get_snv_codon_change(
-    variant: &InputVariant,
-    seq_bytes: &[u8],
-    cds_pos: u64,
-    transcript_strand: vep_core::coordinate::Strand,
-    codon_table: u8,
-) -> Option<CodonChange> {
-    if cds_pos == 0 {
-        return None;
-    }
-
-    let cds_idx = (cds_pos - 1) as usize; // 0-based index into CDS
-    let codon_number = cds_idx / 3 + 1; // 1-based codon number
-    let pos_in_codon = cds_idx % 3; // 0, 1, or 2
-    let codon_start = cds_idx - pos_in_codon;
-
-    if codon_start + 3 > seq_bytes.len() {
-        return None;
-    }
-
-    let ref_codon_bytes = &seq_bytes[codon_start..codon_start + 3];
-    let mut alt_codon_bytes = ref_codon_bytes.to_vec();
-
-    // The one base as `feature_seq` reads it, complemented in place rather than
-    // through a one-byte allocation on this hottest coding path.
-    let alt_base = variant.alt_allele()[0];
-    let effective_alt = if variant.strand != transcript_strand {
-        vep_core::codon::complement_base(alt_base)
-    } else {
-        alt_base
-    };
-
-    alt_codon_bytes[pos_in_codon] = effective_alt.to_ascii_uppercase();
-
-    let ref_aa = translate_codon_with_table(ref_codon_bytes, codon_table);
-    let alt_aa = translate_codon_with_table(&alt_codon_bytes, codon_table);
-
-    let ref_display = format_codon_display(ref_codon_bytes, pos_in_codon);
-    let alt_display = format_codon_display(&alt_codon_bytes, pos_in_codon);
-
-    Some(CodonChange {
-        ref_codon: ref_display,
-        alt_codon: alt_display,
-        ref_amino_acid: ref_aa,
-        alt_amino_acid: alt_aa,
-        codon_number: codon_number as u64,
-        is_frameshift: false,
-    })
 }
 
 /// Compute codon change for a multi-nucleotide variant (MNV).
@@ -1739,6 +1788,8 @@ pub(crate) enum PerlMapSeg {
 ///
 /// `None` is Perl's `undef`: the first (or last) mapped segment was a gap.
 /// `cds_start > cds_end` (and `tl_start > tl_end`) is Ensembl VEP's insertion shape.
+type PerlMapSegs = SmallVec<[PerlMapSeg; 4]>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PerlSpan {
     pub cdna_start: Option<i64>,
@@ -1747,30 +1798,16 @@ pub(crate) struct PerlSpan {
     pub cds_end: Option<i64>,
     pub tl_start: Option<i64>,
     pub tl_end: Option<i64>,
-    pub cds_coords: Vec<PerlMapSeg>,
-}
-
-fn genomic_order(ecm: &ExonCoordMapper) -> Vec<usize> {
-    if ecm.by_genomic_start().len() == ecm.pairs.len() {
-        ecm.by_genomic_start().iter().map(|&i| i as usize).collect()
-    } else {
-        let mut idx: Vec<usize> = (0..ecm.pairs.len()).collect();
-        idx.sort_by_key(|&i| ecm.pairs[i].to_start);
-        idx
-    }
+    pub cds_coords: PerlMapSegs,
 }
 
 /// `Bio::EnsEMBL::Mapper::map_coordinates` (genomic -> cDNA) for a non-insertion span.
-fn perl_map_span(ecm: &ExonCoordMapper, start: i64, end: i64, strand: i8) -> Vec<PerlMapSeg> {
-    let mut out = Vec::new();
+fn perl_map_span(ecm: &ExonCoordMapper, start: i64, end: i64, strand: i8) -> PerlMapSegs {
+    let mut out = PerlMapSegs::new();
     let mut cur = start;
     let mut last_to_end: Option<i64> = None;
-    for i in genomic_order(ecm) {
-        let p = &ecm.pairs[i];
+    crate::display::for_each_overlapping_pair(ecm, start, end, |p| {
         let (ts, te) = (p.to_start as i64, p.to_end as i64);
-        if te < start || ts > end {
-            continue;
-        }
         if cur < ts {
             out.push(PerlMapSeg::Gap {
                 start: cur,
@@ -1802,7 +1839,7 @@ fn perl_map_span(ecm: &ExonCoordMapper, start: i64, end: i64, strand: i8) -> Vec
         });
         last_to_end = Some(te);
         cur = te + 1;
-    }
+    });
     match last_to_end {
         None => out.push(PerlMapSeg::Gap { start, end }),
         Some(te) if te < end => out.push(PerlMapSeg::Gap { start: te + 1, end }),
@@ -1817,7 +1854,7 @@ fn perl_map_span(ecm: &ExonCoordMapper, start: i64, end: i64, strand: i8) -> Vec
 /// `Bio::EnsEMBL::Mapper::map_insert`: an insertion (`start == end + 1`) is mapped
 /// as the 2 bp region around it, then placed after the exon base 5' of it or
 /// before the exon base 3' of it, whichever flank is exonic.
-fn perl_map_insert(ecm: &ExonCoordMapper, start: i64, end: i64, strand: i8) -> Vec<PerlMapSeg> {
+fn perl_map_insert(ecm: &ExonCoordMapper, start: i64, end: i64, strand: i8) -> PerlMapSegs {
     let (start, end) = (end, start);
     let mut coords = perl_map_span(ecm, start, end, strand);
     if coords.len() == 1 {
@@ -1827,14 +1864,14 @@ fn perl_map_insert(ecm: &ExonCoordMapper, start: i64, end: i64, strand: i8) -> V
         return coords;
     }
     if coords.len() != 2 {
-        return Vec::new();
+        return PerlMapSegs::new();
     }
     let (c1, c2) = if strand == -1 {
         (coords[1], coords[0])
     } else {
         (coords[0], coords[1])
     };
-    let mut out = Vec::new();
+    let mut out = PerlMapSegs::new();
     if let PerlMapSeg::Coord { start: s, end: e } = c1 {
         out.push(if strand == -1 {
             PerlMapSeg::Coord {
@@ -1869,7 +1906,7 @@ fn perl_map_insert(ecm: &ExonCoordMapper, start: i64, end: i64, strand: i8) -> V
     out
 }
 
-fn perl_genomic2cdna(ecm: &ExonCoordMapper, start: i64, end: i64, strand: i8) -> Vec<PerlMapSeg> {
+fn perl_genomic2cdna(ecm: &ExonCoordMapper, start: i64, end: i64, strand: i8) -> PerlMapSegs {
     if start == end + 1 {
         perl_map_insert(ecm, start, end, strand)
     } else {
@@ -1890,7 +1927,7 @@ pub(crate) fn genome_is_reference(transcript: &Transcript) -> bool {
 /// of it, when the mapper numbers the two bases more than one apart. The
 /// halves then span the bases the model holds between them, bases a model
 /// the genome is the reference of ([`genome_is_reference`]) does not have.
-fn insertion_point_on_the_genome(cdna: &mut Vec<PerlMapSeg>) {
+fn insertion_point_on_the_genome(cdna: &mut PerlMapSegs) {
     let spans_model_bases = matches!(
         cdna.as_slice(),
         [PerlMapSeg::Coord { start, .. }, PerlMapSeg::Coord { end, .. }] if start <= end
@@ -1902,8 +1939,8 @@ fn insertion_point_on_the_genome(cdna: &mut Vec<PerlMapSeg>) {
 
 /// `TranscriptMapper::genomic2cds`: cDNA segments clipped to the coding region, a
 /// UTR overhang becoming a gap on that side.
-fn perl_genomic2cds(cdna: &[PerlMapSeg], cstart: i64, cend: i64) -> Vec<PerlMapSeg> {
-    let mut out = Vec::new();
+fn perl_genomic2cds(cdna: &[PerlMapSeg], cstart: i64, cend: i64) -> PerlMapSegs {
+    let mut out = PerlMapSegs::new();
     for seg in cdna {
         match *seg {
             PerlMapSeg::Gap { .. } => out.push(*seg),
@@ -2780,8 +2817,8 @@ struct PerlCodingEval<'a> {
     cds: &'a [u8],
     pep_seq: Cow<'a, [u8]>,
     seq_edits: &'a [SeqEdit],
-    utr5: Option<Vec<u8>>,
-    utr3: Option<Vec<u8>>,
+    utr5: OnceCell<Option<Cow<'a, [u8]>>>,
+    utr3: OnceCell<Option<Cow<'a, [u8]>>>,
     table: u8,
     span: PerlSpan,
     /// The transcript's strand, the direction an inserted allele's length
@@ -2875,6 +2912,56 @@ impl<'a> PerlCodingEval<'a> {
         a
     }
 
+    /// Lazily resolves the 5' UTR, borrowing the cached string without copying
+    /// when present and falling back to FASTA or `N` placeholders otherwise.
+    fn utr5(&self) -> Option<&[u8]> {
+        self.utr5
+            .get_or_init(|| {
+                let vefc = self.transcript.vefc.as_ref();
+                if let Some(cached) = vefc.and_then(|v| v.five_prime_utr.as_deref()) {
+                    if !cached.is_empty() {
+                        return Some(Cow::Borrowed(cached.as_bytes()));
+                    }
+                }
+                compute_five_prime_utr_sequence(self.transcript, self.fasta)
+                    .or_else(|| {
+                        (self.cdna_coding_start > 1)
+                            .then(|| vec![b'N'; (self.cdna_coding_start - 1) as usize])
+                    })
+                    .map(Cow::Owned)
+            })
+            .as_deref()
+    }
+
+    /// Lazily resolves the 3' UTR, borrowing the cached string without copying
+    /// when present and falling back to FASTA or `N` placeholders otherwise.
+    fn utr3(&self) -> Option<&[u8]> {
+        self.utr3
+            .get_or_init(|| {
+                let vefc = self.transcript.vefc.as_ref();
+                if let Some(cached) = vefc.and_then(|v| v.three_prime_utr.as_deref()) {
+                    if !cached.is_empty() {
+                        return Some(Cow::Borrowed(cached.as_bytes()));
+                    }
+                }
+                compute_three_prime_utr_sequence(self.transcript, self.fasta)
+                    .or_else(|| {
+                        let mapper = vefc.and_then(|v| v.mapper.as_ref())?;
+                        let cdna_len = mapper
+                            .exon_coord_mapper
+                            .pairs
+                            .iter()
+                            .map(|p| p.from_end)
+                            .max()
+                            .unwrap_or(0) as i64;
+                        (cdna_len > self.cdna_coding_end)
+                            .then(|| vec![b'N'; (cdna_len - self.cdna_coding_end) as usize])
+                    })
+                    .map(Cow::Owned)
+            })
+            .as_deref()
+    }
+
     /// `_get_alternate_cds` for the alt allele: upstream + allele + downstream,
     /// the incomplete-codon trim (a no-op past 2 bp: `return $seq if
     /// $full_length = $keep_length` assigns), then the 3' UTR.
@@ -2884,16 +2971,16 @@ impl<'a> PerlCodingEval<'a> {
         let up_end = ((cds_start - 1).max(0) as usize).min(self.cds.len());
         let down_start = (cds_end.max(0) as usize).min(self.cds.len());
         let a = self.alt_allele_on_transcript();
-        let mut alt = Vec::with_capacity(
-            self.cds.len() + a.len() + self.utr3.as_ref().map_or(0, Vec::len) + 8,
-        );
+        let utr3 = self.utr3();
+        let mut alt =
+            Vec::with_capacity(self.cds.len() + a.len() + utr3.map_or(0, <[u8]>::len) + 8);
         alt.extend_from_slice(&self.cds[..up_end]);
         alt.extend_from_slice(&a);
         alt.extend_from_slice(&self.cds[down_start..]);
         if alt.len() < 3 {
             alt.clear();
         }
-        if let Some(utr) = self.utr3.as_ref() {
+        if let Some(utr) = utr3 {
             alt.extend_from_slice(utr);
         }
         Some(alt)
@@ -2950,19 +3037,24 @@ impl<'a> PerlCodingEval<'a> {
             let p0 = &self.cds[..up_end];
             let p1 = a.as_slice();
             let p2 = &self.cds[down_start..];
-            let utr = self.utr3.as_deref().unwrap_or(&[]);
             let body_len = p0.len() + p1.len() + p2.len();
+            let req_start = codon_cds_start - 1;
+            let req_len = codon_len + (allele_len - vf_nt_len);
+            let needs_utr3 = body_len < 3
+                || req_start < 0
+                || req_len < 0
+                || req_start.saturating_add(req_len) > body_len as i64;
+            let utr = if needs_utr3 {
+                self.utr3().unwrap_or(&[])
+            } else {
+                &[]
+            };
             let (pieces, total_len): ([&[u8]; 4], usize) = if body_len < 3 {
                 ([utr, &[], &[], &[]], utr.len())
             } else {
                 ([p0, p1, p2, utr], body_len + utr.len())
             };
-            perl_substr_pieces(
-                &pieces,
-                total_len,
-                codon_cds_start - 1,
-                codon_len + (allele_len - vf_nt_len),
-            )
+            perl_substr_pieces(&pieces, total_len, req_start, req_len)
         };
         let value = match codon {
             Some(c) if !c.is_empty() => c,
@@ -3604,7 +3696,7 @@ impl<'a> PerlCodingEval<'a> {
             return EditedStopCodon::NotMade;
         };
         let mut s = self.cds.to_vec();
-        if let Some(utr) = self.utr3.as_ref() {
+        if let Some(utr) = self.utr3() {
             s.extend_from_slice(utr);
         }
         let fs = self.feature_seq_bases();
@@ -3717,7 +3809,7 @@ impl<'a> PerlCodingEval<'a> {
         // bases past its exons without an `_rna_edit`. A span that starts
         // inside the codon there holds it from that base on.
         let poly_a_tail_follows = on_the_genome.len() < 3
-            && self.utr3.as_deref().is_some_and(|tail| !tail.is_empty())
+            && self.utr3().is_some_and(|tail| !tail.is_empty())
             && !self
                 .transcript
                 .attributes
@@ -3734,13 +3826,13 @@ impl<'a> PerlCodingEval<'a> {
         // the filler a start phase puts before it, and the 3' UTR.
         let filler =
             usize::try_from(self.cds.len() as i64 - (coding_end - coding_start + 1)).ok()?;
-        let utr5 = self.utr5.as_deref().unwrap_or_default();
+        let utr5 = self.utr5().unwrap_or_default();
         if utr5.len() as i64 != coding_start - 1 {
             return None;
         }
         let mut cdna_seq = utr5.to_vec();
         cdna_seq.extend_from_slice(&self.cds[filler..]);
-        cdna_seq.extend_from_slice(self.utr3.as_deref().unwrap_or_default());
+        cdna_seq.extend_from_slice(self.utr3().unwrap_or_default());
         // The edit, with the bases its two alleles share taken off both ends.
         let reference = if self.opposite_strand {
             reverse_complement(self.ref_allele)
@@ -3950,14 +4042,14 @@ impl<'a> PerlCodingEval<'a> {
         else {
             return false;
         };
-        let utr = self.utr5.clone().filter(|u| !u.is_empty());
-        let mut s: Vec<u8> = utr.clone().unwrap_or_default();
+        let utr = self.utr5().filter(|u| !u.is_empty());
+        let mut s: Vec<u8> = utr.unwrap_or_default().to_vec();
         s.extend_from_slice(self.cds);
         let fs = self.feature_seq_bases().to_vec();
         perl_substr_assign(&mut s, cdna_start - 1, cdna_end - cdna_start + 1, &fs);
         // The empty UTR of a transcript whose coding sequence opens on its
         // first base is tested as a UTR is; Ensembl VEP skips the test there.
-        let tested_utr: Option<&[u8]> = match utr.as_deref() {
+        let tested_utr: Option<&[u8]> = match utr {
             None if self.cdna_coding_start == 1 => Some(&[]),
             other => other,
         };
@@ -3996,10 +4088,10 @@ impl<'a> PerlCodingEval<'a> {
         else {
             return false;
         };
-        let Some(utr) = self.utr5.clone().filter(|u| !u.is_empty()) else {
+        let Some(utr) = self.utr5().filter(|u| !u.is_empty()) else {
             return false;
         };
-        let mut s = utr.clone();
+        let mut s = utr.to_vec();
         s.extend_from_slice(self.cds);
         if cdna_end > s.len() as i64 {
             return false;
@@ -4028,7 +4120,7 @@ impl<'a> PerlCodingEval<'a> {
         else {
             return false;
         };
-        let mut s: Vec<u8> = self.utr5.clone().unwrap_or_default();
+        let mut s: Vec<u8> = self.utr5().unwrap_or_default().to_vec();
         s.extend_from_slice(self.cds);
         let fs = self.feature_seq_bases().to_vec();
         perl_substr_assign(&mut s, cdna_start - 1, cdna_end - cdna_start + 1, &fs);
@@ -4076,8 +4168,8 @@ impl<'a> PerlCodingEval<'a> {
         else {
             return false;
         };
-        let utr = self.utr5.clone().unwrap_or_default();
-        let mut edited = utr.clone();
+        let utr = self.utr5().unwrap_or_default();
+        let mut edited = utr.to_vec();
         edited.extend_from_slice(self.cds);
         let allele = self.feature_seq_bases().to_vec();
         perl_substr_assign(
@@ -4087,7 +4179,7 @@ impl<'a> PerlCodingEval<'a> {
             &allele,
         );
         let first_codon_at_the_coding_start = self.cds.len() >= 3
-            && edited.get(..utr.len()) == Some(utr.as_slice())
+            && edited.get(..utr.len()) == Some(utr)
             && edited.get(utr.len()..utr.len() + 3) == self.cds.get(..3);
         !first_codon_at_the_coding_start && edited.ends_with(self.cds)
     }
@@ -4151,7 +4243,7 @@ impl<'a> PerlCodingEval<'a> {
     /// codon. So is a removal that begins inside the start codon and leaves
     /// no whole codon of a coding sequence that ends inside one.
     fn start_codon_removed_without_five_prime_utr(&self) -> bool {
-        if self.utr5.as_ref().is_some_and(|utr| !utr.is_empty()) {
+        if self.utr5().is_some_and(|utr| !utr.is_empty()) {
             return false;
         }
         let residue = |codon: &[u8]| translate_codon_with_table(codon, self.table);
@@ -4814,7 +4906,7 @@ fn span_on_opening_coding_bases(transcript: &Transcript, span: &PerlSpan) -> Opt
     Some(PerlSpan {
         cds_start: Some(1 + phase),
         tl_start: Some((3 + phase).div_euclid(3)),
-        cds_coords: vec![PerlMapSeg::Coord { start: 1, end: 0 }, *last],
+        cds_coords: smallvec::smallvec![PerlMapSeg::Coord { start: 1, end: 0 }, *last],
         ..span.clone()
     })
 }
@@ -6570,9 +6662,15 @@ fn hgvsp_format(
     let ref_pep: &[u8] = n.ref_pep.as_deref().unwrap_or_default();
     let alt: &[u8] = n.alt_pep.as_deref().unwrap_or_default();
     let (start, end, kind) = (n.start, n.end, n.kind);
-    let text = |s: &[u8]| String::from_utf8_lossy(s).into_owned();
-    let first3 = |s: &[u8]| text(&s[..3.min(s.len())]);
-    let last3 = |s: &[u8]| text(&s[s.len().saturating_sub(3)..]);
+    fn text(s: &[u8]) -> Cow<'_, str> {
+        String::from_utf8_lossy(s)
+    }
+    fn first3(s: &[u8]) -> Cow<'_, str> {
+        text(&s[..3.min(s.len())])
+    }
+    fn last3(s: &[u8]) -> Cow<'_, str> {
+        text(&s[s.len().saturating_sub(3)..])
+    }
     let unchanged = ref_pep == alt && kind != HgvspKind::Fs && kind != HgvspKind::Ins;
     if let Some(at_stop) = hgvsp_at_stop_codon(ev, preds, n, unchanged) {
         return at_stop;
@@ -6627,11 +6725,11 @@ fn hgvsp_format(
                 .count();
             alt.drain(p + 3..p + 3 + word_len);
         }
-        let mut alt = text(&alt);
+        let mut alt = text(&alt).into_owned();
         let ref_first = first3(ref_pep);
         let ref_ends_in_x = ref_pep.last() == Some(&b'X');
         let ref_last = if ref_ends_in_x {
-            "Ter".to_string()
+            Cow::Borrowed("Ter")
         } else {
             last3(ref_pep)
         };
@@ -6748,41 +6846,26 @@ impl<'a> PerlCodingEval<'a> {
             (Some(s), Some(e)) if s > 0 && e > 0 => Some((s as i64, e as i64)),
             _ => None,
         };
-        let frameshift_introns: Vec<(i64, i64)> = transcript
-            .introns
-            .iter()
-            .filter(|i| (i.end as i64 - i.start as i64).abs() <= 12)
-            .map(|i| (i.start as i64, i.end as i64))
-            .collect();
+        let frameshift_introns: Vec<(i64, i64)> = if transcript.facts().has_frameshift_intron {
+            transcript
+                .introns
+                .iter()
+                .filter(|i| (i.end as i64 - i.start as i64).abs() <= 12)
+                .map(|i| (i.start as i64, i.end as i64))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let table = codon_table_for(transcript);
         let pep_seq = transcript_peptide(vefc.peptide.as_deref(), cds, table);
         let start_codon_stands = start_codon_opens(transcript, &pep_seq);
-        // A cache without UTR strings still has the UTR lengths: `N` placeholders
-        // keep Ensembl VEP's edit anchors (`cdna_start - 1` into 5'UTR + CDS) and window
-        // extents in place, translating to `X` where Ensembl VEP reads real bases. The
-        // lengths come from the cache, whose loader refuses a transcript whose
-        // mapper asks for more than the transcript can hold.
-        let padding = |bases: u64| vec![b'N'; bases as usize];
-        let utr5 = compute_five_prime_utr_sequence(transcript, fasta).or_else(|| {
-            (mapper.cdna_coding_start > 1).then(|| padding(mapper.cdna_coding_start - 1))
-        });
-        let utr3 = compute_three_prime_utr_sequence(transcript, fasta).or_else(|| {
-            let cdna_len = mapper
-                .exon_coord_mapper
-                .pairs
-                .iter()
-                .map(|p| p.from_end)
-                .max()
-                .unwrap_or(0);
-            (cdna_len > mapper.cdna_coding_end).then(|| padding(cdna_len - mapper.cdna_coding_end))
-        });
         Some(Self {
             transcript,
             cds,
             pep_seq,
             seq_edits: &vefc.seq_edits,
-            utr5,
-            utr3,
+            utr5: OnceCell::new(),
+            utr3: OnceCell::new(),
             table,
             span,
             strand,
@@ -7079,7 +7162,7 @@ fn held_codons_give_the_protein_notation(
     let Some(alternate) = ev.alternate_cds() else {
         return false;
     };
-    let after_the_coding_sequence = ev.utr3.as_ref().map_or(0, Vec::len);
+    let after_the_coding_sequence = ev.utr3().map_or(0, <[u8]>::len);
     let Some(alternate_coding) = alternate.len().checked_sub(after_the_coding_sequence) else {
         return false;
     };

@@ -132,15 +132,16 @@ pub(crate) fn warn_on_stderr(text: &str) {
 /// Type-erased container for data returned by [`BuiltinPlugin::prefetch`].
 ///
 /// Each plugin stores its own concrete type (e.g., `BatchQueryResult`) inside
-/// the `Box<dyn Any>` and downcasts it in [`BuiltinPlugin::annotate`]. This
-/// keeps the trait free of backend-specific types.
+/// the `Box<dyn Any>` and downcasts it in [`BuiltinPlugin::annotate`] or
+/// [`BuiltinPlugin::annotate_chunk`]. This keeps the trait free of
+/// backend-specific types.
 #[non_exhaustive]
 #[doc(hidden)]
-pub struct PrefetchData(pub Box<dyn std::any::Any + Send>);
+pub struct PrefetchData(pub Box<dyn std::any::Any + Send + Sync>);
 
 impl PrefetchData {
     /// Create a new `PrefetchData` wrapping a concrete value.
-    pub fn new<T: std::any::Any + Send + 'static>(data: T) -> Self {
+    pub fn new<T: std::any::Any + Send + Sync + 'static>(data: T) -> Self {
         Self(Box::new(data))
     }
 
@@ -153,6 +154,13 @@ impl PrefetchData {
             .downcast::<T>()
             .map(|b| *b)
             .map_err(|_| PluginError::Run("prefetch data type mismatch".into()))
+    }
+
+    /// Borrow the inner data as a concrete type for shared chunk annotation.
+    pub fn downcast_ref<T: 'static>(&self) -> Result<&T, PluginError> {
+        self.0
+            .downcast_ref::<T>()
+            .ok_or_else(|| PluginError::Run("prefetch data type mismatch".into()))
     }
 }
 
@@ -464,15 +472,71 @@ pub trait BuiltinPlugin: sealed::Sealed + Send + Sync {
     ) -> Result<(IndexMap<String, String>, Vec<String>), PluginError> {
         Ok((self.run(consequence, variant)?, Vec::new()))
     }
+
+    /// Writes the `(key, value, empty_string)` pairs for one transcript row
+    /// into a caller-reused sink `out`, avoiding a temporary per-row map.
+    fn run_into(
+        &self,
+        consequence: &TranscriptConsequence,
+        variant: &InputVariant,
+        out: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), PluginError> {
+        let (fields, empty_strings) = self.run_naming_empty_strings(consequence, variant)?;
+        out.reserve(fields.len());
+        for (key, value) in fields {
+            let empty_string = empty_strings.contains(&key);
+            out.push((key, value, empty_string));
+        }
+        Ok(())
+    }
+
+    /// Whether this plugin supports fused chunk execution via
+    /// [`annotate_chunk`](Self::annotate_chunk) / [`run_chunk`](Self::run_chunk).
+    fn supports_chunk_execution(&self) -> bool {
+        false
+    }
+
+    /// Called once on the calling thread before a fused batch's chunks run.
+    fn begin_batch(&self) {}
+
+    /// Post-processes the warnings this plugin raised across a fused batch's
+    /// chunks, in variant order, before they join the caller's hold.
+    fn finish_batch_warnings(
+        &self,
+        raised: Vec<vep_core::warning_hold::Held>,
+    ) -> Vec<vep_core::warning_hold::Held> {
+        raised
+    }
+
+    /// Applies shared prefetched `data` to a contiguous chunk `variants`
+    /// starting at batch index `offset`, running serially on the caller's
+    /// thread so neighboring plugins can fuse into one rayon barrier.
+    fn annotate_chunk(
+        &self,
+        _variants: &mut [InputVariant],
+        _offset: usize,
+        _data: &PrefetchData,
+    ) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    /// Single-phase batch annotation over a contiguous chunk `variants`,
+    /// running serially on the caller's thread so neighboring plugins can fuse
+    /// into one rayon barrier.
+    fn run_chunk(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+        run_rows_chunk(self, variants)
+    }
 }
 
-/// The default [`BuiltinPlugin::run_batch`] over one variant: every row the
-/// plugin annotates gets the fields its `run` returns, and the first failure
-/// comes back after the variant's last row. The warnings the rows raise go on
-/// under the variant's input record (`about_record`).
-fn run_rows<P: BuiltinPlugin + ?Sized>(
+/// The default [`BuiltinPlugin::run_batch`] over one variant using a reused
+/// sink `buf`: every row the plugin annotates gets the fields `run_into`
+/// writes, and the first failure comes back after the variant's last row. The
+/// warnings the rows raise go on under the variant's input record
+/// (`about_record`).
+fn run_rows_with_buf<P: BuiltinPlugin + ?Sized>(
     plugin: &P,
     variant: &mut InputVariant,
+    buf: &mut Vec<(String, String, bool)>,
 ) -> Result<(), PluginError> {
     if !plugin.annotates_variant(variant) {
         return Ok(());
@@ -483,13 +547,16 @@ fn run_rows<P: BuiltinPlugin + ?Sized>(
             if !plugin.annotates_row(&variant.transcript_consequences[tc_idx]) {
                 continue;
             }
+            buf.clear();
             let row = &variant.transcript_consequences[tc_idx];
-            match plugin.run_naming_empty_strings(row, variant) {
-                Ok((fields, empty_strings)) => {
-                    let row = &mut variant.transcript_consequences[tc_idx];
-                    for (key, value) in fields {
-                        let empty_string = empty_strings.contains(&key);
-                        row.set_plugin_value(key, value, empty_string);
+            match plugin.run_into(row, variant, buf) {
+                Ok(()) => {
+                    if !buf.is_empty() {
+                        let row = &mut variant.transcript_consequences[tc_idx];
+                        row.plugin_data.reserve(buf.len());
+                        for (key, value, empty_string) in buf.drain(..) {
+                            row.set_plugin_value(key, value, empty_string);
+                        }
                     }
                 }
                 Err(error) => {
@@ -499,6 +566,87 @@ fn run_rows<P: BuiltinPlugin + ?Sized>(
         }
     });
     first_failure.map_or(Ok(()), Err)
+}
+
+/// Single-variant wrapper over [`run_rows_with_buf`].
+fn run_rows<P: BuiltinPlugin + ?Sized>(
+    plugin: &P,
+    variant: &mut InputVariant,
+) -> Result<(), PluginError> {
+    let mut buf = Vec::new();
+    run_rows_with_buf(plugin, variant, &mut buf)
+}
+
+/// Serial chunk walk of [`run_rows_with_buf`], reusing one sink buffer across
+/// every variant and row in `variants`.
+pub(crate) fn run_rows_chunk<P: BuiltinPlugin + ?Sized>(
+    plugin: &P,
+    variants: &mut [InputVariant],
+) -> Result<(), PluginError> {
+    let mut buf = Vec::new();
+    let mut first_failure = None;
+    for variant in variants.iter_mut() {
+        if let Err(error) = run_rows_with_buf(plugin, variant, &mut buf) {
+            first_failure.get_or_insert(error);
+        }
+    }
+    first_failure.map_or(Ok(()), Err)
+}
+
+/// Runs [`BuiltinPlugin::run_into`] and collects the pairs into an `IndexMap`
+/// for callers of [`BuiltinPlugin::run`].
+pub(crate) fn run_into_map<P: BuiltinPlugin + ?Sized>(
+    plugin: &P,
+    consequence: &TranscriptConsequence,
+    variant: &InputVariant,
+) -> Result<IndexMap<String, String>, PluginError> {
+    let mut buf = Vec::new();
+    plugin.run_into(consequence, variant, &mut buf)?;
+    let mut result = IndexMap::with_capacity(buf.len());
+    for (key, value, _) in buf {
+        result.insert(key, value);
+    }
+    Ok(result)
+}
+
+/// Runs [`BuiltinPlugin::annotate_chunk`] across `variants` in parallel chunks,
+/// preserving warning order and returning the first error in variant order.
+pub(crate) fn annotate_in_chunks<P: BuiltinPlugin + ?Sized>(
+    plugin: &P,
+    variants: &mut [InputVariant],
+    data: &PrefetchData,
+) -> Result<(), PluginError> {
+    let threads = rayon::current_num_threads().max(1);
+    if variants.len() <= 64 || threads == 1 {
+        return plugin.annotate_chunk(variants, 0, data);
+    }
+    let chunk_len = (variants.len() / (threads * 4)).clamp(64, 512);
+    map_in_order(
+        variants.par_chunks_mut(chunk_len).enumerate(),
+        |(chunk_idx, chunk)| plugin.annotate_chunk(chunk, chunk_idx * chunk_len, data),
+    )
+    .into_iter()
+    .find(Result::is_err)
+    .unwrap_or(Ok(()))
+}
+
+/// Runs [`BuiltinPlugin::run_chunk`] across `variants` in parallel chunks,
+/// preserving warning order and returning the first error in variant order.
+pub(crate) fn run_chunk_in_parallel<P: BuiltinPlugin + ?Sized>(
+    plugin: &P,
+    variants: &mut [InputVariant],
+) -> Result<(), PluginError> {
+    let threads = rayon::current_num_threads().max(1);
+    if variants.len() <= 64 || threads == 1 {
+        return plugin.run_chunk(variants);
+    }
+    let chunk_len = (variants.len() / (threads * 4)).clamp(64, 512);
+    map_in_order(variants.par_chunks_mut(chunk_len), |chunk| {
+        plugin.run_chunk(chunk)
+    })
+    .into_iter()
+    .find(Result::is_err)
+    .unwrap_or(Ok(()))
 }
 
 /// The default [`BuiltinPlugin::run_batch`] with the variants spread over the

@@ -2069,6 +2069,7 @@ impl Runner {
         reference_fasta: Option<Arc<vep_fasta::IndexedFasta>>,
         compute_hgvs: bool,
         builtin: &BuiltinRegistry,
+        has_dylib_plugins: bool,
     ) -> vep_effects::EffectsConfig {
         let mut effects = vep_effects::EffectsConfig::default();
         effects.upstream_distance = self.config.distance.0;
@@ -2076,7 +2077,11 @@ impl Runner {
         effects.reference_fasta = reference_fasta;
         effects.enable_indel_3prime_shift = self.config.shift_3prime;
         effects.hgvs = hgvs_options(&self.config);
-        effects.loftee_context = loftee_context_rows(builtin);
+        effects.loftee_context = if has_dylib_plugins {
+            loftee_context_rows(builtin)
+        } else {
+            vep_effects::LofteeContextRows::None
+        };
         effects.context_sequences = context_sequence_rows(builtin);
         effects.compute_hgvs = compute_hgvs;
         effects.compute_exon_intron_numbers = needs_exon_intron_numbers(&self.config);
@@ -2729,8 +2734,12 @@ impl Runner {
         let LoadedPlugins { builtin, dylib } =
             self.load_plugins(reference_fasta.clone(), checks.hgvs)?;
 
-        let effects_config =
-            Arc::new(self.effects_config(reference_fasta.clone(), checks.hgvs, &builtin));
+        let effects_config = Arc::new(self.effects_config(
+            reference_fasta.clone(),
+            checks.hgvs,
+            &builtin,
+            dylib.plugin_count() > 0,
+        ));
 
         let builtin_plugins = Arc::new(builtin);
         let dylib_plugins = Arc::new(dylib);
@@ -5231,6 +5240,7 @@ pub(crate) fn annotate_batch(
             let (vars, csqs) = pool.install(|| {
                 batch
                     .par_iter_mut()
+                    .with_min_len(32)
                     .enumerate()
                     .map(|(index, v)| (1u64, annotate_one(index, v)))
                     .reduce(|| (0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1))
@@ -5241,9 +5251,13 @@ pub(crate) fn annotate_batch(
                 .fetch_add(csqs, Ordering::Relaxed);
         } else {
             pool.install(|| {
-                batch.par_iter_mut().enumerate().for_each(|(index, v)| {
-                    annotate_one(index, v);
-                });
+                batch
+                    .par_iter_mut()
+                    .with_min_len(32)
+                    .enumerate()
+                    .for_each(|(index, v)| {
+                        annotate_one(index, v);
+                    });
             });
         }
     } else if stats_enabled {
@@ -7327,7 +7341,7 @@ mod tests {
             let checks = fasta_setup_checks(&runner.config, fasta.is_some()).unwrap();
             let LoadedPlugins { builtin, .. } =
                 runner.load_plugins(fasta.clone(), checks.hgvs).unwrap();
-            let built = runner.effects_config(fasta, checks.hgvs, &builtin);
+            let built = runner.effects_config(fasta, checks.hgvs, &builtin, false);
             let same_fasta = built.reference_fasta.as_ref().map(Arc::as_ptr)
                 == default.reference_fasta.as_ref().map(Arc::as_ptr);
             [

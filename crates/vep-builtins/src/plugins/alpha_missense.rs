@@ -58,8 +58,6 @@
 
 use std::path::Path;
 
-use rayon::prelude::*;
-
 use tracing::debug;
 use vep_core::allele_trim::CaseRule;
 use vep_core::assembly::Assembly;
@@ -495,27 +493,27 @@ impl BuiltinPlugin for AlphaMissensePlugin {
         Ok(Some(PrefetchData::new(store.query_batch(&regions)?)))
     }
 
-    fn annotate(
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
         &self,
         variants: &mut [InputVariant],
-        data: PrefetchData,
+        _offset: usize,
+        data: &PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch: BatchQueryResult = data.downcast()?;
+        let batch: &BatchQueryResult = data.downcast_ref()?;
         if batch.is_empty() {
             return Ok(());
         }
-        // A variant's rows read the batch's records alone, so the variants run
-        // side by side on the run's pool.
-        variants.par_iter_mut().for_each(|variant| {
+        for variant in variants.iter_mut() {
             if variant.is_structural {
-                return;
+                continue;
             }
-            // The records come first: most variants of a genome-wide input lie
-            // outside the file's coding positions and are done at the lookup,
-            // before any of their rows is read.
-            let records = self.matching_records(&batch, variant);
+            let records = self.matching_records(batch, variant);
             if records.is_empty() {
-                return;
+                continue;
             }
             for row in &mut variant.transcript_consequences {
                 if !self.annotates_row(row) || !Self::is_missense(row) {
@@ -524,13 +522,8 @@ impl BuiltinPlugin for AlphaMissensePlugin {
                 let Some(record) = self.matching_record(&records, row) else {
                     continue;
                 };
-                // Every selected column is a key of the row's result
-                // (AlphaMissense.pm:279): the `split /\t/` of `:290` drops the
-                // trailing empty cells, so a cell past the row's last filled
-                // one is the undefined value, the empty value here, and an
-                // empty cell before a filled one the empty string, named in
-                // the row's `plugin_empty_strings`.
                 let present = split_field_count(&record.columns);
+                row.plugin_data.reserve(self.selected.len());
                 for (name, column) in &self.selected {
                     let cell = record.columns.get(*column).filter(|_| *column < present);
                     row.plugin_data
@@ -541,8 +534,16 @@ impl BuiltinPlugin for AlphaMissensePlugin {
                     }
                 }
             }
-        });
+        }
         Ok(())
+    }
+
+    fn annotate(
+        &self,
+        variants: &mut [InputVariant],
+        data: PrefetchData,
+    ) -> Result<(), PluginError> {
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {

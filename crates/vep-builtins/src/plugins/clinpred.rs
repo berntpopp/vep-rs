@@ -42,7 +42,6 @@
 use std::path::Path;
 
 use indexmap::IndexMap;
-use rayon::prelude::*;
 use tracing::debug;
 
 use crate::annotation_store::{open_best_store_with, AnnotationStore};
@@ -233,50 +232,56 @@ impl BuiltinPlugin for ClinPredPlugin {
         Ok(Some(PrefetchData::new(store.query_batch(&regions)?)))
     }
 
-    fn annotate(
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
         &self,
         variants: &mut [InputVariant],
-        data: PrefetchData,
+        _offset: usize,
+        data: &PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch: BatchQueryResult = data.downcast()?;
+        let batch: &BatchQueryResult = data.downcast_ref()?;
         if batch.is_empty() {
             return Ok(());
         }
-        // A variant reads the batch's records alone, so the variants run side
-        // by side on the run's pool.
-        variants.par_iter_mut().for_each(|variant| {
+        for variant in variants.iter_mut() {
             if !self.annotates_variant(variant) {
-                return;
+                continue;
             }
             let Some(alt) = Self::scorable_alt(variant) else {
-                return;
+                continue;
             };
             let position = variant.start;
             let Some(cell) = Self::matching_score(
-                batch.lookup(table_contig(variant, self.assembly), position, position),
+                batch.lookup_iter(table_contig(variant, self.assembly), position, position),
                 position,
                 alt,
             ) else {
-                return;
+                continue;
             };
-            // A matched row lacking its score cell scores as Ensembl VEP's
-            // undefined value, an unmarked empty value here; a present empty
-            // cell is its empty string, which the row names (`ClinPred.pm:127`).
             let is_empty_string = cell.as_ref().is_some_and(String::is_empty);
             let score = cell.unwrap_or_default();
             for tc in variant.transcript_consequences.iter_mut() {
                 if self.scores_row(tc) {
                     tc.plugin_data.insert(FIELD.to_string(), score.clone());
-                    // A later plugin's value replaces an earlier one under the
-                    // same key (OutputFactory.pm:2239-2240), its mark too.
                     tc.plugin_empty_strings.retain(|key| key != FIELD);
                     if is_empty_string {
                         tc.plugin_empty_strings.push(FIELD.to_string());
                     }
                 }
             }
-        });
+        }
         Ok(())
+    }
+
+    fn annotate(
+        &self,
+        variants: &mut [InputVariant],
+        data: PrefetchData,
+    ) -> Result<(), PluginError> {
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
