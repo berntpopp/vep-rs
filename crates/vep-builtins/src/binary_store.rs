@@ -339,6 +339,14 @@ impl ContentIdentity {
         })
     }
 
+    /// The SHA256 of the first [`SAMPLE_BYTES`] of the open `file` of `length`
+    /// bytes and then of its last [`SAMPLE_BYTES`], bound to the open handle
+    /// without re-opening the path by name.
+    #[doc(hidden)]
+    pub fn sampled_of_handle(file: &File, length: u64) -> io::Result<Digest> {
+        sampled_digest(file, length)
+    }
+
     /// The SHA256 of the first [`SAMPLE_BYTES`] of the file at `path` and
     /// then of its last [`SAMPLE_BYTES`] (the two overlap in a file shorter
     /// than twice that, and are the whole file in one shorter than it).
@@ -702,6 +710,8 @@ impl StoreFiles {
                 vpdi_path.display()
             ))
         })?;
+        #[cfg(unix)]
+        let _ = index.advise(memmap2::Advice::Random);
         let file = std::fs::File::open(vpd_path).map_err(|e| {
             PluginError::Init(format!(
                 "failed to open binary data file {}: {e}",
@@ -715,6 +725,8 @@ impl StoreFiles {
                 vpd_path.display()
             ))
         })?;
+        #[cfg(unix)]
+        let _ = data.advise(memmap2::Advice::Random);
         Ok(Self {
             index,
             data,
@@ -1219,6 +1231,13 @@ impl BinaryAnnotator {
         self.chr_range_rows(chr_index, chr_name, start, end, usize::MAX)
     }
 
+    /// The chromosome's fixed-size `(position, offset, record_count)` index entries.
+    fn chr_entries(&self, chr_index: &ChrIndex) -> &[[u8; POSITION_ENTRY_BYTES]] {
+        self.index_bytes[chr_index.entries_at..][..chr_index.count * POSITION_ENTRY_BYTES]
+            .as_chunks::<POSITION_ENTRY_BYTES>()
+            .0
+    }
+
     /// [`Self::query_chr_range`], the read ending once `limit` records are
     /// held.
     fn chr_range_rows(
@@ -1229,19 +1248,14 @@ impl BinaryAnnotator {
         end: u64,
         limit: usize,
     ) -> Result<Vec<TabixRecord>, PluginError> {
-        let entries = &self.index_bytes[chr_index.entries_at..]
-            [..chr_index.count * POSITION_ENTRY_BYTES]
-            .as_chunks::<POSITION_ENTRY_BYTES>()
-            .0;
+        let entries = self.chr_entries(chr_index);
         let position =
             |entry: &[u8; POSITION_ENTRY_BYTES]| u64::from_le_bytes(entry[..8].try_into().unwrap());
         let reach = start.saturating_sub(chr_index.longest_span);
         let lo = entries.partition_point(|entry| position(entry) < reach);
-        // Entries out of order, which only `verify` refuses, can place `hi`
-        // below `lo`; the slice stays in bounds, the rows found are its own.
-        let hi = entries
-            .partition_point(|entry| position(entry) <= end)
-            .max(lo);
+        // Searching from `lo` stays in bounds even on out-of-order entries
+        // (which only `verify` refuses) and gallops past the short span in O(log span).
+        let hi = lo + gallop_partition_point(&entries[lo..], |entry| position(entry) <= end);
 
         let mut records = Vec::new();
         for entry in &entries[lo..hi] {
@@ -1262,7 +1276,66 @@ impl BinaryAnnotator {
 
         Ok(records)
     }
+
+    /// Query a contiguous slice of sorted, non-overlapping merged intervals for
+    /// one chromosome with a monotonic index cursor, skipping records already
+    /// collected by `initial_previous_end` or an earlier interval in the slice.
+    fn query_merged_chunk(
+        &self,
+        chr_index: &ChrIndex,
+        chr_name: &str,
+        intervals: &[(u64, u64)],
+        initial_previous_end: Option<u64>,
+    ) -> Result<Vec<TabixRecord>, PluginError> {
+        let entries = self.chr_entries(chr_index);
+        let position =
+            |entry: &[u8; POSITION_ENTRY_BYTES]| u64::from_le_bytes(entry[..8].try_into().unwrap());
+        let mut records = Vec::new();
+        let mut previous_end = initial_previous_end;
+        let mut cursor = 0usize;
+        let mut has_cursor = false;
+
+        for &(m_start, m_end) in intervals {
+            // A record starting at or before `previous_end` and reaching
+            // `m_start` already overlapped the previous region and was
+            // collected there; raise the index floor past `previous_end`.
+            let reach = m_start
+                .saturating_sub(chr_index.longest_span)
+                .max(previous_end.map_or(0, |end| end.saturating_add(1)));
+            let lo = if has_cursor {
+                cursor + gallop_partition_point(&entries[cursor..], |entry| position(entry) < reach)
+            } else {
+                has_cursor = true;
+                entries.partition_point(|entry| position(entry) < reach)
+            };
+            let hi = lo + gallop_partition_point(&entries[lo..], |entry| position(entry) <= m_end);
+            cursor = lo;
+
+            for entry in &entries[lo..hi] {
+                let mut offset = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+                let record_count = u32::from_le_bytes(entry[16..].try_into().unwrap());
+                for _ in 0..record_count {
+                    let (record, next_offset) = self.read_record_at(offset, m_start)?;
+                    offset = next_offset as u64;
+                    if let Some(mut record) = record {
+                        if previous_end.is_some_and(|end| record.start <= end) {
+                            continue;
+                        }
+                        record.chr = chr_name.to_string();
+                        records.push(record);
+                    }
+                }
+            }
+            previous_end = Some(m_end);
+        }
+
+        Ok(records)
+    }
 }
+
+/// Minimum merged intervals on one chromosome before `query_batch` fans out
+/// across the rayon pool.
+const PARALLEL_MIN_INTERVALS: usize = 64;
 
 impl AnnotationStore for BinaryAnnotator {
     fn query_batch(&self, regions: &[(&str, u64, u64)]) -> Result<BatchQueryResult, PluginError> {
@@ -1290,24 +1363,35 @@ impl AnnotationStore for BinaryAnnotator {
             intervals.sort_by_key(|&(s, _)| s);
             let merged = merge_intervals(&intervals);
 
-            let mut previous_end: Option<u64> = None;
-            for &(m_start, m_end) in &merged {
-                let records = self.query_chr_range(chr_index, file_chr, m_start, m_end)?;
-                for record in records {
-                    // A record starting at or before the previous region's end
-                    // and reaching into this one overlaps both, and the previous
-                    // region's read already collected it.
-                    if previous_end.is_some_and(|end| record.start <= end) {
-                        continue;
-                    }
-                    all_records
-                        .entry(chr.to_string())
-                        .or_default()
-                        .entry(record.start)
-                        .or_default()
-                        .push(record);
+            let chunks =
+                if rayon::current_num_threads() > 1 && merged.len() >= PARALLEL_MIN_INTERVALS {
+                    let chunk_size = merged
+                        .len()
+                        .div_ceil(rayon::current_num_threads() * 4)
+                        .max(16);
+                    merged
+                        .par_chunks(chunk_size)
+                        .enumerate()
+                        .map(|(chunk_idx, chunk)| {
+                            let prev_end = chunk_idx
+                                .checked_mul(chunk_size)
+                                .and_then(|start| start.checked_sub(1))
+                                .map(|i| merged[i].1);
+                            self.query_merged_chunk(chr_index, file_chr, chunk, prev_end)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    vec![self.query_merged_chunk(chr_index, file_chr, &merged, None)?]
+                };
+
+            let mut by_pos: BTreeMap<u64, Vec<TabixRecord>> = BTreeMap::new();
+            for chunk in chunks {
+                for record in chunk {
+                    by_pos.entry(record.start).or_default().push(record);
                 }
-                previous_end = Some(m_end);
+            }
+            if !by_pos.is_empty() {
+                all_records.insert(chr.to_string(), by_pos);
             }
         }
 
@@ -2845,7 +2929,32 @@ fn link_target(path: &Path) -> Result<PathBuf, PluginError> {
     })
 }
 
-/// Merge overlapping/adjacent intervals with a 1000bp gap, as `tabix::merge_intervals` does.
+/// `slice.partition_point(pred)` biased toward small offsets from the start of
+/// `slice`, via exponential doubling then binary search.
+#[inline]
+fn gallop_partition_point<T>(slice: &[T], mut pred: impl FnMut(&T) -> bool) -> usize {
+    let len = slice.len();
+    if len == 0 || !pred(&slice[0]) {
+        return 0;
+    }
+    let mut lo = 0usize;
+    let mut step = 1usize;
+    while let Some(next) = lo.checked_add(step).filter(|&i| i < len) {
+        if pred(&slice[next]) {
+            lo = next;
+            step = step.saturating_mul(2);
+        } else {
+            return lo + 1 + slice[lo + 1..next].partition_point(pred);
+        }
+    }
+    lo + 1 + slice[lo + 1..].partition_point(pred)
+}
+
+/// Merge overlapping or directly adjacent intervals.
+///
+/// Unlike `tabix::merge_intervals`, which bridges 1,000 bp gaps to avoid
+/// re-decompressing 64 KiB BGZF blocks, `.vpd` lookups are random-access mmap
+/// reads where bridging gaps would decode and discard every intervening row.
 fn merge_intervals(intervals: &[(u64, u64)]) -> Vec<(u64, u64)> {
     if intervals.is_empty() {
         return Vec::new();
@@ -2853,7 +2962,7 @@ fn merge_intervals(intervals: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut merged: Vec<(u64, u64)> = Vec::new();
     let (mut cur_start, mut cur_end) = intervals[0];
     for &(s, e) in &intervals[1..] {
-        if s <= cur_end.saturating_add(1000) {
+        if s <= cur_end.saturating_add(1) {
             cur_end = cur_end.max(e);
         } else {
             merged.push((cur_start, cur_end));
@@ -4551,8 +4660,28 @@ mod tests {
 
     #[test]
     fn merge_intervals_within_gap() {
-        let merged = merge_intervals(&[(100, 200), (800, 900)]);
-        assert_eq!(merged, vec![(100, 900)]);
+        // Adjacent and overlapping intervals merge; non-adjacent gaps stay split.
+        assert_eq!(merge_intervals(&[(100, 200), (201, 300)]), vec![(100, 300)]);
+        assert_eq!(merge_intervals(&[(100, 200), (150, 250)]), vec![(100, 250)]);
+        assert_eq!(
+            merge_intervals(&[(100, 200), (800, 900)]),
+            vec![(100, 200), (800, 900)]
+        );
+    }
+
+    #[test]
+    fn gallop_partition_point_matches_slice_partition_point() {
+        for len in 0..=65 {
+            let data: Vec<u64> = (0..len as u64).map(|i| i * 2).collect();
+            for target in 0..=(len as u64 * 2 + 2) {
+                let expected = data.partition_point(|&v| v < target);
+                assert_eq!(
+                    gallop_partition_point(&data, |&v| v < target),
+                    expected,
+                    "len={len} target={target}"
+                );
+            }
+        }
     }
 
     /// Build a one-record store keyed on `stored_chr`.
@@ -5379,11 +5508,11 @@ mod tests {
         );
     }
 
-    /// A batch query reads its regions merged across gaps of up to 1000
-    /// bases, and the result answers each asked position as a single query
-    /// of that position does: two positions 500 bases apart are read as one
-    /// region, the row between them is read with it and returned for neither,
-    /// and a row spanning both is returned for each, once.
+    /// A batch query merges only overlapping or directly adjacent regions and
+    /// answers each asked position as a single query does: two positions 500
+    /// bases apart stay separate regions, the row between them is neither
+    /// materialized nor returned, and a row spanning both is returned for each,
+    /// once.
     #[test]
     fn a_batch_answers_each_asked_position_as_its_single_query_does() {
         let dir = tempfile::tempdir().unwrap();
@@ -5416,7 +5545,7 @@ mod tests {
             .write(&column_names, &records, &spans, &source)
             .unwrap();
         let store = BinaryAnnotator::open(&vpd_path, &spans).unwrap();
-        assert_eq!(merge_intervals(&[(1000, 1000), (1500, 1500)]).len(), 1);
+        assert_eq!(merge_intervals(&[(1000, 1000), (1500, 1500)]).len(), 2);
 
         let names = |records: Vec<TabixRecord>| -> Vec<String> {
             records.into_iter().map(|r| r.columns[3].clone()).collect()
@@ -5425,6 +5554,17 @@ mod tests {
         let reversed = [asked[1], asked[0]];
         for regions in [asked, reversed] {
             let batch = store.query_batch(&regions).unwrap();
+            // The gap row at 1200 is never read; only the spanning row covers 1200.
+            assert_eq!(
+                names(
+                    batch
+                        .lookup("21", 1200, 1200)
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                ),
+                ["spanning"]
+            );
             for (position, expected) in [
                 (1000, ["spanning", "first"]),
                 (1500, ["spanning", "second"]),
@@ -5444,6 +5584,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Parallel `query_batch` (above `PARALLEL_MIN_INTERVALS`) matches single
+    /// queries across chunk boundaries, deduplicates spanning records once,
+    /// and leaves unqueried gap rows unmaterialized.
+    #[test]
+    fn parallel_query_batch_matches_single_queries_with_spanning_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let vpd_path = dir.path().join("parallel_batch.vpd");
+        let column_names: Vec<String> = ["chr", "start", "end", "name"].map(String::from).to_vec();
+        let header = Arc::new(column_names.clone());
+        let row = |start: u64, end: u64, name: String| TabixRecord {
+            chr: "1".to_string(),
+            start,
+            end,
+            columns: vec!["1".into(), start.to_string(), end.to_string(), name],
+            header: Some(Arc::clone(&header)),
+        };
+
+        let mut rows = Vec::new();
+        // Dense rows every 10 bp from 1_000..=30_000 plus long spanning rows
+        // crossing chunk boundaries.
+        for pos in (1_000u64..=30_000).step_by(10) {
+            if pos % 500 == 0 {
+                rows.push(row(pos, pos + 1_200, format!("span_{pos}")));
+            }
+            rows.push(row(pos, pos, format!("pt_{pos}")));
+        }
+        let (spans, source) = with_source(
+            &vpd_path,
+            TabixConfig {
+                end_col: Some(2),
+                ..TabixConfig::default()
+            },
+        );
+        BinaryStoreWriter::new(vpd_path.clone())
+            .write(&column_names, &[("1".to_string(), rows)], &spans, &source)
+            .unwrap();
+        let store = BinaryAnnotator::open(&vpd_path, &spans).unwrap();
+
+        // 200 distinct intervals (well above PARALLEL_MIN_INTERVALS = 64),
+        // including an adjacent pair to exercise merging.
+        let mut regions: Vec<(&str, u64, u64)> = (0u64..200)
+            .map(|i| {
+                let p = 1_000 + i * 100;
+                ("1", p, p)
+            })
+            .collect();
+        regions.push(("1", 1_001, 1_001));
+        regions.reverse();
+
+        let batch = store.query_batch(&regions).unwrap();
+        let names = |records: Vec<TabixRecord>| -> Vec<String> {
+            records.into_iter().map(|r| r.columns[3].clone()).collect()
+        };
+        for &(_, pos, _) in &regions {
+            let single = names(store.query("1", pos, pos).unwrap());
+            let from_batch = names(batch.lookup("1", pos, pos).into_iter().cloned().collect());
+            assert_eq!(from_batch, single, "mismatch at position {pos}");
+        }
+        // Unqueried point row at 1_050 (between 1_001 and 1_100) must not be
+        // materialized even though it lies well within the old 1,000 bp bridge.
+        let gap_names = names(
+            batch
+                .lookup("1", 1_050, 1_050)
+                .into_iter()
+                .cloned()
+                .collect(),
+        );
+        assert!(
+            !gap_names.iter().any(|n| n == "pt_1050"),
+            "gap row pt_1050 should not have been read: {gap_names:?}"
+        );
     }
 
     /// The two files of the store at `vpd_path`, the data's bytes and the

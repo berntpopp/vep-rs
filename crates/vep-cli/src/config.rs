@@ -1001,6 +1001,8 @@ pub struct Config {
     /// Batches a pipeline stage may hold ahead of the next one
     /// (`--pipeline_depth`, resolved).
     pub pipeline_depth: usize,
+    /// Whether `--pipeline_depth` was set explicitly to a non-zero value.
+    pub(crate) pipeline_depth_given: bool,
     /// Input records per pool task; `None` is the built-in sizing
     /// (`--render_task_records 0`).
     pub render_task_records: Option<usize>,
@@ -1609,6 +1611,7 @@ impl Config {
             distance,
             pipeline_mode: args.pipeline_mode.parse().unwrap_or_default(),
             pipeline_depth: resolve_pipeline_depth(args.pipeline_depth),
+            pipeline_depth_given: args.pipeline_depth != 0,
             render_task_records: resolve_render_task_records(args.render_task_records),
             writer_strategy: args.writer_strategy.parse().unwrap_or_default(),
             output_buffer_size: resolve_output_buffer_size(args.output_buffer_size),
@@ -1796,6 +1799,7 @@ impl Default for Config {
             distance: (5000, 5000),
             pipeline_mode: PipelineMode::Streaming,
             pipeline_depth: crate::pipeline::PIPELINE_DEPTH,
+            pipeline_depth_given: false,
             render_task_records: None,
             writer_strategy: WriterStrategy::Buffered,
             output_buffer_size: crate::runner::OUTPUT_BUFFER_BYTES,
@@ -2487,20 +2491,50 @@ fn available_memory_bytes() -> Option<u64> {
         .parse::<u64>()
         .ok()?;
     let mut available = kib.saturating_mul(1024);
-    let read =
-        |path: &str| -> Option<u64> { std::fs::read_to_string(path).ok()?.trim().parse().ok() };
+    let read = |path: &std::path::Path| -> Option<u64> {
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    };
+    // Resolve the process's own cgroup v2 directory (Slurm/systemd jobs live
+    // under a slice below `/sys/fs/cgroup`), falling back to the root cgroup.
+    let v2_dir = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|text| cgroup_v2_dir(&text))
+        .unwrap_or_else(|| std::path::PathBuf::from("/sys/fs/cgroup"));
     // cgroup v2 names no limit with `max`, which does not parse; v1 writes a
     // limit near `i64::MAX` instead, which the minimum leaves alone.
-    let limit = read("/sys/fs/cgroup/memory.max")
-        .zip(read("/sys/fs/cgroup/memory.current"))
+    let limit = read(&v2_dir.join("memory.max"))
+        .zip(read(&v2_dir.join("memory.current")))
         .or_else(|| {
-            read("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-                .zip(read("/sys/fs/cgroup/memory/memory.usage_in_bytes"))
+            read(std::path::Path::new("/sys/fs/cgroup/memory.max"))
+                .zip(read(std::path::Path::new("/sys/fs/cgroup/memory.current")))
+        })
+        .or_else(|| {
+            read(std::path::Path::new(
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            ))
+            .zip(read(std::path::Path::new(
+                "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+            )))
         });
     if let Some((max, current)) = limit {
         available = available.min(max.saturating_sub(current));
     }
     Some(available)
+}
+
+/// The cgroup v2 directory named by a `/proc/self/cgroup` `0::<path>` entry,
+/// resolved under `/sys/fs/cgroup`.
+fn cgroup_v2_dir(proc_self_cgroup: &str) -> Option<std::path::PathBuf> {
+    let rel = proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .trim();
+    let trimmed = rel.trim_start_matches('/');
+    if trimmed.is_empty() {
+        Some(std::path::PathBuf::from("/sys/fs/cgroup"))
+    } else {
+        Some(std::path::Path::new("/sys/fs/cgroup").join(trimmed))
+    }
 }
 
 /// Resolve the `--pipeline_depth` value: `0` is `crate::pipeline::PIPELINE_DEPTH`.
@@ -5784,5 +5818,20 @@ mod tests {
         let silent = config(&["vep", "--no_stats"]);
         assert!(silent.no_stats && silent.stats_html);
         assert!(config(&["vep", "--stats_file", "s.html"]).stats_html);
+    }
+
+    #[test]
+    fn cgroup_v2_dir_parses_slice_path() {
+        assert_eq!(
+            cgroup_v2_dir("0::/system.slice/slurmstepd.scope/job_42\n"),
+            Some(std::path::PathBuf::from(
+                "/sys/fs/cgroup/system.slice/slurmstepd.scope/job_42"
+            ))
+        );
+        assert_eq!(
+            cgroup_v2_dir("0::/\n"),
+            Some(std::path::PathBuf::from("/sys/fs/cgroup"))
+        );
+        assert_eq!(cgroup_v2_dir("1:memory:/docker/abc\n"), None);
     }
 }

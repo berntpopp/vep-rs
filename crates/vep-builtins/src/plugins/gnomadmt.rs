@@ -637,26 +637,27 @@ impl BuiltinPlugin for GnomadMtPlugin {
         if batch.is_empty() {
             return Ok(());
         }
-        let mut failure = None;
-        for variant in variants.iter_mut().filter(|v| self.annotates_variant(v)) {
+        let errors = crate::pool_pass::map_in_order(variants, |variant| {
+            if !self.annotates_variant(variant) {
+                return None;
+            }
             let (low, high) = Self::window(variant);
             let records = batch.lookup(table_contig(variant, self.assembly), low, high);
             if records.is_empty() {
-                continue;
+                return None;
             }
             match self.matching_values(&records, variant) {
                 Ok(Some(values)) => {
                     for (key, value) in values {
                         variant.set_plugin_value(key, value, false, self.feature_types());
                     }
+                    None
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    failure.get_or_insert(error);
-                }
+                Ok(None) => None,
+                Err(error) => Some(error),
             }
-        }
-        match failure {
+        });
+        match errors.into_iter().flatten().next() {
             Some(error) => Err(error),
             None => Ok(()),
         }

@@ -523,41 +523,46 @@ impl BuiltinPlugin for UtrAnnotatorPlugin {
     }
 
     /// Every 5' UTR transcript row of the batch, the transcript's sequences and
-    /// reference codon scans read once per batch.
+    /// reference codon scans cached per `(chromosome, transcript_id)` within
+    /// each parallel split so PAR accessions on X and Y never collide.
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+        use rayon::prelude::*;
         let Some(fasta) = self.reference_fasta.as_deref() else {
             return Ok(());
         };
-        let mut models: HashMap<Arc<str>, Option<TranscriptUtr>> = HashMap::new();
-        for variant in variants.iter_mut() {
-            for tc_idx in 0..variant.transcript_consequences.len() {
-                let tc = &variant.transcript_consequences[tc_idx];
-                if !self.annotates_row(tc)
-                    || !tc.consequences.contains(&Consequence::FivePrimeUtrVariant)
-                {
-                    continue;
+        variants.par_iter_mut().for_each_init(
+            HashMap::<(String, Arc<str>), Option<TranscriptUtr>>::new,
+            |models, variant| {
+                for tc_idx in 0..variant.transcript_consequences.len() {
+                    let tc = &variant.transcript_consequences[tc_idx];
+                    if !self.annotates_row(tc)
+                        || !tc.consequences.contains(&Consequence::FivePrimeUtrVariant)
+                    {
+                        continue;
+                    }
+                    let Some(ctx) = tc.loftee_ctx.as_deref() else {
+                        continue;
+                    };
+                    let transcript_id = match tc.transcript() {
+                        Some(transcript) => Arc::clone(&transcript.stable_id),
+                        None => Arc::from(tc.transcript_id()),
+                    };
+                    let key = (variant.chr.clone(), transcript_id);
+                    let Some(model) = models
+                        .entry(key)
+                        .or_insert_with(|| TranscriptUtr::read(ctx, &variant.chr, fasta))
+                        .as_ref()
+                    else {
+                        continue;
+                    };
+                    let result = self.annotate(model, &variant.chr, variant);
+                    let row = &mut variant.transcript_consequences[tc_idx];
+                    for (key, value) in result {
+                        row.set_plugin_value(key, value, false);
+                    }
                 }
-                let Some(ctx) = tc.loftee_ctx.as_deref() else {
-                    continue;
-                };
-                let transcript_id = match tc.transcript() {
-                    Some(transcript) => Arc::clone(&transcript.stable_id),
-                    None => Arc::from(tc.transcript_id()),
-                };
-                let Some(model) = models
-                    .entry(transcript_id)
-                    .or_insert_with(|| TranscriptUtr::read(ctx, &variant.chr, fasta))
-                    .as_ref()
-                else {
-                    continue;
-                };
-                let result = self.annotate(model, &variant.chr, variant);
-                let row = &mut variant.transcript_consequences[tc_idx];
-                for (key, value) in result {
-                    row.set_plugin_value(key, value, false);
-                }
-            }
-        }
+            },
+        );
         Ok(())
     }
 

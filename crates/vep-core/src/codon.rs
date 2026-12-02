@@ -190,18 +190,22 @@ pub fn module_table(table: u8) -> u8 {
     }
 }
 
-/// The module's rank of a base, in either case, `U` read as `T` as its
-/// `tr/u/t/` reads it; `None` for any other byte.
-#[inline]
-fn base_rank(base: u8) -> Option<usize> {
-    match base {
-        b'T' | b't' | b'U' | b'u' => Some(0),
-        b'C' | b'c' => Some(1),
-        b'A' | b'a' => Some(2),
-        b'G' | b'g' => Some(3),
-        _ => None,
-    }
-}
+/// Lookup table mapping ASCII bytes to `Bio::Tools::CodonTable` base rank
+/// (`T`/`U` = 0, `C` = 1, `A` = 2, `G` = 3, anything else = 4).
+const BASE_RANK: [u8; 256] = {
+    let mut table = [4u8; 256];
+    table[b'T' as usize] = 0;
+    table[b't' as usize] = 0;
+    table[b'U' as usize] = 0;
+    table[b'u' as usize] = 0;
+    table[b'C' as usize] = 1;
+    table[b'c' as usize] = 1;
+    table[b'A' as usize] = 2;
+    table[b'a' as usize] = 2;
+    table[b'G' as usize] = 3;
+    table[b'g' as usize] = 3;
+    table
+};
 
 /// The codon's position in the module's 64-codon strings, `None` for a codon
 /// not three bases long or carrying a byte that is no base.
@@ -210,7 +214,14 @@ fn codon_index(codon: &[u8]) -> Option<usize> {
     let [first, second, third] = codon else {
         return None;
     };
-    Some((base_rank(*first)? << 4) | (base_rank(*second)? << 2) | base_rank(*third)?)
+    let r0 = BASE_RANK[*first as usize];
+    let r1 = BASE_RANK[*second as usize];
+    let r2 = BASE_RANK[*third as usize];
+    if (r0 | r1 | r2) < 4 {
+        Some(((r0 as usize) << 4) | ((r1 as usize) << 2) | (r2 as usize))
+    } else {
+        None
+    }
 }
 
 /// Translate a DNA codon (3 bases) to a single-letter amino acid using the

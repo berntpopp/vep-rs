@@ -110,7 +110,15 @@ fn render_text_record<'a>(
     // Bytes rather than text, so a VCF input's line that is not UTF-8 keeps
     // the bytes it was read from.
     let lines = match ctx.output_format {
-        "vcf" => ctx.vcf_formatter.map(|f| f.format_record_bytes(record)),
+        "vcf" => {
+            if let Some(formatter) = ctx.vcf_formatter {
+                if !record.is_empty() {
+                    formatter.append_record_bytes(out, record, rows);
+                    out.push(b'\n');
+                }
+            }
+            return Ok(());
+        }
         "json" => ctx.json_formatter.map(|f| f.format_record_bytes(record)),
         "tab" => {
             if let Some(formatter) = ctx.tab_formatter {

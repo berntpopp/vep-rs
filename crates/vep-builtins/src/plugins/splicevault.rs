@@ -499,8 +499,10 @@ impl BuiltinPlugin for SpliceVaultPlugin {
         if batches.iter().all(BatchQueryResult::is_empty) {
             return Ok(());
         }
-        let mut failure = None;
-        for variant in variants.iter_mut().filter(|v| self.annotates_variant(v)) {
+        let errors = crate::pool_pass::map_in_order(variants, |variant| {
+            if !self.annotates_variant(variant) {
+                return None;
+            }
             let (start, end) = Self::window(variant);
             let records: Vec<(&str, Vec<&TabixRecord>)> = self
                 .sources
@@ -514,13 +516,11 @@ impl BuiltinPlugin for SpliceVaultPlugin {
                 })
                 .collect();
             if records.iter().all(|(_, rows)| rows.is_empty()) {
-                continue;
+                return None;
             }
-            if let Err(error) = self.annotate_variant(variant, &records) {
-                failure.get_or_insert(error);
-            }
-        }
-        match failure {
+            self.annotate_variant(variant, &records).err()
+        });
+        match errors.into_iter().flatten().next() {
             Some(error) => Err(error),
             None => Ok(()),
         }

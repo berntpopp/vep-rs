@@ -802,7 +802,7 @@ fn stream_table(
         source: ContentIdentity::with_sampled(
             sha256,
             length,
-            ContentIdentity::sampled_of_file(path).with_context(read_failed)?,
+            ContentIdentity::sampled_of_handle(&file, length).with_context(read_failed)?,
         ),
         rows,
     })
@@ -1297,6 +1297,14 @@ fn convert_cache(json_dir: &Path, output_dir: &str) -> Result<()> {
         );
     }
     fs::create_dir_all(output_path).context("Failed to create output directory")?;
+    // Re-check after creating any missing parent segments (e.g. `src/new/..`),
+    // which could not be canonicalized before the directory existed.
+    if is_same_file(json_dir, output_path) {
+        bail!(
+            "--output-dir {} is the --json-dir: the conversion would overwrite its own source",
+            output_path.display()
+        );
+    }
     // The list replaces this mark as the last write. A conversion that ends
     // before it, even with every file of the cache written, leaves a
     // directory the runtime refuses, where one without a manifest is read
@@ -4439,5 +4447,21 @@ mod tests {
             verified as f64 / more_rows as f64,
             kept as f64 / more_rows as f64
         );
+    }
+
+    #[test]
+    fn convert_cache_refuses_nonexistent_parent_dotdot_onto_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let info = src.join("info.json");
+        fs::write(&info, r#"{"species":"homo_sapiens"}"#).unwrap();
+        let sneaky = src.join("newdir").join("..");
+        let err = convert_cache(&src, sneaky.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.to_string().contains("overwrite its own source"),
+            "{err}"
+        );
+        assert!(info.exists(), "source info.json must remain intact");
     }
 }
