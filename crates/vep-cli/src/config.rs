@@ -2490,30 +2490,36 @@ fn available_memory_bytes() -> Option<u64> {
     let read = |path: &std::path::Path| -> Option<u64> {
         std::fs::read_to_string(path).ok()?.trim().parse().ok()
     };
-    // Resolve the process's own cgroup v2 directory (Slurm/systemd jobs live
-    // under a slice below `/sys/fs/cgroup`), falling back to the root cgroup.
+    // Walk the process's cgroup v2 directory up to `/sys/fs/cgroup` so limits
+    // set on an ancestor slice (Slurm job, systemd slice, container pod) apply
+    // even when the leaf cgroup writes `max`.
     let v2_dir = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
         .and_then(|text| cgroup_v2_dir(&text))
         .unwrap_or_else(|| std::path::PathBuf::from("/sys/fs/cgroup"));
-    // cgroup v2 names no limit with `max`, which does not parse; v1 writes a
-    // limit near `i64::MAX` instead, which the minimum leaves alone.
-    let limit = read(&v2_dir.join("memory.max"))
-        .zip(read(&v2_dir.join("memory.current")))
-        .or_else(|| {
-            read(std::path::Path::new("/sys/fs/cgroup/memory.max"))
-                .zip(read(std::path::Path::new("/sys/fs/cgroup/memory.current")))
-        })
-        .or_else(|| {
-            read(std::path::Path::new(
-                "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-            ))
-            .zip(read(std::path::Path::new(
-                "/sys/fs/cgroup/memory/memory.usage_in_bytes",
-            )))
-        });
-    if let Some((max, current)) = limit {
-        available = available.min(max.saturating_sub(current));
+    let mut found_v2 = false;
+    for dir in v2_dir.ancestors() {
+        if !dir.starts_with("/sys/fs/cgroup") {
+            break;
+        }
+        // cgroup v2 names no limit with `max`, which does not parse.
+        if let Some((max, current)) =
+            read(&dir.join("memory.max")).zip(read(&dir.join("memory.current")))
+        {
+            available = available.min(max.saturating_sub(current));
+            found_v2 = true;
+        }
+    }
+    if !found_v2 {
+        // cgroup v1 writes a limit near `i64::MAX` when unconstrained, which the minimum leaves alone.
+        if let Some((max, current)) = read(std::path::Path::new(
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        ))
+        .zip(read(std::path::Path::new(
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+        ))) {
+            available = available.min(max.saturating_sub(current));
+        }
     }
     Some(available)
 }

@@ -23,6 +23,8 @@ bigtools = { workspace = true }
 rusqlite = { workspace = true }
 bstr = { workspace = true }
 indexmap = { workspace = true }
+rustc-hash = { workspace = true }
+smallvec = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -35,7 +37,6 @@ libc = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 criterion = { workspace = true }
-smallvec = { workspace = true }
 
 [[bench]]
 name = "binary_store_bench"

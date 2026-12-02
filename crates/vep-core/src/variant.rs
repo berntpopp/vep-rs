@@ -804,11 +804,13 @@ impl InputVariant {
         kinds: &[RowKind],
     ) {
         for row in &mut self.transcript_consequences {
-            if kinds.contains(&RowKind::from(row.feature_type)) {
+            if !row.plugin_data.is_empty() && kinds.contains(&RowKind::from(row.feature_type)) {
                 row.remove_plugin_value(&key);
             }
         }
-        self.plugin_empty_strings.retain(|marked| *marked != key);
+        if !self.plugin_empty_strings.is_empty() {
+            self.plugin_empty_strings.retain(|marked| *marked != key);
+        }
         if empty_string && value.is_empty() {
             self.plugin_empty_strings.push(key.clone());
         }

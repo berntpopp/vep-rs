@@ -142,84 +142,62 @@ impl TranscriptAnnotatorPlugin {
         (low.saturating_sub(WINDOW_BEFORE).max(1), high)
     }
 
-    /// The transcript ids a row may name for `consequence`: the stable id and
-    /// the comma-separated RefSeq cross-references, none when they are `-`
-    /// (`:210-211`).
-    fn transcript_ids(consequence: &TranscriptConsequence) -> Vec<&str> {
-        let mut ids = vec![consequence.transcript_id()];
-        if let Some(refseq) = consequence.refseq().filter(|r| *r != "-") {
-            ids.extend(refseq.split(',').filter(|id| !id.is_empty()));
+    /// Check whether `id` matches the consequence's stable transcript ID or any
+    /// comma-separated RefSeq cross-reference (skipping `-`), without allocating.
+    #[inline]
+    fn consequence_has_id(consequence: &TranscriptConsequence, id: &str) -> bool {
+        if consequence.transcript_id() == id {
+            return true;
         }
-        ids
+        if let Some(refseq) = consequence.refseq().filter(|r| *r != "-") {
+            return refseq.split(',').any(|r| !r.is_empty() && r == id);
+        }
+        false
     }
 
-    /// The selected columns' values of the first row of `records` that names
-    /// one of `ids` and matches the variant's alleles, both sides trimmed of
-    /// their shared bases (`:221-238`); `Ok(None)` when no row does. Ensembl
-    /// VEP puts every row to `get_matched_variant_alleles` before it reads the
-    /// match and the transcript test together (`:222-237`), and the match dies
-    /// on a row whose reference or alternate cell `split /\t/` left undefined
-    /// (`:245-247`; ensembl-variation Utils/Sequence.pm:1230, :968), whatever
-    /// the row's transcript cell: such a row before the first matching row is
-    /// the transcript row's failure, and one after it is never reached. The die
-    /// is confined to the rows Ensembl VEP reads, two bases before the variant's
-    /// start to its end (`:218`): the rows of the wider window an insertion is
-    /// read with here are matched but never fail a row.
+    /// Returns the selected column values for `consequence` from the pre-filtered
+    /// allele-matched `candidates` of its variant, or the deferred undefined-allele
+    /// error (`bad_row`) when no preceding candidate matched.
+    #[inline]
     fn matching_values(
         &self,
-        records: &[&TabixRecord],
-        variant: &InputVariant,
-        ids: &[&str],
+        candidates: &[(Cow<'_, TabixRecord>, usize)],
+        bad_row: Option<&TabixRecord>,
+        consequence: &TranscriptConsequence,
     ) -> Result<Option<RowValues>, PluginError> {
-        let read_by_ensembl_vep = variant.start.saturating_sub(WINDOW_BEFORE).max(1)..=variant.end;
-        for record in records {
-            // The cells are counted before trimming: a whitespace-only trailing
-            // cell is a field `split /\t/` keeps and `trim=1` then empties
-            // (`:245-246`), compared as `-`.
-            let present = split_field_count(&record.columns);
-            let trimmed = self.trimmed(record);
-            // A Perl-false position cell, read after the trim, returns the match
-            // before an undefined allele dies (Sequence.pm:1173 before :1230).
-            if read_by_ensembl_vep.contains(&record.start)
-                && !allele_match::perl_false_position(&trimmed, POS_COL)
-                && allele_match::defined_alleles(record, REF_COL, ALT_COL).is_none()
-            {
-                return Err(allele_match::undefined_allele_row(NAME, &self.file, record));
-            }
-            let record = trimmed;
-            let same_transcript = record
-                .columns
+        let hit = candidates.iter().find(|(rec, _)| {
+            rec.columns
                 .get(TRANSCRIPT_COL)
-                .is_some_and(|id| ids.contains(&id.as_str()));
-            if !same_transcript
-                || !allele_match::matched_variant_alleles(
-                    &record, variant, POS_COL, REF_COL, ALT_COL,
-                )
-            {
+                .is_some_and(|id| Self::consequence_has_id(consequence, id))
+        });
+        if let Some((rec, present)) = hit {
+            Ok(Some(self.extract_row_values(rec, *present)))
+        } else if let Some(bad) = bad_row {
+            Err(allele_match::undefined_allele_row(NAME, &self.file, bad))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Build the selected columns' values for a matched record.
+    fn extract_row_values(&self, record: &TabixRecord, present: usize) -> RowValues {
+        let mut values = Vec::with_capacity(self.columns.len());
+        let mut empty_strings = Vec::new();
+        for (i, column) in self.columns.iter().enumerate() {
+            if !column.selected {
                 continue;
             }
-            // A column past the row's fields is undefined (`:250`), which
-            // Ensembl VEP writes as an empty value; a field the row has and
-            // leaves empty, or trims to nothing, is the empty string.
-            let mut values = Vec::new();
-            let mut empty_strings = Vec::new();
-            for (i, column) in self.columns.iter().enumerate() {
-                if !column.selected {
-                    continue;
-                }
-                let index = FIRST_VALUE_COL + i;
-                let value = record.columns.get(index).map_or("", String::as_str);
-                if value.is_empty() && index < present {
-                    empty_strings.push(column.key.clone());
-                }
-                values.push((column.key.clone(), value.to_string()));
+            let index = FIRST_VALUE_COL + i;
+            let value = record.columns.get(index).map_or("", String::as_str);
+            if value.is_empty() && index < present {
+                empty_strings.push(column.key.clone());
             }
-            return Ok(Some(RowValues {
-                values,
-                empty_strings,
-            }));
+            values.push((column.key.clone(), value.to_string()));
         }
-        Ok(None)
+        RowValues {
+            values,
+            empty_strings,
+        }
     }
 }
 
@@ -412,10 +390,17 @@ impl BuiltinPlugin for TranscriptAnnotatorPlugin {
             return Ok(());
         }
         let mut records: Vec<&TabixRecord> = Vec::new();
-        let mut matched: Vec<(usize, RowValues)> = Vec::new();
+        let mut candidates: Vec<(Cow<'_, TabixRecord>, usize)> = Vec::new();
         let mut first_failure = None;
         for variant in variants.iter_mut() {
             if !self.annotates_variant(variant) {
+                continue;
+            }
+            if !variant
+                .transcript_consequences
+                .iter()
+                .any(|c| self.annotates_row(c))
+            {
                 continue;
             }
             let (low, high) = Self::window(variant);
@@ -424,28 +409,54 @@ impl BuiltinPlugin for TranscriptAnnotatorPlugin {
             if records.is_empty() {
                 continue;
             }
-            matched.clear();
-            for (i, consequence) in variant.transcript_consequences.iter().enumerate() {
+            // Scan `records` once per variant instead of once per transcript
+            // row: stop at the first undefined-allele row in the Ensembl VEP
+            // window and retain only allele-matched records before it.
+            let read_by_ensembl_vep =
+                variant.start.saturating_sub(WINDOW_BEFORE).max(1)..=variant.end;
+            candidates.clear();
+            let mut bad_row: Option<&TabixRecord> = None;
+            for &record in &records {
+                let present = split_field_count(&record.columns);
+                let trimmed = self.trimmed(record);
+                if read_by_ensembl_vep.contains(&record.start)
+                    && !allele_match::perl_false_position(&trimmed, POS_COL)
+                    && allele_match::defined_alleles(record, REF_COL, ALT_COL).is_none()
+                {
+                    bad_row = Some(record);
+                    break;
+                }
+                if trimmed.columns.get(TRANSCRIPT_COL).is_some()
+                    && allele_match::matched_variant_alleles(
+                        &trimmed, variant, POS_COL, REF_COL, ALT_COL,
+                    )
+                {
+                    candidates.push((trimmed, present));
+                }
+            }
+            if candidates.is_empty() && bad_row.is_none() {
+                continue;
+            }
+            for consequence in &mut variant.transcript_consequences {
                 if !self.annotates_row(consequence) {
                     continue;
                 }
-                let ids = Self::transcript_ids(consequence);
-                match self.matching_values(&records, variant, &ids) {
-                    Ok(Some(row)) => matched.push((i, row)),
+                match self.matching_values(&candidates, bad_row, consequence) {
+                    Ok(Some(row)) => {
+                        if !consequence.plugin_empty_strings.is_empty() {
+                            consequence.plugin_empty_strings.retain(|key| {
+                                !row.values.iter().any(|(written, _)| written == key)
+                            });
+                        }
+                        consequence.plugin_data.reserve(row.values.len());
+                        consequence.plugin_data.extend(row.values);
+                        consequence.plugin_empty_strings.extend(row.empty_strings);
+                    }
                     Ok(None) => {}
-                    Err(error) => {
-                        first_failure.get_or_insert(error);
+                    Err(err) => {
+                        first_failure.get_or_insert(err);
                     }
                 }
-            }
-            for (i, row) in matched.drain(..) {
-                let consequence = &mut variant.transcript_consequences[i];
-                consequence
-                    .plugin_empty_strings
-                    .retain(|key| !row.values.iter().any(|(written, _)| written == key));
-                consequence.plugin_data.reserve(row.values.len());
-                consequence.plugin_data.extend(row.values);
-                consequence.plugin_empty_strings.extend(row.empty_strings);
             }
         }
         first_failure.map_or(Ok(()), Err)
@@ -1445,7 +1456,23 @@ mod tests {
             header: None,
         };
         let matching = |pos: &str| {
-            plugin.matching_values(&[&short(pos)], &snv(1887471, "T"), &["ENST00000421485"])
+            let mut variant = snv(1887471, "T");
+            variant
+                .transcript_consequences
+                .push(transcript_row("ENST00000421485", None));
+            let batch = BatchQueryResult::from_records(std::collections::HashMap::from([(
+                "21".to_string(),
+                std::collections::BTreeMap::from([(1887471u64, vec![short(pos)])]),
+            )]));
+            let data = PrefetchData::new(batch);
+            let mut variants = vec![variant];
+            plugin.annotate_chunk(&mut variants, 0, &data)?;
+            Ok::<Option<String>, PluginError>(
+                variants[0].transcript_consequences[0]
+                    .plugin_data
+                    .get("cells_SIFT_score")
+                    .cloned(),
+            )
         };
         assert!(matches!(matching("1887471"), Err(PluginError::Run(_))));
         assert!(matches!(matching("0"), Ok(None)));

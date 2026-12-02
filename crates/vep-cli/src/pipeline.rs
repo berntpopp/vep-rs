@@ -116,10 +116,11 @@ use crate::input_shape::CpuTopology;
 use crate::pick::{self, FilterConfig};
 use crate::render::{fills_rows, render_record, ChunkOutput};
 use crate::runner::{
-    annotate_batch, annotate_one, apply_record_rules, check_variation_reads,
-    count_indels_on_edited_models, fetch_batch, install_prefetch, mark_oversize_sv,
-    note_notations_the_reference_lacks, prewarm_chromosomes, warn_transcript_assembly_mismatches,
-    AnnotationResources, BatchPrefetch, PipelineStats, RecordWarnings,
+    annotate_batch, annotate_consequences_only, annotate_one, apply_record_rules,
+    check_variation_reads, count_indels_on_edited_models, fetch_batch, install_prefetch,
+    mark_oversize_sv, note_notations_the_reference_lacks, prewarm_chromosomes,
+    warn_transcript_assembly_mismatches, AnnotationResources, BatchPrefetch, PipelineStats,
+    RecordWarnings,
 };
 use crate::stats::RunAccumulators;
 use crate::transcript_index::{BatchTranscripts, LazyTranscriptIndexes, Reach, ShardUnreadable};
@@ -2661,6 +2662,7 @@ fn coordinate(
     // plugins keeps the batch-wide annotate and render phases; a `--custom`
     // source reads its file the same way.
     let fused = !c.resources.plugins_active() && !c.resources.custom_sources_active();
+    let can_fuse_plugins = c.resources.can_fuse_builtin_plugins();
     for staged in rx {
         let Staged {
             mut batch,
@@ -2689,15 +2691,69 @@ fn coordinate(
             }
             let mut warnings = RecordWarnings::default();
             if !batch.variants.is_empty() {
-                warnings = annotate_batch(
-                    &mut batch.variants,
-                    c.resources,
-                    c.pool,
-                    c.use_parallel,
-                    c.stats,
-                    c.stats_enabled,
-                    prefetch,
-                )?;
+                let mut annotated = false;
+                if can_fuse_plugins {
+                    if let Some(mut plugin_prefetch) = prefetch.take_plugins() {
+                        let registry = c.resources.builtin_plugins();
+                        if registry.can_fuse_batch(&plugin_prefetch) {
+                            return fused_plugins_render_batch(
+                                &mut batch,
+                                &transcripts,
+                                c,
+                                &mut spare,
+                                None,
+                                plugin_prefetch,
+                            );
+                        }
+                        // At least one plugin reads consequences in prefetch:
+                        // run consequences first, fill remaining prefetches,
+                        // then fuse plugins + post-checks + render + drop.
+                        let csq_warnings = annotate_consequences_only(
+                            &mut batch.variants,
+                            c.resources,
+                            &transcripts,
+                            c.pool,
+                            c.use_parallel,
+                            c.stats,
+                            c.stats_enabled,
+                        )?;
+                        c.pool.install(|| {
+                            registry.fill_missing_prefetch(&batch.variants, &mut plugin_prefetch)
+                        });
+                        if registry.can_fuse_batch(&plugin_prefetch) {
+                            return fused_plugins_render_batch(
+                                &mut batch,
+                                &transcripts,
+                                c,
+                                &mut spare,
+                                Some(csq_warnings),
+                                plugin_prefetch,
+                            );
+                        }
+                        // A prefetch slot returned `Err`: finish via the standard
+                        // retry path for exact failure reporting.
+                        warnings = csq_warnings;
+                        let (outcome, raised) = c.pool.install(|| {
+                            vep_core::warning_hold::holding(|| {
+                                registry.annotate_batch(&mut batch.variants, plugin_prefetch)
+                            })
+                        });
+                        crate::annotator::report_plugin_failures(outcome);
+                        warnings.place(&batch.variants, raised);
+                        annotated = true;
+                    }
+                }
+                if !annotated {
+                    warnings = annotate_batch(
+                        &mut batch.variants,
+                        c.resources,
+                        c.pool,
+                        c.use_parallel,
+                        c.stats,
+                        c.stats_enabled,
+                        prefetch,
+                    )?;
+                }
                 // The record step runs once the record rules have given every
                 // record its verdict, the intergenic rows included.
                 if c.write_ctx.filters_active {
@@ -3257,6 +3313,102 @@ fn parse_lines(
         individuals,
     } = lines;
     let line_parse = c.line_parse(individuals.as_deref());
+    let rules = c.skip_rules();
+    let mut units = std::mem::take(&mut spare.units);
+    let mut variants = spare.variants.pop().unwrap_or_default();
+    units.clear();
+    variants.clear();
+
+    let threads = c.pool.current_num_threads();
+    if items.len() >= 256 && threads > 1 {
+        // Parse and validate (`place_parsed_line`) in parallel chunks so
+        // `vep-prefetch` does not run `SkipRules::validate` serially over all
+        // records of a whole-genome batch.
+        let chunk_len = items.len().div_ceil(threads * 2).max(128);
+        type ChunkParsed = (Vec<Unit>, Vec<InputVariant>, Vec<(usize, SkipReport)>);
+        let chunks: Vec<anyhow::Result<ChunkParsed>> = c.pool.install(|| {
+            items
+                .par_chunks(chunk_len)
+                .enumerate()
+                .map(|(chunk_idx, slice)| {
+                    let start = chunk_idx * chunk_len;
+                    let mut c_units = Vec::with_capacity(slice.len());
+                    let mut c_variants = Vec::with_capacity(slice.len());
+                    let mut c_skips: Vec<(usize, SkipReport)> = Vec::new();
+                    for (local_i, item) in slice.iter().enumerate() {
+                        match item {
+                            Item::Text(span) => c_units.push(Unit::Text(span.clone())),
+                            Item::Data { span, .. } => {
+                                #[cfg(test)]
+                                panic_on_a_marked_parse_line(&text[span.clone()]);
+                                let parsed = line_parse.parse(&text[span.clone()]);
+                                let item_idx = start + local_i;
+                                let mut sink = |reported: Reported<'_>| {
+                                    c_skips.push((item_idx, reported.owned()));
+                                };
+                                place_parsed_line(
+                                    item,
+                                    parsed,
+                                    &text,
+                                    &rules,
+                                    &mut c_units,
+                                    &mut c_variants,
+                                    &mut sink,
+                                )?;
+                            }
+                        }
+                    }
+                    Ok((c_units, c_variants, c_skips))
+                })
+                .collect()
+        });
+        let chunks: Vec<ChunkParsed> = chunks.into_iter().collect::<anyhow::Result<Vec<_>>>()?;
+        let total_units: usize = chunks.iter().map(|(u, _, _)| u.len()).sum();
+        let total_variants: usize = chunks.iter().map(|(_, v, _)| v.len()).sum();
+        units.reserve(total_units);
+        variants.reserve(total_variants);
+        let mut held = reports.iter().peekable();
+        for (chunk_idx, (c_units, c_variants, c_skips)) in chunks.into_iter().enumerate() {
+            let chunk_start = chunk_idx * chunk_len;
+            let chunk_end = (chunk_start + chunk_len).min(items.len());
+            let mut skips_iter = c_skips.into_iter().peekable();
+            while held.peek().is_some_and(|&&(at, _)| at < chunk_end) || skips_iter.peek().is_some()
+            {
+                let take_held = match (held.peek(), skips_iter.peek()) {
+                    (Some(&&(h_at, _)), Some(&(s_at, _))) if h_at < chunk_end => h_at <= s_at,
+                    (Some(&&(h_at, _)), None) => h_at < chunk_end,
+                    _ => false,
+                };
+                if take_held {
+                    let (_, found) = held.next().expect("peeked");
+                    report(found.as_reported());
+                } else if let Some((_, skip)) = skips_iter.next() {
+                    report(skip.as_reported());
+                }
+            }
+            let base = variants.len();
+            for unit in c_units {
+                match unit {
+                    Unit::Text(span) => units.push(Unit::Text(span)),
+                    Unit::Record(r) => units.push(Unit::Record(r.start + base..r.end + base)),
+                }
+            }
+            variants.extend(c_variants);
+        }
+        for (_, found) in held {
+            report(found.as_reported());
+        }
+        items.clear();
+        return Ok(ParsedBatch {
+            seq,
+            text,
+            items,
+            units,
+            variants,
+            reports: Vec::new(),
+        });
+    }
+
     let parsed: Vec<ParsedLine<'_>> = c.pool.install(|| {
         items
             .par_iter()
@@ -3272,11 +3424,6 @@ fn parse_lines(
             .collect()
     });
 
-    let rules = c.skip_rules();
-    let mut units = std::mem::take(&mut spare.units);
-    let mut variants = spare.variants.pop().unwrap_or_default();
-    units.clear();
-    variants.clear();
     let mut held = reports.iter().peekable();
     for (index, (item, result)) in items.drain(..).zip(parsed).enumerate() {
         while let Some((_, found)) = held.next_if(|(at, _)| *at <= index) {
@@ -3562,9 +3709,7 @@ fn fused_task(
         transcripts,
         failure,
     } = reads;
-    let ctx = c.write_ctx;
     let resources = c.resources;
-    let filter = ctx.filters_active.then_some(ctx.filter_config);
     let mut csqs = 0u64;
     let mut warnings = RecordWarnings::default();
     for (index, variant) in slice.iter_mut().enumerate() {
@@ -3575,14 +3720,38 @@ fn fused_task(
     // A task's slice is whole records (the chunk ends at a unit end), so the
     // record rules and the record step run over it in place.
     apply_record_rules(slice, None);
-    if let Some(filter_config) = filter {
-        pick::apply_to_batch_reporting(slice, filter_config, &mut |index, text| {
-            warnings.push(index, text)
-        });
+    let chunk = finish_and_render_chunk(
+        units,
+        slice,
+        offset,
+        text,
+        c,
+        reserve,
+        transcripts,
+        &mut |index, text| warnings.push(index, text),
+    )?;
+    Ok((chunk, csqs, warnings.into_texts()))
+}
+
+/// Runs post-annotation filtering/checks, renders `units` from `slice`, and
+/// drops `slice`'s variants on the worker thread.
+#[allow(clippy::too_many_arguments)]
+fn finish_and_render_chunk(
+    units: &[Unit],
+    slice: &mut [InputVariant],
+    offset: usize,
+    text: &[u8],
+    c: &Coordinator<'_>,
+    reserve: usize,
+    transcripts: &BatchTranscripts,
+    report_warning: &mut impl FnMut(usize, String),
+) -> anyhow::Result<Chunk> {
+    let ctx = c.write_ctx;
+    let resources = c.resources;
+    if ctx.filters_active {
+        pick::apply_to_batch_reporting(slice, ctx.filter_config, report_warning);
     }
-    warn_transcript_assembly_mismatches(slice, resources, &mut |index, text| {
-        warnings.push(index, text)
-    });
+    warn_transcript_assembly_mismatches(slice, resources, report_warning);
     count_indels_on_edited_models(slice, resources);
     note_notations_the_reference_lacks(slice, resources, transcripts);
     let mut out = ChunkOutput::new(ctx, reserve);
@@ -3615,7 +3784,7 @@ fn fused_task(
     for variant in slice.iter_mut() {
         drop(std::mem::take(variant));
     }
-    Ok((out.finish(), csqs, warnings.into_texts()))
+    Ok(out.finish())
 }
 
 /// Annotates, filters, renders and frees a batch in one pass over the pool,
@@ -3683,6 +3852,124 @@ fn annotate_render_batch(
         spare.chunk_reserve = mean + mean / 4;
     }
     Ok((Rendered::batch(*seq, chunks), warnings))
+}
+
+/// Fuses all built-in chunk-capable plugins, filtering, post-annotation checks,
+/// rendering, and worker-thread variant drop into a single parallel pass over
+/// `c.pool`. When `precomputed_csq_warnings` is `None`, consequence annotation
+/// and `apply_record_rules` also run inside the same pass.
+fn fused_plugins_render_batch(
+    batch: &mut ParsedBatch,
+    transcripts: &BatchTranscripts,
+    c: &Coordinator<'_>,
+    spare: &mut Spare,
+    precomputed_csq_warnings: Option<RecordWarnings>,
+    mut plugin_prefetch: vep_builtins::registry::PluginPrefetch,
+) -> anyhow::Result<(Rendered, Vec<String>)> {
+    let ParsedBatch {
+        seq,
+        text,
+        units,
+        variants,
+        ..
+    } = batch;
+    let annotate_consequences = precomputed_csq_warnings.is_none();
+    let batch_len = variants.len();
+    let input_records: Vec<u64> = variants.iter().map(|v| v.input_record).collect();
+    let reserve = spare.chunk_reserve;
+    let tasks = unit_chunks(units, variants, fused_chunk_units(units.len(), c));
+    let text: &Vec<u8> = text;
+    let failure = ReadFailure::default();
+    let resources = c.resources;
+    let (session, raised_ahead) = resources
+        .builtin_plugins()
+        .start_fused_session(&mut plugin_prefetch, batch_len);
+
+    type FusedPluginResult = (
+        Chunk,
+        u64,
+        Vec<(usize, String)>,
+        vep_builtins::registry::FusedChunkReport,
+        Vec<(usize, String)>,
+    );
+    let results: Vec<FusedPluginResult> = c.pool.install(|| {
+        tasks
+            .into_par_iter()
+            .map(
+                |(chunk, slice, offset)| -> anyhow::Result<FusedPluginResult> {
+                    #[cfg(test)]
+                    panic_on_a_marked_record(slice);
+                    let mut csqs = 0u64;
+                    let mut csq_warnings: Vec<(usize, String)> = Vec::new();
+                    if annotate_consequences {
+                        for (local_i, variant) in slice.iter_mut().enumerate() {
+                            let (n, events) = crate::warnings::holding_events(|| {
+                                annotate_one(variant, resources, transcripts, &failure)
+                            });
+                            csqs += n;
+                            for msg in events {
+                                csq_warnings.push((offset + local_i, msg));
+                            }
+                        }
+                        apply_record_rules(slice, None);
+                    }
+                    let plugin_report = session.run_chunk(slice, offset);
+                    let mut post_warnings: Vec<(usize, String)> = Vec::new();
+                    let rendered = finish_and_render_chunk(
+                        chunk,
+                        slice,
+                        offset,
+                        text,
+                        c,
+                        reserve,
+                        transcripts,
+                        &mut |local_i, msg| post_warnings.push((offset + local_i, msg)),
+                    )?;
+                    Ok((rendered, csqs, csq_warnings, plugin_report, post_warnings))
+                },
+            )
+            .collect::<anyhow::Result<Vec<_>>>()
+    })?;
+
+    if annotate_consequences {
+        check_variation_reads(&failure)?;
+    }
+
+    let mut chunks = Vec::with_capacity(results.len());
+    let mut total_csqs = 0u64;
+    let mut warnings = precomputed_csq_warnings.unwrap_or_default();
+    let mut plugin_reports = Vec::with_capacity(results.len());
+    let mut all_post_warnings: Vec<(usize, String)> = Vec::new();
+    for (chunk, csqs, csq_w, report, post_w) in results {
+        chunks.push(chunk);
+        total_csqs += csqs;
+        for (idx, msg) in csq_w {
+            warnings.push(idx, msg);
+        }
+        plugin_reports.push(report);
+        all_post_warnings.extend(post_w);
+    }
+    let (outcome, all_held) = session.finish(plugin_reports, raised_ahead);
+    crate::annotator::report_plugin_failures(outcome);
+    warnings.place_by_ids(&input_records, all_held);
+    for (idx, msg) in all_post_warnings {
+        warnings.push(idx, msg);
+    }
+    if plugin_prefetch.has_multiple_heavy() {
+        c.pool.install(|| {
+            vep_builtins::registry::BuiltinRegistry::drop_prefetch(plugin_prefetch);
+        });
+    } else {
+        drop(plugin_prefetch);
+    }
+    if annotate_consequences && c.stats_enabled {
+        c.stats.record(batch_len as u64, total_csqs);
+    }
+    if !chunks.is_empty() {
+        let mean = chunks.iter().map(Chunk::text_len).sum::<usize>() / chunks.len();
+        spare.chunk_reserve = mean + mean / 4;
+    }
+    Ok((Rendered::batch(*seq, chunks), warnings.into_texts()))
 }
 
 /// Cuts a batch into one task per `chunk_units` units, each with the mutable
@@ -10235,5 +10522,112 @@ mod tests {
             runs_reset_by_a_drop(&units, &variants, &keep, &no_rowless_drop),
             [true, true]
         );
+    }
+
+    #[test]
+    fn parallel_parse_lines_matches_serial_with_interleaved_skips() {
+        let transcripts = LazyTranscriptIndexes::from_indexes(std::collections::HashMap::from([(
+            "21".to_string(),
+            crate::transcript_index::TranscriptIndex::new(Vec::new(), 5_000, 5_000),
+        )]));
+        let resources = crate::runner::resources_over(Arc::new(transcripts));
+        let stats = PipelineStats::new();
+        let filter_config = FilterConfig::default();
+        let extra_plan = ExtraFieldsPlan::new(vep_io::output::fields::FieldOptions::default());
+        let write_ctx = WriteContext {
+            filter_config: &filter_config,
+            filters_active: false,
+            output_format: "vep",
+            vcf_formatter: None,
+            json_formatter: None,
+            #[cfg(feature = "parquet")]
+            parquet_formatter: None,
+            tab_formatter: None,
+            extra_plan: &extra_plan,
+        };
+        let run_with = |pool: &Arc<rayon::ThreadPool>, batch: LineBatch| {
+            let c = Coordinator {
+                pool,
+                use_parallel: pool.current_num_threads() > 1,
+                resources: &resources,
+                stats: &stats,
+                stats_enabled: false,
+                run_stats: None,
+                write_ctx: &write_ctx,
+                capture_raw_input: false,
+                delimiter: &Delimiter::Tab,
+                process_ref_homs: false,
+                dont_skip: false,
+                max_sv_size: Some(10_000_000),
+                minimal: false,
+                checks: &crate::validate::NO_CHECKS,
+                progress: false,
+                mode: PipelineMode::Batched,
+                depth: PIPELINE_DEPTH,
+                task_records: None,
+            };
+            let mut reps = Vec::new();
+            let parsed = parse_lines(batch, &c, &mut Spare::default(), &mut |rep| {
+                reps.push(rep.owned())
+            })
+            .unwrap();
+            (parsed, reps)
+        };
+        let make_batch = || {
+            let mut batch = LineBatch::new(0, LineBuffers::default(), None);
+            batch.push_text(b"#CHROM\tPOS");
+            for i in 1..=320u64 {
+                if i % 50 == 0 {
+                    batch.push_text(b"#comment");
+                } else if i % 37 == 0 {
+                    batch.push_data(b"21\tbad\t.\tA\tG\t.\tPASS\t.", b"", None, i);
+                } else if i % 29 == 0 {
+                    batch.push_data(
+                        format!("21\t{}\t.\tA\tG,T\t.\tPASS\t.", 1000 + i).as_bytes(),
+                        b"",
+                        None,
+                        i,
+                    );
+                } else {
+                    batch.push_data(
+                        format!("21\t{}\t.\tA\tG\t.\tPASS\t.", 1000 + i).as_bytes(),
+                        b"",
+                        None,
+                        i,
+                    );
+                }
+                if i % 60 == 0 {
+                    let at = batch.items.len();
+                    batch
+                        .reports
+                        .push((at, SkipReport::Warning(format!("held-at-{i}"))));
+                }
+            }
+            batch
+        };
+        let pool1 = crate::annotator::build_thread_pool(1).unwrap();
+        let pool4 = crate::annotator::build_thread_pool(4).unwrap();
+        let (b1, r1) = run_with(&pool1, make_batch());
+        let (b4, r4) = run_with(&pool4, make_batch());
+        let unit_shape = |u: &Unit| match u {
+            Unit::Text(r) => (false, r.clone()),
+            Unit::Record(r) => (true, r.clone()),
+        };
+        assert_eq!(
+            b1.units.iter().map(unit_shape).collect::<Vec<_>>(),
+            b4.units.iter().map(unit_shape).collect::<Vec<_>>()
+        );
+        assert_eq!(b1.variants.len(), b4.variants.len());
+        for (v1, v4) in b1.variants.iter().zip(&b4.variants) {
+            assert_eq!(
+                (&v1.chr, v1.start, &v1.alt_alleles, v1.input_record),
+                (&v4.chr, v4.start, &v4.alt_alleles, v4.input_record)
+            );
+        }
+        assert_eq!(r1.len(), r4.len());
+        assert!(!r1.is_empty());
+        for (a, b) in r1.iter().zip(&r4) {
+            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        }
     }
 }

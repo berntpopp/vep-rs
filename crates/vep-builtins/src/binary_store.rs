@@ -1404,6 +1404,14 @@ impl BinaryAnnotator {
         let mut previous_end = initial_previous_end;
         let mut cursor = 0usize;
         let mut has_cursor = false;
+        let chunk_max_offset = intervals
+            .last()
+            .and_then(|&(_, last_end)| {
+                let idx = entries.partition_point(|entry| entry_pos(entry) <= last_end);
+                idx.checked_sub(1)
+                    .map(|i| entry_offset(&entries[i]).saturating_add(4096))
+            })
+            .unwrap_or(0);
 
         for &(m_start, m_end) in intervals {
             // A record starting at or before `previous_end` and reaching
@@ -1417,7 +1425,7 @@ impl BinaryAnnotator {
             let hi = lo + gallop_partition_point(&entries[lo..], |entry| entry_pos(entry) <= m_end);
             cursor = lo;
 
-            let hint_end = entries_hint_end(&entries[lo..hi]);
+            let hint_end = entries_hint_end(&entries[lo..hi]).max(chunk_max_offset);
             for entry in &entries[lo..hi] {
                 let mut offset = entry_offset(entry);
                 let record_count = entry_count(entry);
@@ -1471,6 +1479,14 @@ impl BinaryAnnotator {
                 let mut cursor = 0usize;
                 let mut has_cursor = false;
                 let mut last_span: Option<(u64, u64, [f64; N], u64)> = None;
+                let chunk_max_offset = chunk
+                    .last()
+                    .and_then(|&(_, last_end, _)| {
+                        let idx = entries.partition_point(|entry| entry_pos(entry) <= last_end);
+                        idx.checked_sub(1)
+                            .map(|i| entry_offset(&entries[i]).saturating_add(4096))
+                    })
+                    .unwrap_or(0);
 
                 for &(start, end, orig_idx) in chunk {
                     debug_assert!(start <= end);
@@ -1491,7 +1507,7 @@ impl BinaryAnnotator {
 
                     let mut sums = [0.0f64; N];
                     let mut count = 0u64;
-                    let hint_end = entries_hint_end(&entries[lo..hi]);
+                    let hint_end = entries_hint_end(&entries[lo..hi]).max(chunk_max_offset);
                     for entry in &entries[lo..hi] {
                         let mut offset = entry_offset(entry);
                         let record_count = entry_count(entry);
@@ -1522,10 +1538,7 @@ impl BinaryAnnotator {
             };
 
         if rayon::current_num_threads() > 1 && spans.len() >= PARALLEL_MIN_INTERVALS {
-            let chunk_size = spans
-                .len()
-                .div_ceil(rayon::current_num_threads() * 4)
-                .max(16);
+            let chunk_size = spans.len().div_ceil(rayon::current_num_threads()).max(32);
             let chunks: Vec<Vec<(usize, [f64; N], u64)>> = spans
                 .par_chunks(chunk_size)
                 .map(run_chunk)
@@ -1544,7 +1557,7 @@ impl BinaryAnnotator {
 
 /// Minimum merged intervals on one chromosome before `query_batch` fans out
 /// across the rayon pool.
-const PARALLEL_MIN_INTERVALS: usize = 64;
+const PARALLEL_MIN_INTERVALS: usize = 128;
 
 #[inline]
 fn entry_pos(entry: &[u8; POSITION_ENTRY_BYTES]) -> u64 {
@@ -1610,6 +1623,15 @@ fn find_entry_lo(
     cursor + gallop_partition_point(&entries[cursor..], |entry| entry_pos(entry) < reach)
 }
 
+#[cfg(unix)]
+thread_local! {
+    static VPD_WINDOW_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Maximum buffer capacity retained in `VPD_WINDOW_BUF` between queries.
+#[cfg(unix)]
+const VPD_WINDOW_BUF_CAP: usize = 128 * 1024;
+
 /// Buffered reader window over `.vpd` data: stateless `pread` on Unix (keeping
 /// data pages out of process `RssFile`) and zero-copy slice on other platforms.
 struct DataWindow<'a> {
@@ -1627,13 +1649,37 @@ struct DataWindow<'a> {
     bytes: &'a [u8],
 }
 
+#[cfg(unix)]
+impl Drop for DataWindow<'_> {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        if buf.capacity() > VPD_WINDOW_BUF_CAP {
+            buf = Vec::new();
+        }
+        let _ = VPD_WINDOW_BUF.try_with(|slot| {
+            if let Ok(mut cached) = slot.try_borrow_mut() {
+                if buf.capacity() > cached.capacity() {
+                    *cached = buf;
+                }
+            }
+        });
+    }
+}
+
 impl<'a> DataWindow<'a> {
     #[cfg(unix)]
     fn new(file: &'a File, file_len: u64) -> Self {
+        let buf = VPD_WINDOW_BUF
+            .try_with(|slot| {
+                slot.try_borrow_mut()
+                    .map(|mut b| std::mem::take(&mut *b))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
         Self {
             file,
             file_len,
-            buf: Vec::new(),
+            buf,
             start: 0,
             len: 0,
         }
@@ -1670,9 +1716,10 @@ impl<'a> DataWindow<'a> {
                 return Ok(&[]);
             }
             if offset >= self.start {
-                let rel = (offset - self.start) as usize;
-                if rel.checked_add(needed).is_some_and(|end| end <= self.len) {
-                    return Ok(&self.buf[rel..rel + needed]);
+                if let Ok(rel) = usize::try_from(offset - self.start) {
+                    if rel.checked_add(needed).is_some_and(|end| end <= self.len) {
+                        return Ok(&self.buf[rel..rel + needed]);
+                    }
                 }
             }
             let avail = self.file_len.saturating_sub(offset);
@@ -1749,10 +1796,7 @@ impl AnnotationStore for BinaryAnnotator {
 
             let mut chunks =
                 if rayon::current_num_threads() > 1 && merged.len() >= PARALLEL_MIN_INTERVALS {
-                    let chunk_size = merged
-                        .len()
-                        .div_ceil(rayon::current_num_threads() * 4)
-                        .max(16);
+                    let chunk_size = merged.len().div_ceil(rayon::current_num_threads()).max(32);
                     merged
                         .par_chunks(chunk_size)
                         .enumerate()
@@ -3332,7 +3376,7 @@ fn link_target(path: &Path) -> Result<PathBuf, PluginError> {
 /// `slice.partition_point(pred)` biased toward small offsets from the start of
 /// `slice`, via exponential doubling then binary search.
 #[inline]
-fn gallop_partition_point<T>(slice: &[T], mut pred: impl FnMut(&T) -> bool) -> usize {
+pub(crate) fn gallop_partition_point<T>(slice: &[T], mut pred: impl FnMut(&T) -> bool) -> usize {
     let len = slice.len();
     if len == 0 || !pred(&slice[0]) {
         return 0;

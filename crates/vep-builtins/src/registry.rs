@@ -46,6 +46,18 @@ impl PluginPrefetch {
     fn unread(plugins: usize) -> Self {
         Self((0..plugins).map(|_| None).collect(), Vec::new())
     }
+
+    /// Whether two or more plugins hold non-empty prefetched payloads worth
+    /// dropping in parallel on a worker pool.
+    #[doc(hidden)]
+    pub fn has_multiple_heavy(&self) -> bool {
+        self.0
+            .iter()
+            .filter(|slot| matches!(slot, Some(Ok(Some(_)))))
+            .take(2)
+            .count()
+            >= 2
+    }
 }
 
 /// Per-plugin timing measurements from a single `run_batch_timed` call.
@@ -233,6 +245,185 @@ fn retry_chunk_variant_by_variant(
     first_failure.map(|(loc, failure)| (loc, failure, failed_variants))
 }
 
+type PluginFailureAcc = (String, (Footprint, PluginError), usize);
+type ChunkFailure = (usize, String, (Footprint, PluginError), usize);
+
+/// Per-chunk plugin warnings, stderr lines, and failures returned by
+/// [`FusedPluginSession::run_chunk`]. Sparse by plugin index so clean chunks
+/// (the common case) allocate zero heap memory.
+#[doc(hidden)]
+pub struct FusedChunkReport {
+    warnings: Vec<(usize, Vec<Held>)>,
+    stderr: Vec<(usize, Vec<String>)>,
+    failures: Vec<ChunkFailure>,
+}
+
+/// Borrowed session for running all chunk-capable built-in plugins inside a
+/// caller-owned parallel chunk pass (e.g. fused with consequence annotation and
+/// rendering in `vep-cli`).
+#[doc(hidden)]
+pub struct FusedPluginSession<'a> {
+    plugins: &'a [Box<dyn BuiltinPlugin>],
+    prefetched: &'a [Option<Prefetched>],
+    batch_len: usize,
+}
+
+impl<'a> FusedPluginSession<'a> {
+    /// Runs every plugin in load order over one chunk of `batch_len` variants
+    /// starting at `offset`, capturing warnings, stderr lines, and failures.
+    pub fn run_chunk(&self, chunk: &mut [InputVariant], offset: usize) -> FusedChunkReport {
+        run_plugins_on_chunk(self.plugins, self.prefetched, chunk, offset, self.batch_len)
+    }
+
+    /// Merges per-chunk reports in `(plugin_idx, chunk_idx)` order, runs each
+    /// plugin's `finish_batch_warnings`, flushes captured stderr in order, and
+    /// returns the batch outcome plus all held warnings (starting with
+    /// `raised_ahead`).
+    pub fn finish(
+        self,
+        reports: Vec<FusedChunkReport>,
+        mut raised_ahead: Vec<Held>,
+    ) -> (BatchOutcome, Vec<Held>) {
+        let mut outcome = BatchOutcome::default();
+        finish_fused_reports(self.plugins, 0, reports, &mut outcome, &mut |warnings| {
+            raised_ahead.extend(warnings)
+        });
+        (outcome, raised_ahead)
+    }
+}
+
+/// Merges per-chunk [`FusedChunkReport`]s in `(plugin_idx, chunk_idx)` order,
+/// passing each plugin's finished batch warnings to `on_warnings`, flushing
+/// captured stderr lines, and appending plugin failures to `outcome`.
+fn finish_fused_reports(
+    plugins: &[Box<dyn BuiltinPlugin>],
+    run_start: usize,
+    reports: Vec<FusedChunkReport>,
+    outcome: &mut BatchOutcome,
+    on_warnings: &mut impl FnMut(Vec<Held>),
+) {
+    let has_any = reports
+        .iter()
+        .any(|r| !r.warnings.is_empty() || !r.stderr.is_empty() || !r.failures.is_empty());
+    if !has_any {
+        return;
+    }
+    let run_len = plugins.len();
+    let mut per_plugin_warnings: Vec<Vec<Held>> = vec![Vec::new(); run_len];
+    let mut per_plugin_stderr: Vec<Vec<String>> = vec![Vec::new(); run_len];
+    let mut per_plugin_failures: Vec<Option<PluginFailureAcc>> =
+        (0..run_len).map(|_| None).collect();
+
+    for report in reports {
+        for (local_i, held) in report.warnings {
+            per_plugin_warnings[local_i].extend(held);
+        }
+        for (local_i, lines) in report.stderr {
+            per_plugin_stderr[local_i].extend(lines);
+        }
+        for (local_i, first_loc, first_err, failed_count) in report.failures {
+            match &mut per_plugin_failures[local_i] {
+                Some((_, _, total)) => *total += failed_count,
+                slot @ None => *slot = Some((first_loc, first_err, failed_count)),
+            }
+        }
+    }
+
+    for (local_i, ((plugin, warnings), stderr_lines)) in plugins
+        .iter()
+        .zip(per_plugin_warnings)
+        .zip(per_plugin_stderr)
+        .enumerate()
+    {
+        if !warnings.is_empty() {
+            on_warnings(plugin.finish_batch_warnings(warnings));
+        }
+        if !stderr_lines.is_empty() {
+            crate::traits::stderr_hold::flush(stderr_lines);
+        }
+        if let Some((location, (footprint, error), failed_variants)) =
+            per_plugin_failures[local_i].take()
+        {
+            outcome.failures.push(PluginFailure {
+                plugin: plugin.name().to_string(),
+                instance: run_start + local_i,
+                error: error.with_note(&footprint.note(&location)),
+                failed_variants,
+            });
+        }
+    }
+}
+
+/// Executes `plugins` (each with a guaranteed `Some(Ok(_))` prefetch slot) over
+/// one chunk of `batch_len` variants starting at `offset`.
+fn run_plugins_on_chunk(
+    plugins: &[Box<dyn BuiltinPlugin>],
+    prefetched: &[Option<Prefetched>],
+    chunk: &mut [InputVariant],
+    offset: usize,
+    batch_len: usize,
+) -> FusedChunkReport {
+    let mut chunk_warnings: Vec<(usize, Vec<Held>)> = Vec::new();
+    let mut chunk_stderr: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut chunk_failures: Vec<ChunkFailure> = Vec::new();
+    for (local_i, (plugin, slot)) in plugins.iter().zip(prefetched.iter()).enumerate() {
+        let data_opt = match slot.as_ref() {
+            Some(Ok(opt)) => opt.as_ref(),
+            _ => unreachable!("fused run contains only Ok prefetch slots"),
+        };
+        let ((result, attempt_stderr), attempt_held) = vep_core::warning_hold::holding(|| {
+            crate::traits::stderr_hold::holding(|| match data_opt {
+                Some(data) => plugin.annotate_chunk(chunk, offset, data).map_err(|error| {
+                    let footprint = if plugin.annotate_fails_per_row() {
+                        Footprint::Rows
+                    } else {
+                        Footprint::Variant
+                    };
+                    (footprint, error)
+                }),
+                None => plugin
+                    .run_chunk(chunk)
+                    .map_err(|error| (Footprint::Rows, error)),
+            })
+        });
+        let (failure, held, stderr_lines) = match result {
+            Ok(()) => (None, attempt_held, attempt_stderr),
+            Err(chunk_failure) if batch_len < 2 => (
+                chunk
+                    .first()
+                    .map(|variant| (variant.location(), chunk_failure, 1)),
+                attempt_held,
+                attempt_stderr,
+            ),
+            Err(chunk_failure) => {
+                // Discard the failed chunk attempt's warnings and stderr so the
+                // per-variant retry raises each once regardless of chunk
+                // boundaries or thread count.
+                let ((retried, retry_stderr), retry_held) = vep_core::warning_hold::holding(|| {
+                    crate::traits::stderr_hold::holding(|| {
+                        retry_chunk_variant_by_variant(plugin.as_ref(), chunk, chunk_failure)
+                    })
+                });
+                (retried, retry_held, retry_stderr)
+            }
+        };
+        if !held.is_empty() {
+            chunk_warnings.push((local_i, held));
+        }
+        if !stderr_lines.is_empty() {
+            chunk_stderr.push((local_i, stderr_lines));
+        }
+        if let Some((first_loc, first_err, failed_count)) = failure {
+            chunk_failures.push((local_i, first_loc, first_err, failed_count));
+        }
+    }
+    FusedChunkReport {
+        warnings: chunk_warnings,
+        stderr: chunk_stderr,
+        failures: chunk_failures,
+    }
+}
+
 /// Executes a contiguous slice of chunk-capable plugins over `variants` in one
 /// shared `par_chunks_mut` pass, replaying warnings in `(plugin_idx, chunk_idx)`
 /// order and merging per-chunk failures in load order.
@@ -243,7 +434,6 @@ fn run_fused_chunk_pass(
     prefetched: &[Option<Prefetched>],
     variants: &mut [InputVariant],
 ) {
-    let run_len = plugins.len();
     for plugin in plugins {
         plugin.begin_batch();
     }
@@ -261,97 +451,19 @@ fn run_fused_chunk_pass(
     let chunk_len = if variants.len() <= 64 || threads == 1 {
         variants.len()
     } else {
-        (variants.len() / (threads * 4)).clamp(64, 512)
+        variants.len().div_ceil(threads * 2).clamp(64, 512)
     };
 
-    type PluginFailureAcc = (String, (Footprint, PluginError), usize);
-    type ChunkFailure = (usize, String, (Footprint, PluginError), usize);
-    let chunk_results: Vec<(Vec<Vec<Held>>, Vec<ChunkFailure>)> = variants
+    let chunk_results: Vec<FusedChunkReport> = variants
         .par_chunks_mut(chunk_len)
         .enumerate()
         .map(|(chunk_idx, chunk)| {
             let offset = chunk_idx * chunk_len;
-            let mut chunk_warnings: Vec<Vec<Held>> = vec![Vec::new(); run_len];
-            let mut chunk_failures: Vec<ChunkFailure> = Vec::new();
-            for (local_i, (plugin, slot)) in plugins.iter().zip(prefetched.iter()).enumerate() {
-                let data_opt = match slot.as_ref() {
-                    Some(Ok(opt)) => opt.as_ref(),
-                    _ => unreachable!("fused run contains only Ok prefetch slots"),
-                };
-                let (result, attempt_held) = vep_core::warning_hold::holding(|| match data_opt {
-                    Some(data) => plugin.annotate_chunk(chunk, offset, data).map_err(|error| {
-                        let footprint = if plugin.annotate_fails_per_row() {
-                            Footprint::Rows
-                        } else {
-                            Footprint::Variant
-                        };
-                        (footprint, error)
-                    }),
-                    None => plugin
-                        .run_chunk(chunk)
-                        .map_err(|error| (Footprint::Rows, error)),
-                });
-                let (failure, held) = match result {
-                    Ok(()) => (None, attempt_held),
-                    Err(chunk_failure) if batch_len < 2 => (
-                        chunk
-                            .first()
-                            .map(|variant| (variant.location(), chunk_failure, 1)),
-                        attempt_held,
-                    ),
-                    Err(chunk_failure) => {
-                        // Discard the failed chunk attempt's warnings so the
-                        // per-variant retry raises each warning once regardless
-                        // of chunk boundaries or thread count.
-                        vep_core::warning_hold::holding(|| {
-                            retry_chunk_variant_by_variant(plugin.as_ref(), chunk, chunk_failure)
-                        })
-                    }
-                };
-                if !held.is_empty() {
-                    chunk_warnings[local_i] = held;
-                }
-                if let Some((first_loc, first_err, failed_count)) = failure {
-                    chunk_failures.push((local_i, first_loc, first_err, failed_count));
-                }
-            }
-            (chunk_warnings, chunk_failures)
+            run_plugins_on_chunk(plugins, prefetched, chunk, offset, batch_len)
         })
         .collect();
 
-    let mut per_plugin_warnings: Vec<Vec<Held>> = vec![Vec::new(); run_len];
-    let mut per_plugin_failures: Vec<Option<PluginFailureAcc>> =
-        (0..run_len).map(|_| None).collect();
-
-    for (chunk_warnings, chunk_failures) in chunk_results {
-        for (dest, held) in per_plugin_warnings.iter_mut().zip(chunk_warnings) {
-            if !held.is_empty() {
-                dest.extend(held);
-            }
-        }
-        for (local_i, first_loc, first_err, failed_count) in chunk_failures {
-            match &mut per_plugin_failures[local_i] {
-                Some((_, _, total)) => *total += failed_count,
-                slot @ None => *slot = Some((first_loc, first_err, failed_count)),
-            }
-        }
-    }
-
-    for (local_i, (plugin, warnings)) in plugins.iter().zip(per_plugin_warnings).enumerate() {
-        if !warnings.is_empty() {
-            raise_again(plugin.finish_batch_warnings(warnings));
-        }
-        if let Some((location, (footprint, error), failed_variants)) =
-            per_plugin_failures[local_i].take()
-        {
-            outcome.failures.push(PluginFailure {
-                plugin: plugin.name().to_string(),
-                instance: run_start + local_i,
-                error: error.with_note(&footprint.note(&location)),
-                failed_variants,
-            });
-        }
-    }
+    finish_fused_reports(plugins, run_start, chunk_results, outcome, &mut raise_again);
 }
 
 /// Registry of built-in plugins.
@@ -557,6 +669,101 @@ impl BuiltinRegistry {
         PluginPrefetch(slots, raised)
     }
 
+    /// Whether every loaded built-in plugin supports chunk execution.
+    #[doc(hidden)]
+    pub fn all_chunk_capable(&self) -> bool {
+        !self.plugins.is_empty()
+            && self
+                .plugins
+                .iter()
+                .all(|plugin| plugin.supports_chunk_execution())
+    }
+
+    /// Whether `prefetch` has an `Ok` slot for every loaded plugin and every
+    /// plugin is chunk-capable, so the caller can fuse plugin execution into
+    /// its own chunk pass.
+    #[doc(hidden)]
+    pub fn can_fuse_batch(&self, prefetch: &PluginPrefetch) -> bool {
+        self.all_chunk_capable()
+            && prefetch.0.len() == self.plugins.len()
+            && prefetch
+                .0
+                .iter()
+                .all(|slot| matches!(slot.as_ref(), Some(Ok(_))))
+    }
+
+    /// Runs any prefetch slots left `None` by [`Self::prefetch_ahead`] (the
+    /// consequence-reading plugins), collecting their held warnings into
+    /// `prefetch`.
+    #[doc(hidden)]
+    pub fn fill_missing_prefetch(&self, variants: &[InputVariant], prefetch: &mut PluginPrefetch) {
+        let missing = prefetch.0.iter().filter(|slot| slot.is_none()).count();
+        if missing == 0 {
+            return;
+        }
+        let slots = std::mem::take(&mut prefetch.0);
+        let (filled, raised) = vep_core::warning_hold::holding(|| {
+            if missing == 1 {
+                self.plugins
+                    .iter()
+                    .zip(slots)
+                    .map(|(plugin, ahead)| Some(ahead.unwrap_or_else(|| plugin.prefetch(variants))))
+                    .collect()
+            } else {
+                map_in_order(self.plugins.par_iter().zip(slots), |(plugin, ahead)| {
+                    Some(ahead.unwrap_or_else(|| plugin.prefetch(variants)))
+                })
+            }
+        });
+        prefetch.0 = filled;
+        prefetch.1.extend(raised);
+    }
+
+    /// Calls `begin_batch` on every plugin and returns a borrowed session for
+    /// caller-driven fused chunk execution, along with the warnings already
+    /// held in `prefetch`.
+    #[doc(hidden)]
+    pub fn start_fused_session<'a>(
+        &'a self,
+        prefetch: &'a mut PluginPrefetch,
+        batch_len: usize,
+    ) -> (FusedPluginSession<'a>, Vec<Held>) {
+        for plugin in &self.plugins {
+            plugin.begin_batch();
+        }
+        let raised_ahead = std::mem::take(&mut prefetch.1);
+        (
+            FusedPluginSession {
+                plugins: &self.plugins,
+                prefetched: &prefetch.0,
+                batch_len,
+            },
+            raised_ahead,
+        )
+    }
+
+    /// Drops `prefetch`'s heavy `PrefetchData` payloads in parallel when two or
+    /// more plugins populated data.
+    #[doc(hidden)]
+    pub fn drop_prefetch(prefetch: PluginPrefetch) {
+        Self::drop_slots(prefetch.0);
+    }
+
+    fn drop_slots(slots: Vec<Option<Prefetched>>) {
+        let heavy: Vec<PrefetchData> = slots
+            .into_iter()
+            .filter_map(|slot| match slot {
+                Some(Ok(Some(data))) => Some(data),
+                _ => None,
+            })
+            .collect();
+        if heavy.len() >= 2 && rayon::current_num_threads() > 1 {
+            heavy.into_par_iter().for_each(drop);
+        } else {
+            drop(heavy);
+        }
+    }
+
     /// Phase 1 for the plugins whose slot `prefetch` left empty, in parallel, then
     /// phase 2 plugin by plugin in load order; every plugin whose prefetch,
     /// annotate or run_batch failed on a variant after the variant-by-variant
@@ -657,9 +864,7 @@ impl BuiltinRegistry {
             }
         }
 
-        if prefetched.iter().filter(|slot| slot.is_some()).count() >= 2 {
-            prefetched.into_par_iter().for_each(drop);
-        }
+        Self::drop_slots(prefetched);
 
         let overall_elapsed = overall_start.elapsed();
         debug!(
@@ -3471,5 +3676,114 @@ mod tests {
                 text: "missing-chr".into(),
             }]
         );
+    }
+
+    #[test]
+    fn fused_plugin_session_matches_annotate_batch_with_failures_warnings_and_stderr() {
+        struct ChunkyPlugin {
+            id: &'static str,
+            reads_csq: bool,
+            fail_at: Option<u64>,
+        }
+        impl crate::traits::sealed::Sealed for ChunkyPlugin {}
+        impl BuiltinPlugin for ChunkyPlugin {
+            fn name(&self) -> &str {
+                self.id
+            }
+            fn init(&mut self, _params: &[String]) -> Result<(), PluginError> {
+                Ok(())
+            }
+            fn header_info(&self) -> Vec<(String, String)> {
+                vec![(self.id.to_string(), "desc".to_string())]
+            }
+            fn prefetch_reads_consequences(&self) -> bool {
+                self.reads_csq
+            }
+            fn supports_chunk_execution(&self) -> bool {
+                true
+            }
+            fn prefetch(
+                &self,
+                _variants: &[InputVariant],
+            ) -> Result<Option<PrefetchData>, PluginError> {
+                Ok(Some(PrefetchData::new(42usize)))
+            }
+            fn annotate_chunk(
+                &self,
+                variants: &mut [InputVariant],
+                _offset: usize,
+                _data: &PrefetchData,
+            ) -> Result<(), PluginError> {
+                for v in variants.iter_mut() {
+                    if self.fail_at == Some(v.start) {
+                        return Err(PluginError::Run("boom".into()));
+                    }
+                    tracing::warn!(
+                        input_record = v.input_record,
+                        "{}-warn-{}",
+                        self.id,
+                        v.start
+                    );
+                    crate::traits::print_on_stderr(&format!("{}-err-{}", self.id, v.start));
+                    v.set_plugin_value(self.id.to_string(), format!("v{}", v.start), false, &[]);
+                }
+                Ok(())
+            }
+        }
+
+        let mut registry = BuiltinRegistry::new();
+        registry.plugins.push(Box::new(ChunkyPlugin {
+            id: "P1",
+            reads_csq: false,
+            fail_at: Some(20),
+        }));
+        registry.plugins.push(Box::new(ChunkyPlugin {
+            id: "P2",
+            reads_csq: true,
+            fail_at: None,
+        }));
+        let make_variants = || -> Vec<InputVariant> {
+            [10u64, 20, 30, 40]
+                .into_iter()
+                .map(|pos| {
+                    let mut v = snv_at(pos);
+                    v.input_record = pos;
+                    v
+                })
+                .collect()
+        };
+
+        // Run via standard annotate_batch.
+        let mut v_std = make_variants();
+        let pf_std = registry.prefetch_ahead(&v_std);
+        let ((out_std, err_std), warn_std) = vep_core::warning_hold::holding(|| {
+            crate::traits::stderr_hold::holding(|| registry.annotate_batch(&mut v_std, pf_std))
+        });
+
+        // Run via FusedPluginSession across two chunks.
+        let mut v_fused = make_variants();
+        let mut pf_fused = registry.prefetch_ahead(&v_fused);
+        assert!(!registry.can_fuse_batch(&pf_fused));
+        registry.fill_missing_prefetch(&v_fused, &mut pf_fused);
+        assert!(registry.can_fuse_batch(&pf_fused));
+        assert!(pf_fused.has_multiple_heavy());
+        let (session, raised_ahead) = registry.start_fused_session(&mut pf_fused, v_fused.len());
+        let (left, right) = v_fused.split_at_mut(2);
+        let r0 = session.run_chunk(left, 0);
+        let r1 = session.run_chunk(right, 2);
+        let ((out_fused, warn_fused), err_fused) =
+            crate::traits::stderr_hold::holding(|| session.finish(vec![r0, r1], raised_ahead));
+        BuiltinRegistry::drop_prefetch(pf_fused);
+
+        assert_eq!(out_std.failures.len(), out_fused.failures.len());
+        assert_eq!(
+            out_std.failures[0].failed_variants,
+            out_fused.failures[0].failed_variants
+        );
+        assert_eq!(warn_std, warn_fused);
+        assert_eq!(err_std, err_fused);
+        for (a, b) in v_std.iter().zip(&v_fused) {
+            assert_eq!(a.plugin_data, b.plugin_data);
+        }
     }
 }

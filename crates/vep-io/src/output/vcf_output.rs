@@ -18,7 +18,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use vep_core::codon::reverse_complement;
-use vep_core::consequence::TranscriptConsequence;
+use vep_core::consequence::{RowKind, TranscriptConsequence};
 use vep_core::variant::InputVariant;
 
 use crate::error::IoError;
@@ -32,18 +32,24 @@ use super::OutputFormatter;
 /// the `## vep-rs <version>` form of the text formats would be malformed.
 const VCF_IDENTITY_KEY: &str = "##vep-rs=";
 
+/// Pre-compiled metadata for one VCF CSQ subfield.
+#[derive(Clone, Copy)]
+struct VcfCompiledColumn {
+    compiled: fields::CompiledField,
+    plugin_is_list: bool,
+    is_allele: bool,
+    is_symbol: bool,
+    always_clean: bool,
+}
+
 /// VCF output formatter that adds a CSQ INFO field to original VCF lines.
 pub struct VcfOutputFormatter {
     /// Name of the INFO field (default "CSQ").
     info_field_name: String,
     /// Sub-field names within the CSQ value.
     fields: Vec<String>,
-    /// Per subfield, whether the configuration produces it; a `--fields` name
-    /// whose flag is off is an empty subfield in every entry.
-    produced: Vec<bool>,
-    /// Per subfield, whether the field is purely a plugin column (never filled
-    /// by core fields, frequencies, or declared `--custom` sources).
-    plugin_only: Vec<bool>,
+    /// Pre-compiled dispatch descriptor per subfield.
+    compiled: Vec<VcfCompiledColumn>,
     /// The subfields by name, which each entry reads its plugin values through.
     plugin_columns: fields::PluginColumns,
     /// Runtime field-selection options mirroring CLI flags.
@@ -82,21 +88,29 @@ impl VcfOutputFormatter {
         let plugin_fields = fields::plugin_field_names(&plugin_headers);
         options.set_plugin_fields(plugin_fields.iter().cloned());
         let fields = build_csq_field_list(&options, &plugin_fields, selected_fields.as_deref());
-        let produced = fields
+        let compiled = fields
             .iter()
-            .map(|f| fields::field_is_produced(f, &options))
-            .collect();
-        let plugin_only = fields
-            .iter()
-            .map(|f| fields::is_pure_plugin_field(f, &options))
+            .map(|f| {
+                let c = fields::compile_field(f, &options);
+                let always_clean = match c {
+                    fields::CompiledField::Core(core) => core.is_always_vcf_clean(&options),
+                    _ => false,
+                };
+                VcfCompiledColumn {
+                    compiled: c,
+                    plugin_is_list: fields::plugin_value_is_a_list(f),
+                    is_allele: f == "Allele",
+                    is_symbol: f == "SYMBOL",
+                    always_clean,
+                }
+            })
             .collect();
         let custom_headers = fields::custom_headers(&options.custom_sources);
         Self {
             info_field_name,
             plugin_columns: fields::PluginColumns::new(&fields, &options),
             fields,
-            produced,
-            plugin_only,
+            compiled,
             options,
             plugin_headers,
             custom_headers,
@@ -230,22 +244,49 @@ impl VcfOutputFormatter {
                     heap_pv = vec![None; pv_len];
                     &mut heap_pv
                 };
+                let mut cached_variant: Option<(*const InputVariant, RowKind, bool)> = None;
+                let mut variant_has_plugins = false;
+                let mut saved_overrides: Vec<(usize, Option<&'a str>)> = Vec::new();
                 for (k, &(variant, tc)) in rows.iter().enumerate() {
                     if k > 0 {
                         out.push(b',');
                     }
+                    let summary_row = tc.is_none() && variant.summary_terms.is_some();
+                    let kind = RowKind::of_row(tc.map(|x| x.feature_type));
+                    let key = (variant as *const InputVariant, kind, summary_row);
+                    if cached_variant != Some(key) {
+                        variant_has_plugins = self.plugin_columns.fill_variant_slice(
+                            plugin_values,
+                            variant,
+                            kind,
+                            summary_row,
+                        );
+                        cached_variant = Some(key);
+                    }
+                    let row_has_plugins = self.plugin_columns.overlay_row_slice(
+                        plugin_values,
+                        tc,
+                        &mut saved_overrides,
+                    );
                     format_csq_entry(
                         out,
                         &mut scratch,
                         plugin_values,
+                        variant_has_plugins || row_has_plugins,
+                        summary_row,
                         &self.fields,
-                        &self.produced,
-                        &self.plugin_only,
+                        &self.compiled,
                         &self.plugin_columns,
                         variant,
                         tc,
                         &self.options,
                     );
+                    if !saved_overrides.is_empty() {
+                        fields::PluginColumns::restore_row_slice(
+                            plugin_values,
+                            &mut saved_overrides,
+                        );
+                    }
                 }
             });
         }
@@ -428,6 +469,16 @@ const NEEDS_VCF_ESCAPE: [bool; 256] = {
     table
 };
 
+const NEEDS_VCF_ESCAPE_OR_NON_ASCII: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = NEEDS_VCF_ESCAPE[i] || i >= 0x80;
+        i += 1;
+    }
+    table
+};
+
 /// Escape one CSQ subfield value the way Ensembl VEP does (`OutputFactory/VCF.pm:401-404`):
 /// `,` and `|` become `&`, `;` becomes `%3B`, a run of ASCII whitespace becomes
 /// one `_`. A control character that is not whitespace, which Ensembl VEP writes as it
@@ -481,22 +532,23 @@ fn vcf_encode(out: &mut Vec<u8>, value: &str) {
 fn format_csq_entry<'a>(
     out: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
-    plugin_values: &mut [Option<&'a str>],
+    plugin_values: &[Option<&'a str>],
+    has_plugins: bool,
+    summary_row: bool,
     fields: &[String],
-    produced: &[bool],
-    plugin_only: &[bool],
+    compiled: &[VcfCompiledColumn],
     columns: &fields::PluginColumns,
     variant: &'a InputVariant,
     tc: Option<&'a TranscriptConsequence>,
     options: &FieldOptions,
 ) {
-    let has_plugins = columns.fill_slice(plugin_values, variant, tc);
     let no_custom = variant.custom_annotations.is_empty();
-    for (k, (field, produced)) in fields.iter().zip(produced).enumerate() {
+    let rev_strand = variant.strand.as_i8() < 0;
+    for (k, col) in compiled.iter().enumerate() {
         if k > 0 {
             out.push(b'|');
         }
-        if !produced {
+        if matches!(col.compiled, fields::CompiledField::Unproduced) {
             continue;
         }
         let pv = if has_plugins {
@@ -504,44 +556,99 @@ fn format_csq_entry<'a>(
         } else {
             None
         };
-        let v = match pv {
-            Some(value) if !fields::plugin_value_is_a_list(field) => Cow::Borrowed(value),
-            None if plugin_only[k] && no_custom => continue,
-            plugin_value => {
-                scratch.clear();
-                match plugin_value {
-                    Some(list) => {
-                        fields::push_joined(scratch, list.split(PLUGIN_LIST_SEPARATOR), "&")
-                    }
-                    None => fields::write_field_value_without_plugin(
-                        scratch, field, variant, tc, options, "&",
-                    ),
+        if let Some(value) = pv {
+            if !col.plugin_is_list {
+                if value.is_empty() || (value == "-" && !col.is_allele) {
+                    continue;
                 }
-                match std::str::from_utf8(scratch) {
-                    Ok(text) => Cow::Borrowed(text),
-                    Err(_) => String::from_utf8_lossy(scratch),
+                if col.is_allele && rev_strand {
+                    vcf_encode(
+                        out,
+                        &String::from_utf8_lossy(&reverse_complement(value.as_bytes())),
+                    );
+                } else if col.is_symbol
+                    && !options.no_escape
+                    && value.bytes().any(|b| b.is_ascii_whitespace() || b == 0x0B)
+                {
+                    vcf_encode(out, &value.replace(is_perl_whitespace, "%20"));
+                } else {
+                    vcf_encode(out, value);
                 }
+                continue;
             }
-        };
-        // An empty value escapes to nothing, whatever the field.
-        if v.is_empty() {
+            let start = out.len();
+            fields::push_joined(out, value.split(PLUGIN_LIST_SEPARATOR), "&");
+            finalize_vcf_subfield(out, scratch, start, col, rev_strand, options);
             continue;
         }
-        if v == "-" && field != "Allele" {
+        if matches!(col.compiled, fields::CompiledField::PurePlugin) && no_custom {
             continue;
-        } else if field == "Allele" && variant.strand.as_i8() < 0 {
-            vcf_encode(
-                out,
-                &String::from_utf8_lossy(&reverse_complement(v.as_bytes())),
-            );
-        } else if field == "SYMBOL"
-            && !options.no_escape
-            && v.bytes().any(|b| b.is_ascii_whitespace() || b == 0x0B)
-        {
-            vcf_encode(out, &v.replace(is_perl_whitespace, "%20"));
-        } else {
-            vcf_encode(out, &v);
         }
+        let start = out.len();
+        if !summary_row {
+            if let fields::CompiledField::Core(core) = col.compiled {
+                fields::write_fast_core_field(out, core, variant, tc, options, "&");
+                if out.len() == start || col.always_clean {
+                    continue;
+                }
+                finalize_vcf_subfield(out, scratch, start, col, rev_strand, options);
+                continue;
+            }
+        }
+        fields::write_field_value_without_plugin(out, &fields[k], variant, tc, options, "&");
+        if out.len() == start {
+            continue;
+        }
+        finalize_vcf_subfield(out, scratch, start, col, rev_strand, options);
+    }
+}
+
+/// Validates or escapes the bytes written into `out[start..]` for one CSQ
+/// subfield: clean ASCII stays in place with zero copy or UTF-8 validation.
+#[inline]
+fn finalize_vcf_subfield(
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    start: usize,
+    col: &VcfCompiledColumn,
+    rev_strand: bool,
+    options: &FieldOptions,
+) {
+    let written = &out[start..];
+    if written.is_empty() {
+        return;
+    }
+    if written == b"-" && !col.is_allele {
+        out.truncate(start);
+        return;
+    }
+    let rev_allele = col.is_allele && rev_strand;
+    if !rev_allele
+        && !written
+            .iter()
+            .any(|&b| NEEDS_VCF_ESCAPE_OR_NON_ASCII[b as usize])
+    {
+        return;
+    }
+    scratch.clear();
+    scratch.extend_from_slice(written);
+    out.truncate(start);
+    let v = match std::str::from_utf8(scratch) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => String::from_utf8_lossy(scratch),
+    };
+    if rev_allele {
+        vcf_encode(
+            out,
+            &String::from_utf8_lossy(&reverse_complement(v.as_bytes())),
+        );
+    } else if col.is_symbol
+        && !options.no_escape
+        && v.bytes().any(|b| b.is_ascii_whitespace() || b == 0x0B)
+    {
+        vcf_encode(out, &v.replace(is_perl_whitespace, "%20"));
+    } else {
+        vcf_encode(out, &v);
     }
 }
 
@@ -1605,14 +1712,32 @@ mod tests {
         let fields = ["SYMBOL".to_string(), "SYMBOL_SOURCE".to_string()];
         let entry = |options: &FieldOptions| {
             let mut out = Vec::new();
-            let mut pv = [None; 2];
+            let pv = [None; 2];
+            let compiled: Vec<VcfCompiledColumn> = fields
+                .iter()
+                .map(|f| {
+                    let c = fields::compile_field(f, options);
+                    let always_clean = match c {
+                        fields::CompiledField::Core(core) => core.is_always_vcf_clean(options),
+                        _ => false,
+                    };
+                    VcfCompiledColumn {
+                        compiled: c,
+                        plugin_is_list: fields::plugin_value_is_a_list(f),
+                        is_allele: f == "Allele",
+                        is_symbol: f == "SYMBOL",
+                        always_clean,
+                    }
+                })
+                .collect();
             format_csq_entry(
                 &mut out,
                 &mut Vec::new(),
-                &mut pv,
+                &pv,
+                false,
+                false,
                 &fields,
-                &[true, true],
-                &[false, false],
+                &compiled,
                 &fields::PluginColumns::new(&fields, options),
                 &variant,
                 Some(&tc),

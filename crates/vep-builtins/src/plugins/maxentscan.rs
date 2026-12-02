@@ -1192,6 +1192,35 @@ impl MaxEntScanPlugin {
         {
             return None;
         }
+        // In default mode (canonical MES only), non-SNVs and SNVs that overlap
+        // no intron's donor/acceptor window produce no fields; skip FASTA and
+        // feature_seq allocations completely for those ~90% of variants.
+        if !self.swa && !self.ncss {
+            if variant.start != variant.end {
+                return None;
+            }
+            let (vf_start, vf_end) = (variant.start as i64, variant.end as i64);
+            let any_hit = variant.transcript_consequences.iter().any(|tc| {
+                if !self.annotates_row(tc) {
+                    return false;
+                }
+                let Some(ctx) = tc.loftee_context() else {
+                    return false;
+                };
+                ctx.introns.iter().any(|intron| {
+                    if intron.start > intron.end {
+                        return false;
+                    }
+                    let donor = donor_of_intron(intron, ctx.strand);
+                    let acceptor = acceptor_of_intron(intron, ctx.strand);
+                    overlap(vf_start, vf_end, donor.0, donor.1)
+                        || overlap(vf_start, vf_end, acceptor.0, acceptor.1)
+                })
+            });
+            if !any_hit {
+                return None;
+            }
+        }
         let chr_start = variant
             .start
             .min(variant.end)
@@ -1208,10 +1237,7 @@ impl MaxEntScanPlugin {
             chr_start: chr_start as i64,
             bases,
         };
-        let feature_seqs = [
-            Self::feature_seq(variant, 1),
-            Self::feature_seq(variant, -1),
-        ];
+        let mut feature_seqs: [Option<Vec<u8>>; 2] = [None, None];
         let mut swa_cache: [Option<Result<Fields, Died>>; 2] = [None, None];
         for tc_idx in 0..variant.transcript_consequences.len() {
             let tc = &variant.transcript_consequences[tc_idx];
@@ -1222,13 +1248,15 @@ impl MaxEntScanPlugin {
                 continue;
             };
             let side = usize::from(ctx.strand < 0);
+            let feature_seq =
+                feature_seqs[side].get_or_insert_with(|| Self::feature_seq(variant, ctx.strand));
             let row = Row {
                 tables,
                 fasta,
                 window: &window,
                 variant,
                 strand: ctx.strand,
-                feature_seq: &feature_seqs[side],
+                feature_seq,
                 verbose: self.verbose,
             };
             let fields = match self.row_fields(&row, tc, ctx, &mut swa_cache[side], ncss_cache) {

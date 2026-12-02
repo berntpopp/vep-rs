@@ -1572,9 +1572,6 @@ impl LazyTranscriptIndexes {
             gencode: tally,
         } = crate::json_cache::merge_shards(parsed.into_values().map(Ok).collect(), &paths)
             .map_err(|cause| ShardUnreadable::from_load(chr, cause))?;
-        if txs.iter().any(|transcript| transcript.db_id.is_none()) {
-            return Ok(None);
-        }
         if let Some(reference) = &self.reference {
             crate::json_cache::pair_completed_stop_codons(&mut txs, reference);
         }
