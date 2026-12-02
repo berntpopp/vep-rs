@@ -2819,7 +2819,6 @@ dependencies = [
  "clap",
  "flate2",
  "noodles",
- "noodles-bgzf",
  "serde_json",
  "tempfile",
  "tracing",
