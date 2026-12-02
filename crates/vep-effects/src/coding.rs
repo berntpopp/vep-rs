@@ -6846,16 +6846,12 @@ impl<'a> PerlCodingEval<'a> {
             (Some(s), Some(e)) if s > 0 && e > 0 => Some((s as i64, e as i64)),
             _ => None,
         };
-        let frameshift_introns: Vec<(i64, i64)> = if transcript.facts().has_frameshift_intron {
-            transcript
-                .introns
-                .iter()
-                .filter(|i| (i.end as i64 - i.start as i64).abs() <= 12)
-                .map(|i| (i.start as i64, i.end as i64))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let frameshift_introns: Vec<(i64, i64)> = transcript
+            .introns
+            .iter()
+            .filter(|i| (i.end as i64 - i.start as i64).abs() <= 12)
+            .map(|i| (i.start as i64, i.end as i64))
+            .collect();
         let table = codon_table_for(transcript);
         let pep_seq = transcript_peptide(vefc.peptide.as_deref(), cds, table);
         let start_codon_stands = start_codon_opens(transcript, &pep_seq);

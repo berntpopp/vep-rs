@@ -2553,7 +2553,9 @@ impl<'a> PreadBlockReader<'a> {
         while self.filled < needed {
             match self
                 .file
-                .read_at(&mut self.buf[self.filled..], self.read_offset)
+                // A buffer reused from a longer span keeps its length, so the
+                // read stops at this span's own size.
+                .read_at(&mut self.buf[self.filled..target_cap], self.read_offset)
             {
                 Ok(0) => break,
                 Ok(n) => {

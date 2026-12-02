@@ -570,15 +570,14 @@ fn later_allele_terms_or_notation(
 ) -> Res<bool> {
     let taken = |field: &str| later_allele_shared_shift(e, a, field, record_rows, sequences);
     if field_named(name, &HGVSP_FIELDS) {
-        let named =
-            |entry: &Entry, patterns: &[&str]| -> std::collections::BTreeMap<String, String> {
-                entry
-                    .fields
-                    .iter()
-                    .filter(|(field, _)| field_named(field, patterns))
-                    .map(|(field, value)| (field.to_ascii_lowercase(), value.to_string()))
-                    .collect()
-            };
+        let named = |entry: &Entry, patterns: &[&str]| -> Vec<(String, String)> {
+            entry
+                .fields
+                .iter()
+                .filter(|(field, _)| field_named(field, patterns))
+                .map(|(field, value)| (field.to_ascii_lowercase(), value.to_string()))
+                .collect()
+        };
         let shared: [&[&str]; 3] = [&CDNA_POSITION_FIELDS, &HGVSC_FIELDS, &HGVS_OFFSET_FIELDS];
         let (ev, av) = (field_of(e, &HGVSP_FIELDS), field_of(a, &HGVSP_FIELDS));
         let (expected_name, _, expected_description) = pytext::rpartition(ev, ":p.");

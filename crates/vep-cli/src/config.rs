@@ -1001,8 +1001,6 @@ pub struct Config {
     /// Batches a pipeline stage may hold ahead of the next one
     /// (`--pipeline_depth`, resolved).
     pub pipeline_depth: usize,
-    /// Whether `--pipeline_depth` was set explicitly to a non-zero value.
-    pub(crate) pipeline_depth_given: bool,
     /// Input records per pool task; `None` is the built-in sizing
     /// (`--render_task_records 0`).
     pub render_task_records: Option<usize>,
@@ -1611,7 +1609,6 @@ impl Config {
             distance,
             pipeline_mode: args.pipeline_mode.parse().unwrap_or_default(),
             pipeline_depth: resolve_pipeline_depth(args.pipeline_depth),
-            pipeline_depth_given: args.pipeline_depth != 0,
             render_task_records: resolve_render_task_records(args.render_task_records),
             writer_strategy: args.writer_strategy.parse().unwrap_or_default(),
             output_buffer_size: resolve_output_buffer_size(args.output_buffer_size),
@@ -1799,7 +1796,6 @@ impl Default for Config {
             distance: (5000, 5000),
             pipeline_mode: PipelineMode::Streaming,
             pipeline_depth: crate::pipeline::PIPELINE_DEPTH,
-            pipeline_depth_given: false,
             render_task_records: None,
             writer_strategy: WriterStrategy::Buffered,
             output_buffer_size: crate::runner::OUTPUT_BUFFER_BYTES,

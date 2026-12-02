@@ -190,11 +190,6 @@ fn retry_chunk_variant_by_variant(
     chunk: &mut [InputVariant],
     chunk_failure: (Footprint, PluginError),
 ) -> Option<(String, (Footprint, PluginError), usize)> {
-    if chunk.len() < 2 {
-        return chunk
-            .first()
-            .map(|variant| (variant.location(), chunk_failure, 1));
-    }
     let count_after_first = matches!(chunk_failure.0, Footprint::Rows);
     let mut failed_variants = 0usize;
     let mut first_failure: Option<(String, (Footprint, PluginError))> = None;
@@ -259,6 +254,9 @@ fn run_fused_chunk_pass(
         return;
     }
 
+    // A batch of one keeps its failure as `apply_prefetched` does; a chunk of
+    // one from a longer batch is retried alone, as the unfused pass retries it.
+    let batch_len = variants.len();
     let threads = rayon::current_num_threads().max(1);
     let chunk_len = if variants.len() <= 64 || threads == 1 {
         variants.len()
@@ -295,7 +293,7 @@ fn run_fused_chunk_pass(
                 });
                 let (failure, held) = match result {
                     Ok(()) => (None, attempt_held),
-                    Err(chunk_failure) if chunk.len() < 2 => (
+                    Err(chunk_failure) if batch_len < 2 => (
                         chunk
                             .first()
                             .map(|variant| (variant.location(), chunk_failure, 1)),

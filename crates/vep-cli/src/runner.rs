@@ -3209,7 +3209,6 @@ impl Runner {
             checks: &checks,
             mode: self.config.pipeline_mode,
             depth: self.config.pipeline_depth,
-            depth_given: self.config.pipeline_depth_given,
             task_records: self.config.render_task_records,
         };
 
