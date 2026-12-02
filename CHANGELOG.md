@@ -58,9 +58,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Start-column tabix reads inflate only blocks holding queried rows, skipping a damaged block between them: half the wall time on an exome with 30 plugins, 8 percent less on ClinVar.
   - Start-column tabix reads use `pread` on a shared handle, and `dbscSNV`, `gnomADMt`, `GWAS`, `SpliceVault` and `UTRAnnotator` annotate a batch's variants side by side.
   - A `.vpd` batch query merges only adjacent intervals, advises random access on its data map and queries sorted chunks in parallel with a monotonic cursor.
+  - Built-in plugins fuse into one parallel chunk pass and tabix uses thread-local libdeflate, direct index lookup and sorted bisection: 39 percent less wall time on ClinVar with 30 plugins.
+  - A `.vpd` store reads data via buffered `pread` with an O(1) cursor and zero-copy `gnomADc` aggregation: 57 percent lower RSS and 7 percent less wall time on ClinVar `gnomADc`.
 - HGVS, SPDI and identifiers
   - An allele's alternate coding sequence is translated once for its protein notation and stop-codon tests: 11 percent less wall time on whole-genome ClinVar with `--hgvs`, 16 threads.
   - Codon translation uses a byte table and HGVS coding substitution avoids intermediate allocations: 20 percent less wall time on genome-wide ClinVar core, 16 threads.
+  - Coding evaluation defers UTR slicing and HGVS uses indexed exon bisection and single-buffer formatting: 10 percent less wall time on genome-wide ClinVar core, 16 threads.
 - Caches, reference FASTA and the cache tools
   - A `.json.gz` cache shard inflates in one libdeflate call: a 46,757-variant exome on gzip shards takes 18 percent less wall time from a warm page cache, 16 threads.
   - Two prewarm loads run at once, one merging while the next parses: 31 percent less wall time on a 46,757-variant exome (7 percent from a cold page cache), 16 threads.

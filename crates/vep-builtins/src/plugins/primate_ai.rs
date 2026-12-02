@@ -47,12 +47,10 @@
 use std::path::Path;
 
 use indexmap::IndexMap;
-use rayon::prelude::*;
 use tracing::{debug, info};
 
 use crate::annotation_store::{check_table_or_store, open_best_store_with, AnnotationStore};
 use crate::params::PluginParams;
-use crate::pool_pass::map_in_order;
 use crate::tabix::{
     allele_match, header_lines, split_field_count, table_contig, BatchQueryResult, TabixAnnotator,
     TabixConfig, TabixRecord,
@@ -328,33 +326,34 @@ impl BuiltinPlugin for PrimateAiPlugin {
         Ok(Some(PrefetchData::new(store.query_batch(&regions)?)))
     }
 
-    fn annotate(
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
         &self,
         variants: &mut [InputVariant],
-        data: PrefetchData,
+        _offset: usize,
+        data: &PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch: BatchQueryResult = data.downcast()?;
+        let batch: &BatchQueryResult = data.downcast_ref()?;
         if batch.is_empty() {
             return Ok(());
         }
-        // A variant reads the batch's records alone, so the variants run side
-        // by side; the first failure is the first in variant order.
-        map_in_order(variants.par_iter_mut(), |variant| {
+        let mut first_error = None;
+        for variant in variants.iter_mut() {
             if !self.annotates_variant(variant) {
-                return Ok(());
+                continue;
             }
             let Some(alt) = Self::scorable_alt(variant) else {
-                return Ok(());
+                continue;
             };
             let (start, end) = Self::span(variant);
             match self.first_score(
-                batch.lookup(table_contig(variant, self.assembly), start, end),
+                batch.lookup_iter(table_contig(variant, self.assembly), start, end),
                 (start, end),
                 alt,
             ) {
-                // An empty score `first_score` returns is a cell with a filled
-                // cell after it, Ensembl VEP's empty string (`PrimateAI.pm:196`,
-                // `:204-207`), which the record names.
                 Ok(Some(score)) => {
                     variant.set_plugin_value(
                         FIELD.to_string(),
@@ -364,13 +363,20 @@ impl BuiltinPlugin for PrimateAiPlugin {
                     );
                 }
                 Ok(None) => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
-            Ok(())
-        })
-        .into_iter()
-        .find(Result::is_err)
-        .unwrap_or(Ok(()))
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn annotate(
+        &self,
+        variants: &mut [InputVariant],
+        data: PrefetchData,
+    ) -> Result<(), PluginError> {
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {

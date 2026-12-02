@@ -390,6 +390,33 @@ impl BuiltinPlugin for ConservationPlugin {
         )))
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
+        &self,
+        variants: &mut [InputVariant],
+        offset: usize,
+        data: &PrefetchData,
+    ) -> Result<(), PluginError> {
+        let scores: &Scores = data.downcast_ref()?;
+        let end = offset + variants.len();
+        let start_i = scores.partition_point(|(index, _)| *index < offset);
+        for (index, score) in &scores[start_i..] {
+            if *index >= end {
+                break;
+            }
+            variants[*index - offset].set_plugin_value(
+                FIELD.to_string(),
+                score.clone(),
+                false,
+                self.feature_types(),
+            );
+        }
+        Ok(())
+    }
+
     fn annotate(
         &self,
         variants: &mut [InputVariant],

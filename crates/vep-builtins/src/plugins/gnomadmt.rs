@@ -628,39 +628,53 @@ impl BuiltinPlugin for GnomadMtPlugin {
         Ok(Some(PrefetchData::new(store.query_batch(&regions)?)))
     }
 
-    fn annotate(
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
         &self,
         variants: &mut [InputVariant],
-        data: PrefetchData,
+        _offset: usize,
+        data: &PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch: BatchQueryResult = data.downcast()?;
+        let batch: &BatchQueryResult = data.downcast_ref()?;
         if batch.is_empty() {
             return Ok(());
         }
-        let errors = crate::pool_pass::map_in_order(variants, |variant| {
+        let mut records: Vec<&TabixRecord> = Vec::new();
+        let mut first_error = None;
+        for variant in variants.iter_mut() {
             if !self.annotates_variant(variant) {
-                return None;
+                continue;
             }
             let (low, high) = Self::window(variant);
-            let records = batch.lookup(table_contig(variant, self.assembly), low, high);
+            records.clear();
+            records.extend(batch.lookup_iter(table_contig(variant, self.assembly), low, high));
             if records.is_empty() {
-                return None;
+                continue;
             }
             match self.matching_values(&records, variant) {
                 Ok(Some(values)) => {
                     for (key, value) in values {
                         variant.set_plugin_value(key, value, false, self.feature_types());
                     }
-                    None
                 }
-                Ok(None) => None,
-                Err(error) => Some(error),
+                Ok(None) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
-        });
-        match errors.into_iter().flatten().next() {
-            Some(error) => Err(error),
-            None => Ok(()),
         }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn annotate(
+        &self,
+        variants: &mut [InputVariant],
+        data: PrefetchData,
+    ) -> Result<(), PluginError> {
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {

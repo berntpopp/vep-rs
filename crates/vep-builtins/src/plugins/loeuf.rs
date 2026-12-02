@@ -33,8 +33,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rayon::prelude::*;
-
 use indexmap::IndexMap;
 use tracing::debug;
 
@@ -128,46 +126,47 @@ struct GeneRow {
     loeuf_split: bool,
 }
 
-/// One chromosome of the table: its rows by the start the region query files
-/// them at, each start's in file order, and the longest span among them.
+/// One chromosome of the table: its rows in ascending filed-at key order,
+/// each key's in file order, and the longest span among them.
 struct Contig {
-    rows: BTreeMap<u64, Vec<GeneRow>>,
+    keys: Vec<u64>,
+    rows: Vec<GeneRow>,
     longest_span: u64,
 }
 
 impl Contig {
-    fn of(records: BTreeMap<u64, Vec<TabixRecord>>, layout: Layout) -> Self {
+    fn of((keys, records): (Vec<u64>, Vec<TabixRecord>), layout: Layout) -> Self {
         let mut longest_span = 0;
         let rows = records
-            .into_iter()
-            .map(|(filed_at, records)| {
-                let rows = records
-                    .iter()
-                    .map(|record| {
-                        longest_span = longest_span.max(record.end.saturating_sub(record.start));
-                        let text = |index| cell(record, index).map(Box::from);
-                        GeneRow {
-                            end: record.end,
-                            transcript: text(layout.transcript),
-                            gene_id: text(layout.gene_id),
-                            loeuf: text(layout.loeuf),
-                            loeuf_split: layout.loeuf < split_field_count(&record.columns),
-                        }
-                    })
-                    .collect();
-                (filed_at, rows)
+            .iter()
+            .map(|record| {
+                longest_span = longest_span.max(record.end.saturating_sub(record.start));
+                let text = |index| cell(record, index).map(Box::from);
+                GeneRow {
+                    end: record.end,
+                    transcript: text(layout.transcript),
+                    gene_id: text(layout.gene_id),
+                    loeuf: text(layout.loeuf),
+                    loeuf_split: layout.loeuf < split_field_count(&record.columns),
+                }
             })
             .collect();
-        Self { rows, longest_span }
+        Self {
+            keys,
+            rows,
+            longest_span,
+        }
     }
 
     /// The rows whose span overlaps `start..=end`, in the order
     /// `BatchQueryResult::lookup` gives the records of a region query.
     fn overlapping(&self, start: u64, end: u64) -> Vec<&GeneRow> {
         let (start, end) = normalize_range_bounds(start, end);
-        self.rows
-            .range(start.saturating_sub(self.longest_span)..=end)
-            .flat_map(|(_, rows)| rows)
+        let reach = start.saturating_sub(self.longest_span);
+        let lo = self.keys.partition_point(|&k| k < reach);
+        let hi = lo + self.keys[lo..].partition_point(|&k| k <= end);
+        self.rows[lo..hi]
+            .iter()
             .filter(|row| row.end >= start)
             .collect()
     }
@@ -433,24 +432,27 @@ impl BuiltinPlugin for LoeufPlugin {
         Ok(Some(PrefetchData::new(contigs)))
     }
 
-    fn annotate(
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
         &self,
         variants: &mut [InputVariant],
-        data: PrefetchData,
+        _offset: usize,
+        data: &PrefetchData,
     ) -> Result<(), PluginError> {
-        let contigs: HashMap<String, Arc<Contig>> = data.downcast()?;
-        // A variant's rows read the batch's contigs alone, so the variants run
-        // side by side on the run's pool.
-        variants.par_iter_mut().for_each(|variant| {
+        let contigs: &HashMap<String, Arc<Contig>> = data.downcast_ref()?;
+        for variant in variants.iter_mut() {
             if variant.is_structural {
-                return;
+                continue;
             }
             let Some(contig) = contigs.get(table_contig(variant, self.assembly)) else {
-                return;
+                continue;
             };
             let records = contig.overlapping(variant.start, variant.end);
             if records.is_empty() {
-                return;
+                continue;
             }
             for tc in &mut variant.transcript_consequences {
                 if !self.annotates_row(tc) || is_flanking_row(tc) {
@@ -464,8 +466,16 @@ impl BuiltinPlugin for LoeufPlugin {
                     }
                 }
             }
-        });
+        }
         Ok(())
+    }
+
+    fn annotate(
+        &self,
+        variants: &mut [InputVariant],
+        data: PrefetchData,
+    ) -> Result<(), PluginError> {
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {

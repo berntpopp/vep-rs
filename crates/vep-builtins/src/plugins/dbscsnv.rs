@@ -325,46 +325,59 @@ impl BuiltinPlugin for DbscSnvPlugin {
         Ok(Some(PrefetchData::new(batch)))
     }
 
-    fn annotate(
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
         &self,
         variants: &mut [InputVariant],
-        data: PrefetchData,
+        _offset: usize,
+        data: &PrefetchData,
     ) -> Result<(), PluginError> {
-        use rayon::prelude::*;
-        let batch: BatchQueryResult = data.downcast()?;
+        let batch: &BatchQueryResult = data.downcast_ref()?;
         if batch.is_empty() {
             return Ok(());
         }
-        variants.par_iter_mut().for_each(|variant| {
+        let mut records: Vec<&TabixRecord> = Vec::new();
+        for variant in variants.iter_mut() {
             if !self.annotates_variant(variant) || variant.start != variant.end {
-                return;
+                continue;
             }
-            let records = batch.lookup(
+            records.clear();
+            records.extend(batch.lookup_iter(
                 table_contig(variant, self.assembly),
                 variant.start,
                 variant.end,
-            );
+            ));
             if records.is_empty() {
-                return;
+                continue;
             }
             let scores = self.scores(variant, &records);
             if scores.values.is_empty() {
-                return;
+                continue;
             }
             for tc in &mut variant.transcript_consequences {
                 if self.annotates_row(tc) {
-                    // A later plugin's value replaces an earlier one under the
-                    // same key (OutputFactory.pm:2239-2240), its mark too.
                     tc.plugin_empty_strings
                         .retain(|key| !scores.values.contains_key(key));
+                    tc.plugin_data.reserve(scores.values.len());
                     tc.plugin_data
                         .extend(scores.values.iter().map(|(k, v)| (k.clone(), v.clone())));
                     tc.plugin_empty_strings
                         .extend(scores.empty_strings.iter().cloned());
                 }
             }
-        });
+        }
         Ok(())
+    }
+
+    fn annotate(
+        &self,
+        variants: &mut [InputVariant],
+        data: PrefetchData,
+    ) -> Result<(), PluginError> {
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {

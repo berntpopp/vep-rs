@@ -293,9 +293,15 @@ impl BamEditStatus {
 #[derive(Debug, Default)]
 pub struct TranscriptDerived {
     facts: OnceLock<TranscriptFacts>,
-    ordinals: OnceLock<Box<FeatureOrdinals>>,
+    extras: OnceLock<Box<DerivedExtras>>,
     spliced_seq: OnceLock<Option<Box<str>>>,
     refseq_alignment: OnceLock<Option<Arc<RefSeqAlignment>>>,
+}
+
+#[derive(Debug, Default)]
+struct DerivedExtras {
+    ordinals: OnceLock<FeatureOrdinals>,
+    loftee_ctx: OnceLock<crate::consequence::LofteeContext>,
 }
 
 /// What a RefSeq model's attributes record of its alignment to the genome,
@@ -1184,8 +1190,22 @@ impl Transcript {
     /// shared by every later one.
     pub fn feature_ordinals(&self) -> &FeatureOrdinals {
         self.derived
+            .extras
+            .get_or_init(Default::default)
             .ordinals
-            .get_or_init(|| Box::new(FeatureOrdinals::compute(self)))
+            .get_or_init(|| FeatureOrdinals::compute(self))
+    }
+
+    /// The transcript's [`LofteeContext`](crate::consequence::LofteeContext),
+    /// computed on the first call and shared by every later plugin lookup
+    /// against this transcript.
+    #[doc(hidden)]
+    pub fn loftee_context(&self) -> &crate::consequence::LofteeContext {
+        self.derived
+            .extras
+            .get_or_init(Default::default)
+            .loftee_ctx
+            .get_or_init(|| crate::consequence::LofteeContext::from_transcript(self))
     }
 
     /// The spliced cDNA the cache holds for the transcript: the edited cDNA a

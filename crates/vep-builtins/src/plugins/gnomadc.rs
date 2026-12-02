@@ -22,16 +22,16 @@
 //!
 //! **Usage:** `--plugin gnomADc,/path/to/gnomad.coverage.tsv.gz`
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use indexmap::IndexMap;
-use rayon::prelude::*;
 use tracing::debug;
 
-use crate::annotation_store::{open_best_store_with, AnnotationStore};
+use crate::annotation_store::{open_backend, AnnotationStore, Backend};
 use crate::params::PluginParams;
 use crate::perl_format;
-use crate::tabix::{table_contig, BatchQueryResult, TabixAnnotator, TabixConfig, TabixRecord};
+use crate::tabix::{table_contig, BatchQueryResult, TabixAnnotator, TabixConfig};
 use crate::traits::{BuiltinPlugin, PluginError, PrefetchData};
 use vep_core::assembly::Assembly;
 use vep_core::consequence::{RowKind, TranscriptConsequence};
@@ -104,10 +104,24 @@ fn numeric(cell: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
+fn numeric_bytes(raw: &[u8]) -> f64 {
+    match std::str::from_utf8(raw) {
+        Ok(s) => numeric(s),
+        Err(_) => numeric(&String::from_utf8_lossy(raw)),
+    }
+}
+
+/// Prefetched coverage data for one batch: either tabix records or pre-summed
+/// per-variant totals read directly from `.vpd` bytes without allocating records.
+enum GnomadcPrefetch {
+    Table(BatchQueryResult),
+    Store(Vec<Option<([f64; MAX_VALUE_COLUMNS], u64)>>),
+}
+
 /// gnomAD coverage statistics plugin.
 pub struct GnomadcPlugin {
-    /// Annotation store, initialized after `init()` is called.
-    store: Option<Box<dyn AnnotationStore>>,
+    /// Annotation backend, initialized after `init()` is called.
+    backend: Option<Backend>,
     /// The output key of each value column, from the third column on.
     keys: Vec<String>,
     /// The run's assembly, which names a mitochondrial record's contig to the
@@ -125,7 +139,7 @@ impl GnomadcPlugin {
     /// Create an uninitialized gnomADc plugin.
     pub fn new() -> Self {
         Self {
-            store: None,
+            backend: None,
             keys: Vec::new(),
             assembly: None,
         }
@@ -145,26 +159,14 @@ impl GnomadcPlugin {
             .collect()
     }
 
-    /// Writes each value column's mean over `records`, in key order, into the
-    /// variant's fields with four decimals (`:167-175`). A record short of a
-    /// column adds nothing to that column's sum and still counts toward its
-    /// divisor, as Perl's undefined value does. The sums live on the stack and
-    /// the map is sized once, so a variant costs the key and value strings
-    /// alone beyond the lookup.
-    fn write_means(&self, records: &[&TabixRecord], variant: &mut InputVariant) {
-        let mut sums = [0.0f64; MAX_VALUE_COLUMNS];
-        let sums = &mut sums[..self.keys.len()];
-        for record in records {
-            for (sum, cell) in sums.iter_mut().zip(record.columns.iter().skip(2)) {
-                *sum += numeric(cell);
-            }
-        }
-        let count = records.len() as f64;
+    /// Writes each value column's mean from pre-summed totals into `variant`.
+    fn write_sum_means(&self, sums: &[f64], count: u64, variant: &mut InputVariant) {
+        let denom = count as f64;
         variant.plugin_data.reserve(self.keys.len());
         for (key, sum) in self.keys.iter().zip(sums.iter()) {
             variant.set_plugin_value(
                 key.clone(),
-                perl_format::fixed(sum / count, 4),
+                perl_format::fixed(sum / denom, 4),
                 false,
                 self.feature_types(),
             );
@@ -200,8 +202,10 @@ impl BuiltinPlugin for GnomadcPlugin {
     }
 
     fn set_reference_fasta(&mut self, fasta: Option<std::sync::Arc<vep_fasta::IndexedFasta>>) {
-        if let Some(store) = self.store.as_mut() {
-            store.set_reference_fasta(fasta);
+        match self.backend.as_mut() {
+            Some(Backend::Table(table)) => table.set_reference_fasta(fasta),
+            Some(Backend::Store(store)) => store.set_reference_fasta(fasta),
+            None => {}
         }
     }
 
@@ -235,17 +239,20 @@ impl BuiltinPlugin for GnomadcPlugin {
         // A row keeps the whitespace before its line end, which Ensembl VEP's
         // `split /\t/` leaves in the last cell (`:185`), so the table reads as a
         // store built from it does; the addition of `:171` reads the number.
-        let store = open_best_store_with(
+        let backend = open_backend(
             path,
             config,
             self.assembly,
             TabixAnnotator::keeping_trailing_whitespace,
         )?;
 
+        let header = match &backend {
+            Backend::Table(table) => table.header(),
+            Backend::Store(store) => store.header(),
+        };
         // The count is of whitespace-separated names, as Perl's `split` counts
         // them (`:108`).
-        let columns = store
-            .header()
+        let columns = header
             .ok_or_else(|| {
                 PluginError::Init(format!(
                     "{NAME}: coverage file {file} has no header line naming its columns"
@@ -258,29 +265,110 @@ impl BuiltinPlugin for GnomadcPlugin {
 
         debug!(file, columns, keys = ?self.keys, "gnomADc plugin initialized");
 
-        self.store = Some(store);
+        self.backend = Some(backend);
         Ok(())
     }
 
     fn prefetch(&self, variants: &[InputVariant]) -> Result<Option<PrefetchData>, PluginError> {
-        let Some(store) = &self.store else {
+        let Some(backend) = &self.backend else {
             return Ok(None);
         };
         if variants.is_empty() {
             return Ok(None);
         }
 
-        let regions: Vec<(&str, u64, u64)> = variants
-            .iter()
-            .filter(|variant| self.annotates_variant(variant))
-            .map(|variant| {
-                let (start, end) = coverage_span(variant);
-                (table_contig(variant, self.assembly), start, end)
-            })
-            .collect();
+        match backend {
+            Backend::Table(table) => {
+                let regions: Vec<(&str, u64, u64)> = variants
+                    .iter()
+                    .filter(|variant| self.annotates_variant(variant))
+                    .map(|variant| {
+                        let (start, end) = coverage_span(variant);
+                        (table_contig(variant, self.assembly), start, end)
+                    })
+                    .collect();
+                let batch_result = table.query_batch(&regions)?;
+                Ok(Some(PrefetchData::new(GnomadcPrefetch::Table(
+                    batch_result,
+                ))))
+            }
+            Backend::Store(store) => {
+                let mut by_chr: HashMap<&str, Vec<(u64, u64, usize)>> = HashMap::new();
+                for (idx, variant) in variants.iter().enumerate() {
+                    if !self.annotates_variant(variant) {
+                        continue;
+                    }
+                    let (start, end) = coverage_span(variant);
+                    by_chr
+                        .entry(table_contig(variant, self.assembly))
+                        .or_default()
+                        .push((start, end, idx));
+                }
+                let mut per_variant = vec![None; variants.len()];
+                for (chr, mut spans) in by_chr {
+                    let hits = store.aggregate_spans_f64::<MAX_VALUE_COLUMNS>(
+                        chr,
+                        &mut spans,
+                        2,
+                        self.keys.len(),
+                        numeric_bytes,
+                    )?;
+                    for (idx, sums, count) in hits {
+                        per_variant[idx] = Some((sums, count));
+                    }
+                }
+                Ok(Some(PrefetchData::new(GnomadcPrefetch::Store(per_variant))))
+            }
+        }
+    }
 
-        let batch_result = store.query_batch(&regions)?;
-        Ok(Some(PrefetchData::new(batch_result)))
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
+        &self,
+        variants: &mut [InputVariant],
+        offset: usize,
+        data: &PrefetchData,
+    ) -> Result<(), PluginError> {
+        let prefetched: &GnomadcPrefetch = data.downcast_ref()?;
+        match prefetched {
+            GnomadcPrefetch::Table(batch_result) => {
+                if batch_result.is_empty() {
+                    return Ok(());
+                }
+                for variant in variants.iter_mut() {
+                    if !self.annotates_variant(variant) {
+                        continue;
+                    }
+                    let (start, end) = coverage_span(variant);
+                    let mut sums = [0.0f64; MAX_VALUE_COLUMNS];
+                    let sums = &mut sums[..self.keys.len()];
+                    let mut count = 0u64;
+                    for record in
+                        batch_result.lookup_iter(table_contig(variant, self.assembly), start, end)
+                    {
+                        for (sum, cell) in sums.iter_mut().zip(record.columns.iter().skip(2)) {
+                            *sum += numeric(cell);
+                        }
+                        count += 1;
+                    }
+                    if count > 0 {
+                        self.write_sum_means(sums, count, variant);
+                    }
+                }
+            }
+            GnomadcPrefetch::Store(per_variant) => {
+                let len = variants.len();
+                for (variant, hit) in variants.iter_mut().zip(&per_variant[offset..offset + len]) {
+                    if let Some((sums, count)) = *hit {
+                        self.write_sum_means(&sums[..self.keys.len()], count, variant);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn annotate(
@@ -288,26 +376,7 @@ impl BuiltinPlugin for GnomadcPlugin {
         variants: &mut [InputVariant],
         data: PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch_result: BatchQueryResult = data.downcast()?;
-
-        if batch_result.is_empty() {
-            return Ok(());
-        }
-
-        // Each variant reads the shared batch and writes its own fields, so
-        // the variants are annotated side by side on the current pool.
-        variants.par_iter_mut().for_each(|variant| {
-            if !self.annotates_variant(variant) {
-                return;
-            }
-            let (start, end) = coverage_span(variant);
-            let records = batch_result.lookup(table_contig(variant, self.assembly), start, end);
-            if !records.is_empty() {
-                self.write_means(&records, variant);
-            }
-        });
-
-        Ok(())
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
@@ -332,6 +401,7 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
 
     use super::*;
+    use crate::tabix::TabixRecord;
     use crate::test_fixtures::{write_tabix_fixture, IndexSpec};
 
     fn record(start: u64, cells: &[&str]) -> TabixRecord {
@@ -346,12 +416,15 @@ mod tests {
         }
     }
 
-    fn batch(records: Vec<TabixRecord>) -> BatchQueryResult {
+    fn batch(records: Vec<TabixRecord>) -> GnomadcPrefetch {
         let mut by_start: BTreeMap<u64, Vec<TabixRecord>> = BTreeMap::new();
         for record in records {
             by_start.entry(record.start).or_default().push(record);
         }
-        BatchQueryResult::from_records(HashMap::from([("21".to_string(), by_start)]))
+        GnomadcPrefetch::Table(BatchQueryResult::from_records(HashMap::from([(
+            "21".to_string(),
+            by_start,
+        )])))
     }
 
     fn variant(start: u64, end: u64) -> InputVariant {
@@ -365,7 +438,7 @@ mod tests {
 
     fn plugin(columns: usize) -> GnomadcPlugin {
         GnomadcPlugin {
-            store: None,
+            backend: None,
             keys: GnomadcPlugin::keys_for(columns),
             assembly: None,
         }
@@ -375,7 +448,7 @@ mod tests {
     fn new_plugin_is_uninitialized() {
         let plugin = GnomadcPlugin::new();
         assert_eq!(plugin.name(), "gnomADc");
-        assert!(plugin.store.is_none());
+        assert!(plugin.backend.is_none());
         assert!(plugin.keys.is_empty());
     }
 
@@ -706,12 +779,10 @@ mod tests {
                 ("table", &through_table, ""),
                 ("store", &through_store, "21"),
             ] {
-                let records = plugin
-                    .store
-                    .as_ref()
-                    .unwrap()
-                    .query("21", position, position)
-                    .unwrap();
+                let records = match plugin.backend.as_ref().unwrap() {
+                    Backend::Table(table) => table.query("21", position, position).unwrap(),
+                    Backend::Store(store) => store.query("21", position, position).unwrap(),
+                };
                 assert_eq!(records.len(), 1, "{source} at {position}");
                 assert_eq!(
                     records[0].columns[0], chromosome_cell,
@@ -786,12 +857,15 @@ mod tests {
         deletion.is_structural = true;
         let mut variants = vec![deletion, variant(105, 105)];
 
-        let fetched: BatchQueryResult = plugin
+        let GnomadcPrefetch::Table(fetched) = plugin
             .prefetch(&variants)
             .unwrap()
             .expect("an open store prefetches")
-            .downcast()
-            .unwrap();
+            .downcast::<GnomadcPrefetch>()
+            .unwrap()
+        else {
+            panic!("expected table prefetch");
+        };
         assert_eq!(fetched.lookup("21", 100, 110).len(), 1);
 
         plugin.run_batch(&mut variants).unwrap();

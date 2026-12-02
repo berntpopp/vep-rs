@@ -2832,9 +2832,13 @@ fn frequency_filter_stage(
     if let Some(source) = source {
         if !batch.variants.is_empty() {
             c.pool.install(|| {
-                batch.variants.par_iter_mut().for_each(|variant| {
-                    variation_matcher::annotate_colocated(variant, source, rules, &failure);
-                });
+                batch
+                    .variants
+                    .par_iter_mut()
+                    .with_min_len(64)
+                    .for_each(|variant| {
+                        variation_matcher::annotate_colocated(variant, source, rules, &failure);
+                    });
             });
             check_variation_reads(&failure)?;
         }
@@ -3274,6 +3278,7 @@ fn parse_lines(
     let parsed: Vec<ParsedLine<'_>> = c.pool.install(|| {
         items
             .par_iter()
+            .with_min_len(64)
             .map(|item| match item {
                 Item::Data { span, .. } => {
                     #[cfg(test)]

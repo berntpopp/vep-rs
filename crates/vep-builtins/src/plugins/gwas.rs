@@ -888,19 +888,22 @@ impl BuiltinPlugin for GwasPlugin {
         Ok(())
     }
 
-    fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
-        use rayon::prelude::*;
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn run_chunk(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
         let Some(table) = &self.table else {
             return Ok(());
         };
-        variants.par_iter_mut().for_each(|variant| {
+        for variant in variants.iter_mut() {
             // Ensembl VEP hands the plugin sequence variants alone
             // (BaseVepPlugin.pm `variant_feature_types`).
             if variant.is_structural || variant.variant_class.is_structural() {
-                return;
+                continue;
             }
             let Some(record) = Self::matching_record(table, variant) else {
-                return;
+                continue;
             };
             for (field, value) in FIELDS.iter().zip(Self::values(&table.source, record)) {
                 variant.set_plugin_value(
@@ -910,8 +913,12 @@ impl BuiltinPlugin for GwasPlugin {
                     self.feature_types(),
                 );
             }
-        });
+        }
         Ok(())
+    }
+
+    fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+        crate::traits::run_chunk_in_parallel(self, variants)
     }
 
     fn run(
