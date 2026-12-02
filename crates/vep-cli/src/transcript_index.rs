@@ -1408,6 +1408,15 @@ impl LazyTranscriptIndexes {
     /// Like [`Self::prewarm`], the load parses on the global pool, so this runs
     /// outside the annotation pool's `install`, before a batch fans out.
     fn hold(&self, chr: &str, reach: &Reach) -> anyhow::Result<Option<HeldIndex>> {
+        self.hold_inner(chr, reach, false)
+    }
+
+    fn hold_inner(
+        &self,
+        chr: &str,
+        reach: &Reach,
+        skip_if_released: bool,
+    ) -> anyhow::Result<Option<HeldIndex>> {
         let Some(slot) = self.slots.get(chr) else {
             return Ok(None);
         };
@@ -1424,6 +1433,9 @@ impl LazyTranscriptIndexes {
             anyhow::bail!("chr{chr} has a shard list but no load lock");
         };
         let mut held = held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if skip_if_released && held.released {
+            return Ok(None);
+        }
         if let Some(index) = slot.get() {
             return Ok(Some((Arc::clone(index), None)));
         }
@@ -1454,6 +1466,7 @@ impl LazyTranscriptIndexes {
                 }
                 None => {
                     held.whole_only = true;
+                    held.kept |= held.released;
                     (self.load_whole(chr, shards)?, None)
                 }
             },
@@ -1546,6 +1559,9 @@ impl LazyTranscriptIndexes {
                 parsed.insert(at, shard);
             }
         }
+        if parsed.values().any(|shard| shard.has_missing_db_id) {
+            return Ok(None);
+        }
         let loaded: Vec<usize> = parsed.keys().copied().collect();
         let paths: Vec<PathBuf> = loaded.iter().map(|&at| shards[at].clone()).collect();
         let LoadedTranscripts {
@@ -1598,15 +1614,7 @@ impl LazyTranscriptIndexes {
     /// released is passed over, as one the input has left, and a batch that
     /// comes back to it loads it again.
     pub(crate) fn warm_whole(&self, chr: &str) -> anyhow::Result<()> {
-        let released = self.held.get(chr).is_some_and(|held| {
-            held.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .released
-        });
-        if released {
-            return Ok(());
-        }
-        self.hold(chr, &Reach::Whole).map(drop)
+        self.hold_inner(chr, &Reach::Whole, true).map(drop)
     }
 
     fn add_tally(&self, tally: GencodeTally) {

@@ -321,6 +321,9 @@ pub fn frequency_field(
     variant: &InputVariant,
     groups: &FrequencyGroups,
 ) -> Vec<String> {
+    if variant.colocated_variants.is_empty() {
+        return Vec::new();
+    }
     let allele = variant.display_allele();
     let mut values: Vec<String> = Vec::new();
     for cv in &variant.colocated_variants {
@@ -346,7 +349,7 @@ pub fn max_af(
     variant: &InputVariant,
     groups: &FrequencyGroups,
 ) -> Option<(String, Vec<&'static str>)> {
-    if !groups.max_af {
+    if !groups.max_af || variant.colocated_variants.is_empty() {
         return None;
     }
     let allele = variant.display_allele();

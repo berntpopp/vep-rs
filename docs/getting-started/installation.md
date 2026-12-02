@@ -70,7 +70,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
 ```
 
 - Tags are `X.Y.Z`, `X.Y` (the newest patch of that line) and `latest`, each a manifest list over linux/amd64 and linux/arm64, plus the single-platform `X.Y.Z-x86-64-v3` (linux/amd64) and `X.Y.Z-neoverse-v1` (linux/arm64).
-- The `-x86-64-v3` tag needs AVX2 and the `-neoverse-v1` tag SVE (AWS Graviton3 and later); below those floors they abort with an illegal-instruction fault.
+- The `-x86-64-v3` tag needs AVX2 (below that floor it stops before starting with exit status 1 and one `ERROR:` line); the `-neoverse-v1` tag needs SVE (AWS Graviton3 and later) and aborts with an illegal-instruction fault below it.
 - On Apple silicon the multi-platform tags run natively as linux/arm64. Their speed there is not measured, so don't cite it for timing.
 
 Each image carries a build-provenance attestation:

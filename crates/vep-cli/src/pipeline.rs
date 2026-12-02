@@ -1018,6 +1018,14 @@ struct Prewarmer<'env> {
     ahead: PrewarmAhead,
     started: HashSet<String>,
     queue: mpsc::Sender<String>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Prewarmer<'_> {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl<'env> Prewarmer<'env> {
@@ -1031,16 +1039,24 @@ impl<'env> Prewarmer<'env> {
     ) -> Self {
         let (queue, requests) = mpsc::channel::<String>();
         let requests = Arc::new(Mutex::new(requests));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for _ in 0..PREWARM_LOADS {
             let requests = Arc::clone(&requests);
+            let cancelled = Arc::clone(&cancelled);
             thread::Builder::new()
                 .name("vep-prewarm".into())
                 .spawn_scoped(scope, move || loop {
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     let next = requests
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .recv();
                     let Ok(chr) = next else { break };
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     let _ = prewarm_chromosome(transcripts, regulatory, &chr);
                 })
                 .expect("spawn the prewarm thread");
@@ -1052,6 +1068,7 @@ impl<'env> Prewarmer<'env> {
             ahead,
             started: HashSet::new(),
             queue,
+            cancelled,
         };
         if ahead == PrewarmAhead::All {
             for chr in order {
@@ -1183,6 +1200,8 @@ pub(crate) struct Coordinator<'a> {
     pub mode: PipelineMode,
     /// `--pipeline_depth`, resolved: batches a stage may hold ahead of the next.
     pub depth: usize,
+    /// Whether `--pipeline_depth` was set explicitly by the caller.
+    pub depth_given: bool,
     /// `--render_task_records`, resolved: units per pool task, or `None` for the
     /// built-in sizing ([`fused_chunk_units`]), on the plugin path's render too.
     pub task_records: Option<usize>,
@@ -1389,9 +1408,11 @@ pub(crate) fn run(
             // coordinator waits for before it reports a later batch.
             let (written_tx, written_rx) = mpsc::channel();
             let writer = spawn_writer(out_rx, Some(written_tx))?;
-            // The stage runs at most `depth` batches ahead of the coordinator;
-            // the coordinator's finished vectors come back for the next parse.
-            let (staged_tx, staged_rx) = mpsc::sync_channel(depth);
+            // Default to 1 staged prefetch batch ahead of the coordinator to
+            // bound simultaneous multi-GB plugin prefetches; honor an explicit
+            // `--pipeline_depth` when the user sets one.
+            let staged_depth = if coordinator.depth_given { depth } else { 1 };
+            let (staged_tx, staged_rx) = mpsc::sync_channel(staged_depth);
             let (spare_tx, spare_rx) = mpsc::sync_channel(2 * depth + 2);
             let in_rx = ch.in_rx;
             let prefetcher = thread::Builder::new()
@@ -3503,8 +3524,11 @@ fn fused_chunk_units(units: usize, c: &Coordinator<'_>) -> usize {
 
 /// The built-in units per task for a batch of `units` on `workers` threads.
 fn built_in_chunk_units(units: usize, workers: usize) -> usize {
-    (units / (workers.max(1) * FUSED_TASKS_PER_WORKER))
-        .clamp(FUSED_CHUNK_MIN_RECORDS, RENDER_CHUNK_RECORDS)
+    let target_tasks = workers
+        .max(1)
+        .saturating_mul(FUSED_TASKS_PER_WORKER)
+        .min(512);
+    (units / target_tasks).clamp(FUSED_CHUNK_MIN_RECORDS, RENDER_CHUNK_RECORDS)
 }
 
 /// The end, in the batch's variants, of the last record among `units`, or
@@ -5767,6 +5791,7 @@ mod tests {
                 progress: false,
                 mode: PipelineMode::Batched,
                 depth: PIPELINE_DEPTH,
+                depth_given: false,
                 task_records: Some(1),
             };
             let mut lines = LineBatch::new(0, LineBuffers::default(), None);
@@ -6041,6 +6066,7 @@ mod tests {
             progress: false,
             mode: PipelineMode::Streaming,
             depth: PIPELINE_DEPTH,
+            depth_given: false,
             task_records: Some(1),
         };
         let source = InputSource::Vcf(Box::new(Cursor::new(input.into_bytes())));
@@ -6238,6 +6264,7 @@ mod tests {
             progress: false,
             mode: PipelineMode::Batched,
             depth: PIPELINE_DEPTH,
+            depth_given: false,
             task_records: None,
         };
         let source = InputSource::Vcf(Box::new(Cursor::new(input.into_bytes())));
@@ -7133,6 +7160,7 @@ mod tests {
             progress: false,
             mode: PipelineMode::Streaming,
             depth: PIPELINE_DEPTH,
+            depth_given: false,
             task_records: Some(2),
         };
         let malformed = "21\tbad\t.\tA\tG\t.\tPASS\t.";
@@ -7307,6 +7335,7 @@ mod tests {
             progress: false,
             mode: PipelineMode::Batched,
             depth: PIPELINE_DEPTH,
+            depth_given: false,
             task_records: None,
         };
         let malformed = "21\tbad\t.\tA\tG\t.\tPASS\t.";
@@ -7606,6 +7635,7 @@ mod tests {
             progress: false,
             mode: PipelineMode::Batched,
             depth: PIPELINE_DEPTH,
+            depth_given: false,
             task_records: None,
         };
         let lines = || {
@@ -9501,7 +9531,7 @@ mod tests {
                 for chr in reached {
                     prewarmer.reached(chr);
                 }
-                let mut started: Vec<String> = prewarmer.started.into_iter().collect();
+                let mut started: Vec<String> = prewarmer.started.iter().cloned().collect();
                 started.sort();
                 (at_spawn.len(), started)
             })

@@ -2012,7 +2012,7 @@ fn write_row_field_value(
 }
 
 /// [`write_field_value`] on a row whose `plugin_value` under `field` the
-/// caller read as absent ([`PluginColumns::fill`]), so the plugin maps are not
+/// caller read as absent ([`PluginColumns::fill_slice`]), so the plugin maps are not
 /// asked again.
 pub(crate) fn write_field_value_without_plugin(
     out: &mut Vec<u8>,
@@ -3672,7 +3672,7 @@ fn variant_plugin_value_prints_on_kinds(
 
 /// The columns of a writer by name, built once, so a row's plugin values are
 /// read by walking the row's and the variant's plugin maps once
-/// ([`PluginColumns::fill`]) rather than by asking both maps for every column.
+/// ([`PluginColumns::fill_slice`]) rather than by asking both maps for every column.
 pub(crate) struct PluginColumns {
     /// Each distinct column name; its index is the name's slot.
     names: indexmap::IndexSet<String, rustc_hash::FxBuildHasher>,
@@ -3682,7 +3682,108 @@ pub(crate) struct PluginColumns {
     kinds: Vec<Option<Vec<RowKind>>>,
 }
 
+/// Whether `field` is purely a plugin column (never filled by core fields,
+/// frequency columns, or declared `--custom` keys).
+pub(crate) fn is_pure_plugin_field(field: &str, options: &FieldOptions) -> bool {
+    if custom_sources_declare(field, &options.custom_sources)
+        || frequency::frequency_column(field).is_some()
+    {
+        return false;
+    }
+    !matches!(
+        field,
+        "Uploaded_variation"
+            | "Location"
+            | "Allele"
+            | "Consequence"
+            | "IMPACT"
+            | "SYMBOL"
+            | "Gene"
+            | "Feature_type"
+            | "Feature"
+            | "BIOTYPE"
+            | "EXON"
+            | "INTRON"
+            | "HGVSc"
+            | "HGVSp"
+            | "cDNA_position"
+            | "CDS_position"
+            | "Protein_position"
+            | "Amino_acids"
+            | "Codons"
+            | "Existing_variation"
+            | "ALLELE_NUM"
+            | "IND"
+            | "ZYG"
+            | "REF_ALLELE"
+            | "UPLOADED_ALLELE"
+            | "DISTANCE"
+            | "OverlapBP"
+            | "OverlapPC"
+            | "STRAND"
+            | "FLAGS"
+            | "PICK"
+            | "VARIANT_CLASS"
+            | "AMBIGUITY"
+            | "MINIMISED"
+            | "SYMBOL_SOURCE"
+            | "HGNC_ID"
+            | "CANONICAL"
+            | "MANE"
+            | "MANE_SELECT"
+            | "MANE_PLUS_CLINICAL"
+            | "TSL"
+            | "GENCODE_PRIMARY"
+            | "APPRIS"
+            | "CCDS"
+            | "ENSP"
+            | "SWISSPROT"
+            | "TREMBL"
+            | "UNIPARC"
+            | "UNIPROT_ISOFORM"
+            | "HGVSg"
+            | "NEAREST"
+            | "SPDI"
+            | "GA4GH_VRS"
+            | "CHECK_REF"
+            | "RefSeq"
+            | "GENE_PHENO"
+            | "miRNA"
+            | "DOMAINS"
+            | "HGVS_OFFSET"
+            | "SHIFT_LENGTH"
+            | "USED_REF"
+            | "GIVEN_REF"
+            | "BAM_EDIT"
+            | "REFSEQ_MATCH"
+            | "SOURCE"
+            | "REFSEQ_OFFSET"
+            | "CLIN_SIG"
+            | "SOMATIC"
+            | "PHENO"
+            | "PUBMED"
+            | "VAR_SYNONYMS"
+            | "CLINVAR_SOMATIC_CLASSIFICATION"
+            | "SV"
+            | "FREQS"
+            | "SIFT"
+            | "PolyPhen"
+            | "HIGH_INF_POS"
+            | "MOTIF_SCORE_CHANGE"
+            | "MOTIF_NAME"
+            | "MOTIF_POS"
+            | "TRANSCRIPTION_FACTORS"
+            | "CELL_TYPE"
+            | "MAX_AF"
+            | "MAX_AF_POPS"
+    )
+}
+
 impl PluginColumns {
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
+
     pub(crate) fn new(columns: &[String], options: &FieldOptions) -> Self {
         let mut names = indexmap::IndexSet::default();
         let slots = columns
@@ -3700,21 +3801,18 @@ impl PluginColumns {
         }
     }
 
-    /// Fills `values` with `plugin_value` of every column name on the row, for
-    /// [`Self::value`] to read: the variant's values that print on the row's
-    /// kind, then the row's own over them. A row without a plugin value
-    /// leaves `values` empty.
-    pub(crate) fn fill<'a>(
+    /// Fills `values` (length `self.len()`) with `plugin_value` of every column
+    /// name on the row. Returns `false` when the row carries no plugin values.
+    pub(crate) fn fill_slice<'a>(
         &self,
-        values: &mut Vec<Option<&'a str>>,
+        values: &mut [Option<&'a str>],
         variant: &'a InputVariant,
         tc: Option<&'a TranscriptConsequence>,
-    ) {
-        values.clear();
+    ) -> bool {
         if variant.plugin_data.is_empty() && tc.is_none_or(|row| row.plugin_data.is_empty()) {
-            return;
+            return false;
         }
-        values.resize(self.names.len(), None);
+        values.fill(None);
         let summary_row = tc.is_none() && variant.summary_terms.is_some();
         if !summary_row {
             let kind = RowKind::of_row(tc.map(|x| x.feature_type));
@@ -3732,10 +3830,11 @@ impl PluginColumns {
                 values[slot] = Some(value.as_str());
             }
         }
+        true
     }
 
     /// The plugin value of the column at `column` among the `values`
-    /// [`Self::fill`] left.
+    /// [`Self::fill_slice`] left.
     pub(crate) fn value<'a>(&self, values: &[Option<&'a str>], column: usize) -> Option<&'a str> {
         values.get(self.slots[column]).copied().flatten()
     }
@@ -6702,7 +6801,7 @@ mod tests {
         assert!(extra_keys(&variant, Some(&written), &options).contains(&"VPlugin"));
     }
 
-    /// [`PluginColumns::fill`] leaves under every column what `plugin_value`
+    /// [`PluginColumns::fill_slice`] leaves under every column what `plugin_value`
     /// reads for it, and [`write_field_value_without_plugin`] writes a column
     /// without one as [`write_field_value`] does: on a row of each kind, the
     /// intergenic row and a `--summary` row, for a row's value over the
@@ -6784,18 +6883,19 @@ mod tests {
         let mut bare = variant.clone();
         bare.plugin_data.clear();
 
-        let mut values = Vec::new();
+        let mut values = vec![None; plugin_columns.len()];
         let mut checked = 0;
         for record in [&variant, &summary, &bare] {
             for tc in rows.iter().map(Some).chain([None]) {
-                plugin_columns.fill(&mut values, record, tc);
+                let has_any = plugin_columns.fill_slice(&mut values, record, tc);
                 for (at, column) in columns.iter().enumerate() {
                     let read = plugin_value(column, record, tc, &options);
-                    assert_eq!(
-                        plugin_columns.value(&values, at),
-                        read,
-                        "{column} on {tc:?}"
-                    );
+                    let got = if has_any {
+                        plugin_columns.value(&values, at)
+                    } else {
+                        None
+                    };
+                    assert_eq!(got, read, "{column} on {tc:?}");
                     if read.is_none() {
                         let mut written = Vec::new();
                         write_field_value_without_plugin(
@@ -14294,5 +14394,54 @@ mod tests {
             Some(&tc),
             &options
         ));
+    }
+
+    #[test]
+    fn is_pure_plugin_field_rejects_every_core_and_flag_column() {
+        let options = FieldOptions::default();
+        for group in FLAG_FIELD_GROUPS {
+            for &field in group.fields {
+                assert!(
+                    !is_pure_plugin_field(field, &options),
+                    "flag field {field} must not be treated as plugin-only"
+                );
+            }
+        }
+        for field in [
+            "Uploaded_variation",
+            "Location",
+            "Allele",
+            "Consequence",
+            "IMPACT",
+            "SYMBOL",
+            "Gene",
+            "Feature_type",
+            "Feature",
+            "BIOTYPE",
+            "EXON",
+            "INTRON",
+            "HGVSc",
+            "HGVSp",
+            "cDNA_position",
+            "CDS_position",
+            "Protein_position",
+            "Amino_acids",
+            "Codons",
+            "Existing_variation",
+            "STRAND",
+            "FLAGS",
+            "DISTANCE",
+            "AF",
+            "gnomADe_AF",
+            "MAX_AF",
+            "MAX_AF_POPS",
+        ] {
+            assert!(
+                !is_pure_plugin_field(field, &options),
+                "core/frequency field {field} must not be treated as plugin-only"
+            );
+        }
+        assert!(is_pure_plugin_field("CADD_PHRED", &options));
+        assert!(is_pure_plugin_field("SpliceAI_pred_DS_AG", &options));
     }
 }

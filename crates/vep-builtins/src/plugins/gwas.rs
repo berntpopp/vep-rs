@@ -889,17 +889,18 @@ impl BuiltinPlugin for GwasPlugin {
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+        use rayon::prelude::*;
         let Some(table) = &self.table else {
             return Ok(());
         };
-        for variant in variants.iter_mut() {
+        variants.par_iter_mut().for_each(|variant| {
             // Ensembl VEP hands the plugin sequence variants alone
             // (BaseVepPlugin.pm `variant_feature_types`).
             if variant.is_structural || variant.variant_class.is_structural() {
-                continue;
+                return;
             }
             let Some(record) = Self::matching_record(table, variant) else {
-                continue;
+                return;
             };
             for (field, value) in FIELDS.iter().zip(Self::values(&table.source, record)) {
                 variant.set_plugin_value(
@@ -909,7 +910,7 @@ impl BuiltinPlugin for GwasPlugin {
                     self.feature_types(),
                 );
             }
-        }
+        });
         Ok(())
     }
 
