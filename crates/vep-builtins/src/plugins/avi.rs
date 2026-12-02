@@ -30,7 +30,6 @@
 use std::collections::{BTreeMap, HashMap};
 
 use indexmap::IndexMap;
-use rayon::prelude::*;
 use vep_core::assembly::Assembly;
 use vep_core::consequence::{RowKind, TranscriptConsequence};
 use vep_core::sv_routing::perl_true;
@@ -354,35 +353,44 @@ impl BuiltinPlugin for AviPlugin {
         )))
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
+        &self,
+        variants: &mut [InputVariant],
+        _offset: usize,
+        data: &PrefetchData,
+    ) -> Result<(), PluginError> {
+        let batch: &BatchQueryResult = data.downcast_ref()?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut records: Vec<&TabixRecord> = Vec::new();
+        for variant in variants.iter_mut() {
+            if !self.annotates_variant(variant) || !Self::is_single_base_substitution(variant) {
+                continue;
+            }
+            records.clear();
+            records.extend(batch.lookup_iter(
+                table_contig(variant, self.assembly),
+                variant.start,
+                variant.end,
+            ));
+            if let Some(record) = Self::matching_record(&records, variant) {
+                self.write_fields(record, variant);
+            }
+        }
+        Ok(())
+    }
+
     fn annotate(
         &self,
         variants: &mut [InputVariant],
         data: PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch: BatchQueryResult = data.downcast()?;
-        if batch.is_empty() {
-            return Ok(());
-        }
-        // Each variant reads the shared batch and writes its own fields, so
-        // the variants are annotated side by side on the current pool.
-        variants.par_iter_mut().for_each(|variant| {
-            if !self.annotates_variant(variant) || !Self::is_single_base_substitution(variant) {
-                return;
-            }
-            let records = batch.lookup(
-                table_contig(variant, self.assembly),
-                variant.start,
-                variant.end,
-            );
-            if let Some(record) = Self::matching_record(&records, variant) {
-                self.write_fields(record, variant);
-            }
-        });
-        // Dropping the batch's records costs as much as parsing them, so one
-        // pool job frees them off the batch's path; freed on several threads
-        // at once, they cost more cycles than on one.
-        rayon::spawn(move || drop(batch));
-        Ok(())
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {

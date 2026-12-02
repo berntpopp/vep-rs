@@ -71,8 +71,6 @@
 
 use std::path::Path;
 
-use rayon::prelude::*;
-
 use vep_core::assembly::Assembly;
 use vep_core::consequence::{Consequence, TranscriptConsequence};
 use vep_core::sv_routing::perl_true;
@@ -80,7 +78,6 @@ use vep_core::variant::InputVariant;
 
 use crate::annotation_store::{check_table_or_store, open_best_store_with, AnnotationStore};
 use crate::params::PluginParams;
-use crate::pool_pass::map_in_order;
 use crate::tabix::{
     allele_match, last_preamble_line, resolve_indexed_position_column, split_field_count,
     table_contig, BatchQueryResult, TabixAnnotator, TabixConfig, TabixRecord,
@@ -481,29 +478,29 @@ impl BuiltinPlugin for RevelPlugin {
         Ok(Some(PrefetchData::new(store.query_batch(&regions)?)))
     }
 
-    fn annotate(
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
         &self,
         variants: &mut [InputVariant],
-        data: PrefetchData,
+        _offset: usize,
+        data: &PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch: BatchQueryResult = data.downcast()?;
+        let batch: &BatchQueryResult = data.downcast_ref()?;
         if batch.is_empty() {
             return Ok(());
         }
-        // A variant's rows read the batch's records alone, so the variants run
-        // side by side; the first failure is the first in variant order.
-        map_in_order(variants.par_iter_mut(), |variant| {
+        let mut first_failure = None;
+        for variant in variants.iter_mut() {
             if variant.is_structural {
-                return Ok(());
+                continue;
             }
-            // The records come first: most variants of a genome-wide input lie
-            // outside the file's coding positions and are done at the lookup,
-            // before any of their rows is read.
-            let records = self.candidate_records(&batch, variant);
+            let records = self.candidate_records(batch, variant);
             if records.is_empty() {
-                return Ok(());
+                continue;
             }
-            let mut failure = None;
             for tc in &mut variant.transcript_consequences {
                 if !Self::is_missense(tc) {
                     continue;
@@ -515,9 +512,6 @@ impl BuiltinPlugin for RevelPlugin {
                     Ok(Some(score)) => {
                         tc.plugin_data
                             .insert(FIELD.to_string(), score.text.to_string());
-                        // A later plugin's value replaces an earlier one under
-                        // the same key (OutputFactory.pm:2239-2240), its mark
-                        // too.
                         tc.plugin_empty_strings.retain(|key| key != FIELD);
                         if score.empty_string {
                             tc.plugin_empty_strings.push(FIELD.to_string());
@@ -525,15 +519,20 @@ impl BuiltinPlugin for RevelPlugin {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        failure.get_or_insert(error);
+                        first_failure.get_or_insert(error);
                     }
                 }
             }
-            failure.map_or(Ok(()), Err)
-        })
-        .into_iter()
-        .find(Result::is_err)
-        .unwrap_or(Ok(()))
+        }
+        first_failure.map_or(Ok(()), Err)
+    }
+
+    fn annotate(
+        &self,
+        variants: &mut [InputVariant],
+        data: PrefetchData,
+    ) -> Result<(), PluginError> {
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     /// Each output line's `run` walks the span's records and dies on its own

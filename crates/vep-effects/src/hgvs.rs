@@ -1440,6 +1440,7 @@ fn bases_added_to_a_kept_reference<'a>(
 
 /// One exon of the transcript as `_get_cDNA_position` walks them: genomic span
 /// and cDNA span, from the transcript mapper's pairs.
+#[derive(Clone, Copy)]
 struct ExonSpan {
     start: i64,
     end: i64,
@@ -1457,16 +1458,17 @@ impl ExonSpan {
     /// transcript mapper built at run time, and the cache dumper dropped the
     /// transcript's `edits_enabled` and `transcript_mapper`
     /// (`Pipeline/DumpVEP/Dumper/Core.pm` 155-173, ensembl-vep release/116.3).
+    fn from_pair(p: &MapperPair) -> Self {
+        Self {
+            start: p.to_start as i64,
+            end: p.to_end as i64,
+            cdna_start: p.from_start as i64,
+            cdna_end: p.from_end as i64,
+        }
+    }
+
     fn in_genomic_order(pairs: &[MapperPair]) -> Vec<ExonSpan> {
-        let mut exons: Vec<ExonSpan> = pairs
-            .iter()
-            .map(|p| ExonSpan {
-                start: p.to_start as i64,
-                end: p.to_end as i64,
-                cdna_start: p.from_start as i64,
-                cdna_end: p.from_end as i64,
-            })
-            .collect();
+        let mut exons: Vec<ExonSpan> = pairs.iter().map(Self::from_pair).collect();
         exons.sort_by_key(|e| e.start);
         exons
     }
@@ -1580,6 +1582,67 @@ impl GenomeCount {
 /// forward strand (`-49-1`) or its last base on a reverse strand (`83+1`), while
 /// a position past the last exon prints nothing (2834)
 /// (`docs/divergences/hgvs-clipped-reference-against-whole-alternate.md`).
+fn perl_cdna_position_on_exon(
+    slice: &TranscriptSlice<'_>,
+    exon: ExonSpan,
+    prev: Option<ExonSpan>,
+    coding: Option<(i64, i64)>,
+    g: i64,
+) -> Option<String> {
+    let (mut coord, offset) = if g >= exon.start {
+        let c = if slice.reverse {
+            exon.cdna_start + (exon.end - g)
+        } else {
+            exon.cdna_start + (g - exon.start)
+        };
+        (c, None)
+    } else {
+        let prev = prev?;
+        let updist = (g - prev.end).abs();
+        let downdist = (exon.start - g).abs();
+        if updist < downdist || (updist == downdist && !slice.reverse) {
+            let c = if slice.reverse {
+                prev.cdna_start
+            } else {
+                prev.cdna_end
+            };
+            (c, Some((if slice.reverse { b'-' } else { b'+' }, updist)))
+        } else {
+            let c = if slice.reverse {
+                exon.cdna_end
+            } else {
+                exon.cdna_start
+            };
+            (c, Some((if slice.reverse { b'+' } else { b'-' }, downdist)))
+        }
+    };
+    let mut prefix = "";
+    if let Some((start_codon, stop_codon)) = coding {
+        if coord > stop_codon {
+            coord -= stop_codon;
+            prefix = "*";
+        } else if coord == stop_codon {
+            if let Some((sign, d)) = offset {
+                // Ensembl VEP drops the coordinate and the `+` here: the stop codon's last base
+                // plus an intronic distance prints as `*` and the bare distance.
+                return Some(if sign == b'+' {
+                    format!("*{d}")
+                } else {
+                    format!("*{}{d}", sign as char)
+                });
+            }
+        }
+        if prefix.is_empty() {
+            coord += i64::from(coord >= start_codon);
+            coord -= start_codon;
+        }
+    }
+    Some(match offset {
+        Some((sign, d)) => format!("{prefix}{coord}{}{d}", sign as char),
+        None => format!("{prefix}{coord}"),
+    })
+}
+
 fn perl_cdna_position(
     slice: &TranscriptSlice<'_>,
     exons: &[ExonSpan],
@@ -1587,63 +1650,28 @@ fn perl_cdna_position(
     pos: i64,
 ) -> Option<String> {
     let g = slice.genomic(pos);
-    let mut coord: Option<i64> = None;
-    let mut offset: Option<(u8, i64)> = None;
-    for (i, exon) in exons.iter().enumerate() {
-        if g > exon.end {
-            continue;
-        }
-        if g >= exon.start {
-            coord = Some(if slice.reverse {
-                exon.cdna_start + (exon.end - g)
-            } else {
-                exon.cdna_start + (g - exon.start)
-            });
-            break;
-        }
-        let prev = exons.get(i.checked_sub(1)?)?;
-        let updist = (g - prev.end).abs();
-        let downdist = (exon.start - g).abs();
-        if updist < downdist || (updist == downdist && !slice.reverse) {
-            coord = Some(if slice.reverse {
-                prev.cdna_start
-            } else {
-                prev.cdna_end
-            });
-            offset = Some((if slice.reverse { b'-' } else { b'+' }, updist));
-        } else {
-            coord = Some(if slice.reverse {
-                exon.cdna_end
-            } else {
-                exon.cdna_start
-            });
-            offset = Some((if slice.reverse { b'+' } else { b'-' }, downdist));
-        }
-        break;
-    }
-    let mut coord = coord?;
-    let mut prefix = "";
-    let mut offset_text = offset.map(|(sign, d)| format!("{}{d}", sign as char));
-    if let Some((start_codon, stop_codon)) = coding {
-        if coord > stop_codon {
-            coord -= stop_codon;
-            prefix = "*";
-        } else if coord == stop_codon && offset.is_some() {
-            // Ensembl VEP drops the coordinate and the `+` here: the stop codon's last base
-            // plus an intronic distance prints as `*` and the bare distance.
-            prefix = "*";
-            offset_text = offset_text.map(|t| t.replace('+', ""));
-            return Some(format!("{prefix}{}", offset_text.unwrap_or_default()));
-        }
-        if prefix.is_empty() {
-            coord += i64::from(coord >= start_codon);
-            coord -= start_codon;
-        }
-    }
-    Some(format!(
-        "{prefix}{coord}{}",
-        offset_text.unwrap_or_default()
-    ))
+    let i = exons.iter().position(|exon| g <= exon.end)?;
+    let prev = i.checked_sub(1).and_then(|j| exons.get(j).copied());
+    perl_cdna_position_on_exon(slice, exons[i], prev, coding, g)
+}
+
+/// [`perl_cdna_position`] via the prebuilt genomic index of `ecm`, avoiding a
+/// per-variant `Vec<ExonSpan>` allocation and sort on the common path.
+fn perl_cdna_position_from_mapper(
+    slice: &TranscriptSlice<'_>,
+    ecm: &vep_core::transcript::ExonCoordMapper,
+    coding: Option<(i64, i64)>,
+    pos: i64,
+) -> Option<String> {
+    let pairs = &ecm.pairs;
+    let idx = ecm.by_genomic_start();
+    let g = slice.genomic(pos);
+    let i = idx.partition_point(|&k| (pairs[k as usize].to_end as i64) < g);
+    let exon = ExonSpan::from_pair(&pairs[*idx.get(i)? as usize]);
+    let prev = i
+        .checked_sub(1)
+        .map(|j| ExonSpan::from_pair(&pairs[idx[j] as usize]));
+    perl_cdna_position_on_exon(slice, exon, prev, coding, g)
 }
 
 /// The `(exon coordinate, intron offset)` pair Ensembl VEP reads back from an HGVS
@@ -1680,48 +1708,99 @@ fn hgvs_coordinate_parts(text: &str) -> (i64, i64) {
     (exon, offset.unwrap_or(0))
 }
 
-/// `format_hgvs_string` (Utils/Sequence.pm 635).
+/// `format_hgvs_string` (Utils/Sequence.pm 635), written directly into one buffer.
 fn format_hgvs_string(
-    ref_name: &str,
+    stable_id: &str,
+    version: Option<u32>,
     numbering: char,
     start: &str,
     end: &str,
     n: &HgvscNotation,
 ) -> String {
-    let coordinates = if start == end {
-        start.to_string()
-    } else {
-        format!("{start}_{end}")
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(
+        stable_id.len() + start.len() + end.len() + n.ref_seq.len() + n.alt_seq.len() + 20,
+    );
+    write_versioned_reference_name(&mut out, stable_id, version);
+    out.push(':');
+    out.push(numbering);
+    out.push('.');
+    let write_coords = |out: &mut String| {
+        out.push_str(start);
+        if start != end {
+            out.push('_');
+            out.push_str(end);
+        }
     };
-    let alt = String::from_utf8_lossy(&n.alt_seq);
-    let substitution = || format!("{start}{}>{alt}", String::from_utf8_lossy(&n.ref_seq));
-    let body = match &n.kind {
-        HgvscKind::Sub => substitution(),
-        HgvscKind::Inv if n.ref_seq.len() == 1 => substitution(),
-        HgvscKind::Del => format!("{coordinates}del"),
-        HgvscKind::Inv => format!("{coordinates}inv"),
-        HgvscKind::Dup => format!("{coordinates}dup"),
-        HgvscKind::Delins => format!("{coordinates}delins{alt}"),
-        HgvscKind::Ins => format!("{coordinates}ins{alt}"),
-        HgvscKind::Multiple(m) => format!("{coordinates}[{m}]"),
+    let push_bytes = |out: &mut String, bytes: &[u8]| match std::str::from_utf8(bytes) {
+        Ok(s) => out.push_str(s),
+        Err(_) => out.push_str(&String::from_utf8_lossy(bytes)),
     };
-    format!("{ref_name}:{numbering}.{body}")
+    match &n.kind {
+        HgvscKind::Sub => {
+            out.push_str(start);
+            push_bytes(&mut out, &n.ref_seq);
+            out.push('>');
+            push_bytes(&mut out, &n.alt_seq);
+        }
+        HgvscKind::Inv if n.ref_seq.len() == 1 => {
+            out.push_str(start);
+            push_bytes(&mut out, &n.ref_seq);
+            out.push('>');
+            push_bytes(&mut out, &n.alt_seq);
+        }
+        HgvscKind::Del => {
+            write_coords(&mut out);
+            out.push_str("del");
+        }
+        HgvscKind::Inv => {
+            write_coords(&mut out);
+            out.push_str("inv");
+        }
+        HgvscKind::Dup => {
+            write_coords(&mut out);
+            out.push_str("dup");
+        }
+        HgvscKind::Delins => {
+            write_coords(&mut out);
+            out.push_str("delins");
+            push_bytes(&mut out, &n.alt_seq);
+        }
+        HgvscKind::Ins => {
+            write_coords(&mut out);
+            out.push_str("ins");
+            push_bytes(&mut out, &n.alt_seq);
+        }
+        HgvscKind::Multiple(m) => {
+            write_coords(&mut out);
+            let _ = write!(out, "[{m}]");
+        }
+    }
+    out
 }
 
-/// The reference-sequence name of an HGVS string, `hgvs_transcript`
-/// (TranscriptVariationAllele.pm 1499) and `hgvs_protein` (1759): the stable id
-/// with its version appended unless there is none, the id already ends in
-/// `.<digits>`, or the id is an LRG identifier.
-fn versioned_reference_name(stable_id: &str, version: Option<u32>) -> String {
+/// Write the versioned reference-sequence name of an HGVS string directly into
+/// `out` (`hgvs_transcript`, TranscriptVariationAllele.pm 1499; `hgvs_protein`,
+/// 1759): the stable id with its version appended unless there is none, the id
+/// already ends in `.<digits>`, or the id is an LRG identifier.
+fn write_versioned_reference_name(out: &mut String, stable_id: &str, version: Option<u32>) {
+    use std::fmt::Write as _;
+    out.push_str(stable_id);
     let already_versioned = stable_id
         .rsplit_once('.')
         .is_some_and(|(_, tail)| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()));
-    match version {
-        Some(version) if !already_versioned && !stable_id.contains("LRG") => {
-            format!("{stable_id}.{version}")
+    if let Some(version) = version {
+        if !already_versioned && !stable_id.contains("LRG") {
+            let _ = write!(out, ".{version}");
         }
-        _ => stable_id.to_string(),
     }
+}
+
+#[cfg(test)]
+fn versioned_reference_name(stable_id: &str, version: Option<u32>) -> String {
+    let mut out = String::new();
+    write_versioned_reference_name(&mut out, stable_id, version);
+    out
 }
 
 /// The flags that shape the HGVS notations of a run.
@@ -2090,7 +2169,13 @@ fn hgvsc_notation(
         fasta: reference_fasta,
     };
     let (vf_start, vf_end) = (variant.start as i64, variant.end as i64);
-    let exons = ExonSpan::in_genomic_order(pairs);
+    let ecm = &mapper.exon_coord_mapper;
+    let exons_cell: std::cell::OnceCell<Vec<ExonSpan>> = std::cell::OnceCell::new();
+    let exons = || {
+        exons_cell
+            .get_or_init(|| ExonSpan::in_genomic_order(pairs))
+            .as_slice()
+    };
 
     // An insertion written between two exonic bases the model numbers more
     // than one apart stands on the bases the model holds between them and
@@ -2114,7 +2199,7 @@ fn hgvsc_notation(
         })
         .and_then(|_| {
             let before_the_point = slice.position(vf_start).min(slice.position(vf_end));
-            model_bases_between(transcript, &slice, &exons, before_the_point)
+            model_bases_between(transcript, &slice, exons(), before_the_point)
         });
     found.read_where_written = written_on_model_bases.is_some();
     let shifted = shifted.filter(|_| !found.read_where_written);
@@ -2126,7 +2211,17 @@ fn hgvsc_notation(
             Some(rotated) => (rotated, Strand::Forward),
             None => (alt_allele.to_vec(), variant.strand),
         };
-    let alt_seq = onto_transcript(described_alt.clone(), described_alt_strand);
+    let (alt_seq, described_alt) = if has_an_edit {
+        (
+            onto_transcript(described_alt.clone(), described_alt_strand),
+            described_alt,
+        )
+    } else {
+        (
+            onto_transcript(described_alt, described_alt_strand),
+            Vec::new(),
+        )
+    };
     let fallback_ref = onto_transcript(variant.ref_allele.clone(), variant.strand);
 
     // The notation describes the span the 3' shift moved the variant to, the
@@ -2297,8 +2392,6 @@ fn hgvsc_notation(
     let lost_front = front_cut + (n.start - typed_start) as usize;
     let lost_back = back_cut + (typed_end - n.end) as usize;
 
-    let ref_name = versioned_reference_name(&transcript.stable_id, transcript.version);
-
     let coding = (transcript.translation.is_some() && mapper.cdna_coding_start > 0).then_some((
         mapper.cdna_coding_start as i64,
         mapper.cdna_coding_end as i64,
@@ -2367,7 +2460,7 @@ fn hgvsc_notation(
                 let reference_holds_model_bases = n.ref_seq.len() > n.alt_seq.len();
                 let joined = |pos: i64| {
                     !reference_holds_model_bases
-                        || model_bases_between(transcript, &slice, &exons, pos).is_none()
+                        || model_bases_between(transcript, &slice, exons(), pos).is_none()
                 };
                 let front = (0..lost_front as i64)
                     .take_while(|i| *i == 0 || joined(typed_start + i - 1))
@@ -2380,7 +2473,7 @@ fn hgvsc_notation(
                 let dropped = ((front - kept_front) as i64, (back - kept_back) as i64);
                 n.start = typed_start + dropped.0;
                 n.end = typed_end - dropped.1;
-                let cdna = |pos: i64| exonic_cdna_position(&slice, &exons, pos);
+                let cdna = |pos: i64| exonic_cdna_position(&slice, exons(), pos);
                 let on_model = cdna(typed_start)
                     .zip(cdna(typed_end))
                     .map(|((_, first), (_, last))| (first + dropped.0, last - dropped.1))
@@ -2410,7 +2503,7 @@ fn hgvsc_notation(
                 let beside = span_beside_model_bases(
                     transcript,
                     &slice,
-                    &exons,
+                    exons(),
                     (typed_start, typed_end),
                     (n.start, n.end),
                     (lost_front, lost_back),
@@ -2489,14 +2582,14 @@ fn hgvsc_notation(
         _ if at_a_transcript_end => None,
         HgvscKind::Dup if at_a_point_on_the_genome => None,
         HgvscKind::Ins | HgvscKind::Dup if described_at_a_point => {
-            model_bases_between(transcript, &slice, &exons, slice_end)
+            model_bases_between(transcript, &slice, exons(), slice_end)
         }
-        HgvscKind::Ins => model_bases_between(transcript, &slice, &exons, n.end),
+        HgvscKind::Ins => model_bases_between(transcript, &slice, exons(), n.end),
         HgvscKind::Dup
             if slice_start <= slice_end
                 && transcript.bam_edit_status != Some(BamEditStatus::Failed) =>
         {
-            model_span_across_model_bases(transcript, &slice, &exons, slice_start, slice_end)
+            model_span_across_model_bases(transcript, &slice, exons(), slice_start, slice_end)
         }
         _ => None,
     });
@@ -2573,7 +2666,7 @@ fn hgvsc_notation(
         duplication_across_model_bases(
             transcript,
             &slice,
-            &exons,
+            exons(),
             slice_end,
             lookup,
             clipped_alt.as_deref(),
@@ -2588,22 +2681,28 @@ fn hgvsc_notation(
         && alt_allele.len() == 1
         && variant.ref_allele != b"-"
         && alt_allele != b"-";
-    let exonic = exons
-        .iter()
-        .any(|e| vf_start.min(vf_end) <= e.end && vf_start.max(vf_end) >= e.start);
+    let (lo_g, hi_g) = (vf_start.min(vf_end), vf_start.max(vf_end));
+    let has_genomic_index = ecm.by_genomic_start().len() == pairs.len();
+    let exonic = if has_genomic_index {
+        let idx = ecm.by_genomic_start();
+        let i = idx.partition_point(|&k| (pairs[k as usize].to_end as i64) < lo_g);
+        i < idx.len() && (pairs[idx[i] as usize].to_start as i64) <= hi_g
+    } else {
+        exons().iter().any(|e| lo_g <= e.end && hi_g >= e.start)
+    };
     // A model the genome is the reference of is numbered along the genome's
     // exons, the transcript's own bases; every other model, and one whose
     // record holds no exon list, on the cached pairs.
     let genome_count = (on_the_genome && !transcript.exons.is_empty())
-        .then(|| GenomeCount::of(transcript, &exons, coding, reverse));
-    let (numbered_exons, numbered_coding) = match &genome_count {
-        Some(count) => (count.exons.as_slice(), count.coding),
-        None => (exons.as_slice(), coding),
+        .then(|| GenomeCount::of(transcript, exons(), coding, reverse));
+    let numbered_coding = match &genome_count {
+        Some(count) => count.coding,
+        None => coding,
     };
     let numbered = |cdna: i64| {
         genome_count
             .as_ref()
-            .map_or(cdna, |count| count.number(&exons, cdna, reverse))
+            .map_or(cdna, |count| count.number(exons(), cdna, reverse))
     };
     // The CDS start counts what the cached pairs count: on a model numbered
     // along the genome it moves by what the count differs by at the row's
@@ -2626,6 +2725,14 @@ fn hgvsc_notation(
     } else {
         None
     };
+    let cdna_pos = |pos: i64| -> Option<String> {
+        match &genome_count {
+            Some(count) => perl_cdna_position(&slice, &count.exons, count.coding, pos),
+            None if has_genomic_index => perl_cdna_position_from_mapper(&slice, ecm, coding, pos),
+            None => perl_cdna_position(&slice, exons(), coding, pos),
+        }
+    };
+    let numbering = if coding.is_some() { 'c' } else { 'n' };
     // The notation of replaced model bases counts in the walk's positions
     // (`ModelBases::place`); every other notation on or beside the model's
     // bases counts in cDNA positions.
@@ -2635,9 +2742,7 @@ fn hgvsc_notation(
                 WalkPlace::Cdna(cdna) => {
                     Some(exonic_hgvs_coordinate(numbered_coding, numbered(cdna)))
                 }
-                WalkPlace::Intron(pos) => {
-                    perl_cdna_position(&slice, numbered_exons, numbered_coding, pos)
-                }
+                WalkPlace::Intron(pos) => cdna_pos(pos),
             };
             (coordinate(n.start)?, coordinate(n.end)?)
         }
@@ -2647,11 +2752,11 @@ fn hgvsc_notation(
         ),
         (_, Some(cds_start)) => (cds_start.to_string(), cds_start.to_string()),
         (_, None) => {
-            let start = perl_cdna_position(&slice, numbered_exons, numbered_coding, n.start)?;
+            let start = cdna_pos(n.start)?;
             let end = if same_pos {
                 start.clone()
             } else {
-                perl_cdna_position(&slice, numbered_exons, numbered_coding, n.end)?
+                cdna_pos(n.end)?
             };
             (start, end)
         }
@@ -2673,8 +2778,14 @@ fn hgvsc_notation(
         (start, end)
     };
 
-    let numbering = if coding.is_some() { 'c' } else { 'n' };
-    let notation = format_hgvs_string(&ref_name, numbering, &start, &end, &n);
+    let notation = format_hgvs_string(
+        &transcript.stable_id,
+        transcript.version,
+        numbering,
+        &start,
+        &end,
+        &n,
+    );
     Some((notation, moved_on_the_genome))
 }
 
@@ -2811,7 +2922,6 @@ fn hgvsp_at(
     } else {
         transcript.translation.as_ref().and_then(|t| t.version)
     };
-    let ref_name = versioned_reference_name(protein_id, version);
 
     let shifted_variant = described_at
         .and_then(|span| shifted_variant(variant, input_strand, transcript, span, reference_fasta));
@@ -2826,11 +2936,17 @@ fn hgvsp_at(
             options.shift_3prime,
         )
     }?;
-    Some(if options.hgvsp_use_prediction {
-        format!("{ref_name}:p.({notation})")
+    let mut out = String::with_capacity(protein_id.len() + notation.len() + 16);
+    write_versioned_reference_name(&mut out, protein_id, version);
+    out.push_str(":p.");
+    if options.hgvsp_use_prediction {
+        out.push('(');
+        out.push_str(&notation);
+        out.push(')');
     } else {
-        format!("{ref_name}:p.{notation}")
-    })
+        out.push_str(&notation);
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -5452,8 +5568,9 @@ mod tests {
             alt_seq: a.to_vec(),
             kind,
         };
-        let f =
-            |kind, r: &[u8], a: &[u8], s, e| format_hgvs_string("T.1", 'c', s, e, &n(kind, r, a));
+        let f = |kind, r: &[u8], a: &[u8], s, e| {
+            format_hgvs_string("T.1", None, 'c', s, e, &n(kind, r, a))
+        };
         assert_eq!(f(HgvscKind::Sub, b"A", b"G", "5", "5"), "T.1:c.5A>G");
         assert_eq!(f(HgvscKind::Del, b"AC", b"", "5", "6"), "T.1:c.5_6del");
         assert_eq!(f(HgvscKind::Del, b"A", b"", "5", "5"), "T.1:c.5del");
@@ -5792,5 +5909,80 @@ mod tests {
             moved.original_allele_string.as_deref(),
             Some("GGA/NNNTTAGGA")
         );
+    }
+
+    #[test]
+    fn perl_cdna_position_from_mapper_matches_linear_on_both_strands() {
+        use vep_core::transcript::{ExonCoordMapper, MapperPair};
+        for strand in [Strand::Forward, Strand::Reverse] {
+            let pairs = if strand == Strand::Forward {
+                vec![
+                    MapperPair {
+                        from_start: 1,
+                        from_end: 100,
+                        to_start: 1000,
+                        to_end: 1099,
+                        ori: 1,
+                    },
+                    MapperPair {
+                        from_start: 101,
+                        from_end: 200,
+                        to_start: 1200,
+                        to_end: 1299,
+                        ori: 1,
+                    },
+                    MapperPair {
+                        from_start: 201,
+                        from_end: 300,
+                        to_start: 1400,
+                        to_end: 1499,
+                        ori: 1,
+                    },
+                ]
+            } else {
+                vec![
+                    MapperPair {
+                        from_start: 1,
+                        from_end: 100,
+                        to_start: 1400,
+                        to_end: 1499,
+                        ori: -1,
+                    },
+                    MapperPair {
+                        from_start: 101,
+                        from_end: 200,
+                        to_start: 1200,
+                        to_end: 1299,
+                        ori: -1,
+                    },
+                    MapperPair {
+                        from_start: 201,
+                        from_end: 300,
+                        to_start: 1000,
+                        to_end: 1099,
+                        ori: -1,
+                    },
+                ]
+            };
+            let ecm = ExonCoordMapper::new(pairs);
+            let slice = TranscriptSlice {
+                chr: "21",
+                tr_start: 1000,
+                tr_end: 1500,
+                reverse: strand == Strand::Reverse,
+                fasta: None,
+            };
+            let exons = ExonSpan::in_genomic_order(&ecm.pairs);
+            for coding in [None, Some((50, 250))] {
+                for genomic in 995..=1505 {
+                    let pos = slice.position(genomic);
+                    assert_eq!(
+                        perl_cdna_position_from_mapper(&slice, &ecm, coding, pos),
+                        perl_cdna_position(&slice, &exons, coding, pos),
+                        "strand={strand:?} coding={coding:?} genomic={genomic}"
+                    );
+                }
+            }
+        }
     }
 }

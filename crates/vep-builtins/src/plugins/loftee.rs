@@ -752,6 +752,39 @@ impl BuiltinPlugin for LofteePlugin {
         self.assembly = assembly;
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn begin_batch(&self) {
+        if let Some(reader) = &self.gerp_reader {
+            reader
+                .sums
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
+    }
+
+    fn finish_batch_warnings(
+        &self,
+        raised: Vec<vep_core::warning_hold::Held>,
+    ) -> Vec<vep_core::warning_hold::Held> {
+        match &self.gerp_reader {
+            Some(reader) => reader.drop_later_notes(raised),
+            None => raised,
+        }
+    }
+
+    fn run_into(
+        &self,
+        tc: &TranscriptConsequence,
+        variant: &InputVariant,
+        out: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), PluginError> {
+        self.annotate_into(tc, variant, out)
+    }
+
     fn run(
         &self,
         tc: &TranscriptConsequence,
@@ -774,13 +807,7 @@ impl BuiltinPlugin for LofteePlugin {
     /// rayon pool, warning of the batch's first interval on a chromosome the
     /// GERP file lacks.
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
-        if let Some(reader) = &self.gerp_reader {
-            reader
-                .sums
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-        }
+        self.begin_batch();
         self.first_note_only(|| run_batch_in_parallel(self, variants))
     }
 }
@@ -1071,16 +1098,27 @@ impl LofteePlugin {
         tc: &TranscriptConsequence,
         variant: &InputVariant,
     ) -> Result<IndexMap<String, String>, PluginError> {
-        let mut out = IndexMap::new();
+        let mut fields = Vec::new();
+        self.annotate_into(tc, variant, &mut fields)?;
+        Ok(fields.into_iter().map(|(k, v, _)| (k, v)).collect())
+    }
 
+    /// Writes the `LoF` fields of one consequence row into `out`, avoiding a
+    /// temporary per-row map on the batch path.
+    fn annotate_into(
+        &self,
+        tc: &TranscriptConsequence,
+        variant: &InputVariant,
+        out: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), PluginError> {
         // Only protein-coding transcripts get a LoF call (`LoF.pm` `run`).
         if tc.biotype() != Some("protein_coding") {
-            return Ok(out);
+            return Ok(());
         }
 
         // Without structural context, emit nothing rather than a wrong call.
-        let Some(ctx) = tc.loftee_ctx.as_deref() else {
-            return Ok(out);
+        let Some(ctx) = tc.loftee_context() else {
+            return Ok(());
         };
 
         let other_lof = has_consequence(
@@ -1098,7 +1136,7 @@ impl LofteePlugin {
         // With the splice-prediction layer off (grch38 default), confidence is
         // HC iff the variant is an essential-splice or stop/frameshift LoF.
         if !(other_lof || vep_splice_lof) {
-            return Ok(out);
+            return Ok(());
         }
 
         let chr = &variant.chr;
@@ -1227,17 +1265,17 @@ impl LofteePlugin {
         }
 
         let confidence = if filters.is_empty() { "HC" } else { "LC" };
-        out.insert(FIELD_LOF.to_string(), confidence.to_string());
+        out.push((FIELD_LOF.to_string(), confidence.to_string(), false));
         if !filters.is_empty() {
-            out.insert(FIELD_FILTER.to_string(), filters.join(","));
+            out.push((FIELD_FILTER.to_string(), filters.join(","), false));
         }
         if !flags.is_empty() {
-            out.insert(FIELD_FLAGS.to_string(), flags.join(","));
+            out.push((FIELD_FLAGS.to_string(), flags.join(","), false));
         }
         if !info.is_empty() && !self.skip_lof_info {
-            out.insert(FIELD_INFO.to_string(), info.join(","));
+            out.push((FIELD_INFO.to_string(), info.join(","), false));
         }
-        Ok(out)
+        Ok(())
     }
 }
 

@@ -25,7 +25,6 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use indexmap::IndexMap;
-use rayon::prelude::*;
 use tracing::debug;
 
 use crate::params::PluginParams;
@@ -223,17 +222,14 @@ impl BuiltinPlugin for DosageSensitivityPlugin {
         Ok(())
     }
 
-    /// [`run`](Self::run) on every transcript row, naming in the row's
-    /// `plugin_empty_strings` the field of an empty cell, whose empty value is
-    /// Ensembl VEP's empty string where a missing cell's is its undefined value.
-    /// A later plugin's value replaces an earlier one under the same key
-    /// (OutputFactory.pm:2239-2240), its mark too.
-    fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
-        // A variant's rows read the shared table alone, so the variants run
-        // side by side on the run's pool.
-        variants.par_iter_mut().for_each(|variant| {
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn run_chunk(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+        for variant in variants.iter_mut() {
             if !self.annotates_variant(variant) {
-                return;
+                continue;
             }
             for idx in 0..variant.transcript_consequences.len() {
                 let tc = &variant.transcript_consequences[idx];
@@ -246,6 +242,7 @@ impl BuiltinPlugin for DosageSensitivityPlugin {
                 let tc = &mut variant.transcript_consequences[idx];
                 tc.plugin_empty_strings
                     .retain(|key| key != P_HAPLO && key != P_TRIPLO);
+                tc.plugin_data.reserve(2);
                 for (field, cell) in fields_of(cells) {
                     if cell == Some("") {
                         tc.plugin_empty_strings.push(field.to_string());
@@ -254,8 +251,17 @@ impl BuiltinPlugin for DosageSensitivityPlugin {
                         .insert(field.to_string(), cell.unwrap_or_default().to_string());
                 }
             }
-        });
+        }
         Ok(())
+    }
+
+    /// [`run`](Self::run) on every transcript row, naming in the row's
+    /// `plugin_empty_strings` the field of an empty cell, whose empty value is
+    /// Ensembl VEP's empty string where a missing cell's is its undefined value.
+    /// A later plugin's value replaces an earlier one under the same key
+    /// (OutputFactory.pm:2239-2240), its mark too.
+    fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+        crate::traits::run_chunk_in_parallel(self, variants)
     }
 
     fn run(

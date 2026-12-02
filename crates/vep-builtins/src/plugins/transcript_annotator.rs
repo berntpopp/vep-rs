@@ -26,12 +26,10 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use indexmap::IndexMap;
-use rayon::prelude::*;
 use tracing::{debug, warn};
 
 use crate::annotation_store::{open_best_store_with, AnnotationStore};
 use crate::params::PluginParams;
-use crate::pool_pass::map_in_order;
 use crate::tabix::{
     allele_match, split_field_count, table_contig, BatchQueryResult, TabixAnnotator, TabixConfig,
     TabixRecord,
@@ -399,28 +397,34 @@ impl BuiltinPlugin for TranscriptAnnotatorPlugin {
         Ok(Some(PrefetchData::new(store.query_batch(&regions)?)))
     }
 
-    fn annotate(
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
         &self,
         variants: &mut [InputVariant],
-        data: PrefetchData,
+        _offset: usize,
+        data: &PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch: BatchQueryResult = data.downcast()?;
+        let batch: &BatchQueryResult = data.downcast_ref()?;
         if batch.is_empty() {
             return Ok(());
         }
-        // A variant reads the batch's records alone, so the variants run side
-        // by side; the first failure is the first in variant order.
-        map_in_order(variants.par_iter_mut(), |variant| {
+        let mut records: Vec<&TabixRecord> = Vec::new();
+        let mut matched: Vec<(usize, RowValues)> = Vec::new();
+        let mut first_failure = None;
+        for variant in variants.iter_mut() {
             if !self.annotates_variant(variant) {
-                return Ok(());
+                continue;
             }
             let (low, high) = Self::window(variant);
-            let records = batch.lookup(table_contig(variant, self.assembly), low, high);
+            records.clear();
+            records.extend(batch.lookup_iter(table_contig(variant, self.assembly), low, high));
             if records.is_empty() {
-                return Ok(());
+                continue;
             }
-            let mut failure = None;
-            let mut matched: Vec<(usize, RowValues)> = Vec::new();
+            matched.clear();
             for (i, consequence) in variant.transcript_consequences.iter().enumerate() {
                 if !self.annotates_row(consequence) {
                     continue;
@@ -430,25 +434,29 @@ impl BuiltinPlugin for TranscriptAnnotatorPlugin {
                     Ok(Some(row)) => matched.push((i, row)),
                     Ok(None) => {}
                     Err(error) => {
-                        failure.get_or_insert(error);
+                        first_failure.get_or_insert(error);
                     }
                 }
             }
-            for (i, row) in matched {
+            for (i, row) in matched.drain(..) {
                 let consequence = &mut variant.transcript_consequences[i];
-                // A later plugin's value replaces an earlier one under the same
-                // key (OutputFactory.pm:2239-2240), its empty-string mark included.
                 consequence
                     .plugin_empty_strings
                     .retain(|key| !row.values.iter().any(|(written, _)| written == key));
+                consequence.plugin_data.reserve(row.values.len());
                 consequence.plugin_data.extend(row.values);
                 consequence.plugin_empty_strings.extend(row.empty_strings);
             }
-            failure.map_or(Ok(()), Err)
-        })
-        .into_iter()
-        .find(Result::is_err)
-        .unwrap_or(Ok(()))
+        }
+        first_failure.map_or(Ok(()), Err)
+    }
+
+    fn annotate(
+        &self,
+        variants: &mut [InputVariant],
+        data: PrefetchData,
+    ) -> Result<(), PluginError> {
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     /// Ensembl VEP runs the module once per output line and catches each

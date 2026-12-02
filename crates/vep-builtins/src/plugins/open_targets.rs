@@ -27,12 +27,10 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use indexmap::IndexMap;
-use rayon::prelude::*;
 use tracing::debug;
 
 use crate::annotation_store::{open_best_store_with, AnnotationStore};
 use crate::params::PluginParams;
-use crate::pool_pass::map_in_order;
 use crate::tabix::allele_match::{self, KeyPosition};
 use crate::tabix::{
     split_field_count, table_contig, BatchQueryResult, TabixAnnotator, TabixConfig, TabixRecord,
@@ -755,35 +753,50 @@ impl BuiltinPlugin for OpenTargetsPlugin {
         Ok(Some(PrefetchData::new(store.query_batch(&regions)?)))
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
+        &self,
+        variants: &mut [InputVariant],
+        _offset: usize,
+        data: &PrefetchData,
+    ) -> Result<(), PluginError> {
+        let batch: &BatchQueryResult = data.downcast_ref()?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut first_error = None;
+        for variant in variants.iter_mut() {
+            if !self.annotates_variant(variant) {
+                continue;
+            }
+            let (chr, start, end) = query_region(variant, self.assembly);
+            let candidates = batch.lookup(chr, start, end);
+            if candidates.is_empty() {
+                continue;
+            }
+            match self.matched(variant, candidates) {
+                Ok(matched) => {
+                    if !matched.is_empty() {
+                        self.write(variant, &matched);
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     fn annotate(
         &self,
         variants: &mut [InputVariant],
         data: PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch: BatchQueryResult = data.downcast()?;
-        if batch.is_empty() {
-            return Ok(());
-        }
-        // A variant reads the batch's records alone, so the variants run side
-        // by side; the first failure is the first in variant order.
-        map_in_order(variants.par_iter_mut(), |variant| {
-            if !self.annotates_variant(variant) {
-                return Ok(());
-            }
-            let (chr, start, end) = query_region(variant, self.assembly);
-            let candidates = batch.lookup(chr, start, end);
-            if candidates.is_empty() {
-                return Ok(());
-            }
-            let matched = self.matched(variant, candidates)?;
-            if !matched.is_empty() {
-                self.write(variant, &matched);
-            }
-            Ok(())
-        })
-        .into_iter()
-        .find(Result::is_err)
-        .unwrap_or(Ok(()))
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {

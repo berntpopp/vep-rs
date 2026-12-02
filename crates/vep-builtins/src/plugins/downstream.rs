@@ -101,20 +101,33 @@ impl BuiltinPlugin for DownstreamPlugin {
         parse_none(self.name(), params)
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn run_into(
+        &self,
+        consequence: &TranscriptConsequence,
+        variant: &InputVariant,
+        out: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), PluginError> {
+        if let Some(prediction) = predict(consequence, variant) {
+            out.push((PROTEIN_FIELD.to_string(), prediction.protein, false));
+            out.push((
+                LENGTH_FIELD.to_string(),
+                prediction.length_change.to_string(),
+                false,
+            ));
+        }
+        Ok(())
+    }
+
     fn run(
         &self,
         consequence: &TranscriptConsequence,
         variant: &InputVariant,
     ) -> Result<IndexMap<String, String>, PluginError> {
-        let mut result = IndexMap::new();
-        if let Some(prediction) = predict(consequence, variant) {
-            result.insert(PROTEIN_FIELD.to_string(), prediction.protein);
-            result.insert(
-                LENGTH_FIELD.to_string(),
-                prediction.length_change.to_string(),
-            );
-        }
-        Ok(result)
+        crate::traits::run_into_map(self, consequence, variant)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {

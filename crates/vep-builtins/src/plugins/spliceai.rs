@@ -56,7 +56,6 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 use noodles::bgzf;
-use rayon::prelude::*;
 use vep_core::assembly::Assembly;
 use vep_core::consequence::TranscriptConsequence;
 use vep_core::variant::InputVariant;
@@ -334,32 +333,45 @@ impl SpliceAiPlugin {
     /// entries the first without its allele part and each later one as the
     /// record spells it, joined by a comma, the text `:328-332` keep of a
     /// record that names the gene alone.
-    fn fields_of(&self, hit: &Hit<'_>) -> (IndexMap<String, String>, Vec<String>) {
-        let mut fields = IndexMap::new();
-        let mut empty_strings = Vec::new();
+    /// Builds the `(field_name, value, empty_string)` tuples for `hit` into
+    /// `out`, avoiding temporary maps and joining allocations on the common
+    /// single-entry hit.
+    fn push_hit_fields(&self, hit: &Hit<'_>, out: &mut Vec<(&'static str, String, bool)>) {
+        out.clear();
         if self.splits() {
-            fields.reserve(SPLIT_FIELDS.len() + usize::from(hit.flag.is_some()));
-            let parts_of: Vec<Vec<&str>> = hit
-                .entries
-                .iter()
-                .map(|entry| {
-                    let mut parts: Vec<&str> = entry.scores.split('|').collect();
-                    while parts.last() == Some(&"") {
-                        parts.pop();
-                    }
-                    parts
-                })
-                .collect();
-            for (index, name) in SPLIT_FIELDS.iter().enumerate() {
-                let values: Vec<&str> = parts_of
+            out.reserve(SPLIT_FIELDS.len() + usize::from(hit.flag.is_some()));
+            if let [entry] = hit.entries.as_slice() {
+                let mut parts: Vec<&str> = entry.scores.split('|').collect();
+                while parts.last() == Some(&"") {
+                    parts.pop();
+                }
+                for (index, &name) in SPLIT_FIELDS.iter().enumerate() {
+                    let cell = parts.get(index).copied();
+                    out.push((name, cell.unwrap_or("").to_string(), cell == Some("")));
+                }
+            } else {
+                let parts_of: Vec<Vec<&str>> = hit
+                    .entries
                     .iter()
-                    .map(|parts| parts.get(index).copied().unwrap_or(""))
+                    .map(|entry| {
+                        let mut parts: Vec<&str> = entry.scores.split('|').collect();
+                        while parts.last() == Some(&"") {
+                            parts.pop();
+                        }
+                        parts
+                    })
                     .collect();
-                fields.insert((*name).to_string(), values.join(","));
-                if let [parts] = parts_of.as_slice() {
-                    if parts.get(index) == Some(&"") {
-                        empty_strings.push((*name).to_string());
+                for (index, &name) in SPLIT_FIELDS.iter().enumerate() {
+                    let mut joined = String::new();
+                    for (pos, parts) in parts_of.iter().enumerate() {
+                        if pos > 0 {
+                            joined.push(',');
+                        }
+                        if let Some(part) = parts.get(index) {
+                            joined.push_str(part);
+                        }
                     }
+                    out.push((name, joined, false));
                 }
             }
         } else {
@@ -375,10 +387,23 @@ impl SpliceAiPlugin {
                     .collect::<Vec<_>>()
                     .join(","),
             };
-            fields.insert(JOINED_FIELD.to_string(), value);
+            out.push((JOINED_FIELD, value, false));
         }
         if let Some(flag) = hit.flag {
-            fields.insert(CUTOFF_FIELD.to_string(), flag.to_string());
+            out.push((CUTOFF_FIELD, flag.to_string(), false));
+        }
+    }
+
+    fn fields_of(&self, hit: &Hit<'_>) -> (IndexMap<String, String>, Vec<String>) {
+        let mut pairs = Vec::new();
+        self.push_hit_fields(hit, &mut pairs);
+        let mut fields = IndexMap::with_capacity(pairs.len());
+        let mut empty_strings = Vec::new();
+        for (name, value, is_empty_string) in pairs {
+            if is_empty_string {
+                empty_strings.push(name.to_string());
+            }
+            fields.insert(name.to_string(), value);
         }
         (fields, empty_strings)
     }
@@ -386,10 +411,12 @@ impl SpliceAiPlugin {
     /// Writes the hit of each transcript row's gene symbol, every entry of the
     /// row's record that names it, on that row (`SpliceAI.pm:313-317`).
     fn annotate_variant(&self, variant: &mut InputVariant, records: &[&TabixRecord]) {
+        type HitFields = Vec<(&'static str, String, bool)>;
         let hits = self.hits(variant, records);
         if hits.is_empty() {
             return;
         }
+        let mut formatted: Vec<Option<HitFields>> = vec![None; hits.len()];
         for consequence in &mut variant.transcript_consequences {
             if !self.annotates_row(consequence) {
                 continue;
@@ -397,13 +424,25 @@ impl SpliceAiPlugin {
             let Some(symbol) = consequence.gene_symbol() else {
                 continue;
             };
-            if let Some(hit) = hits.iter().find(|hit| hit.symbol == symbol) {
-                let (fields, empty_strings) = self.fields_of(hit);
+            let Some(hit_idx) = hits.iter().position(|hit| hit.symbol == symbol) else {
+                continue;
+            };
+            let pairs = formatted[hit_idx].get_or_insert_with(|| {
+                let mut buf = Vec::new();
+                self.push_hit_fields(&hits[hit_idx], &mut buf);
+                buf
+            });
+            consequence
+                .plugin_empty_strings
+                .retain(|key| !SPLIT_FIELDS.contains(&key.as_str()));
+            consequence.plugin_data.reserve(pairs.len());
+            for &(name, ref value, is_empty_string) in pairs.iter() {
+                if is_empty_string {
+                    consequence.plugin_empty_strings.push(name.to_string());
+                }
                 consequence
-                    .plugin_empty_strings
-                    .retain(|key| !SPLIT_FIELDS.contains(&key.as_str()));
-                consequence.plugin_empty_strings.extend(empty_strings);
-                consequence.plugin_data.extend(fields);
+                    .plugin_data
+                    .insert(name.to_string(), value.clone());
             }
         }
     }
@@ -585,30 +624,44 @@ impl BuiltinPlugin for SpliceAiPlugin {
         Ok(Some(PrefetchData::new(batches)))
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
+        &self,
+        variants: &mut [InputVariant],
+        _offset: usize,
+        data: &PrefetchData,
+    ) -> Result<(), PluginError> {
+        let batches: &Vec<BatchQueryResult> = data.downcast_ref()?;
+        if batches.iter().all(BatchQueryResult::is_empty) {
+            return Ok(());
+        }
+        let mut records: Vec<&TabixRecord> = Vec::new();
+        for variant in variants.iter_mut() {
+            if !self.annotates_variant(variant) {
+                continue;
+            }
+            let (start, end) = Self::query_bounds(variant);
+            let contig = table_contig(variant, self.assembly);
+            records.clear();
+            for batch in batches {
+                records.extend(batch.lookup_iter(contig, start, end));
+            }
+            if !records.is_empty() {
+                self.annotate_variant(variant, &records);
+            }
+        }
+        Ok(())
+    }
+
     fn annotate(
         &self,
         variants: &mut [InputVariant],
         data: PrefetchData,
     ) -> Result<(), PluginError> {
-        let batches: Vec<BatchQueryResult> = data.downcast()?;
-        // A variant reads the batch's records alone, so the variants run side
-        // by side on the run's pool.
-        variants
-            .par_iter_mut()
-            .filter(|variant| self.annotates_variant(variant))
-            .for_each(|variant| {
-                let (start, end) = Self::query_bounds(variant);
-                let records: Vec<&TabixRecord> = batches
-                    .iter()
-                    .flat_map(|batch| {
-                        batch.lookup(table_contig(variant, self.assembly), start, end)
-                    })
-                    .collect();
-                if !records.is_empty() {
-                    self.annotate_variant(variant, &records);
-                }
-            });
-        Ok(())
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
