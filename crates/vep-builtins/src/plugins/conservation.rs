@@ -38,9 +38,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use bigtools::utils::file::reopen::ReopenableFile;
+use bigtools::utils::file::reopen::{Reopen, ReopenableFile};
 use bigtools::{BigWigRead, Value};
 use indexmap::IndexMap;
+use rayon::prelude::*;
 use vep_core::consequence::{RowKind, TranscriptConsequence};
 use vep_core::variant::InputVariant;
 
@@ -88,8 +89,8 @@ pub struct ConservationPlugin {
 /// An opened bigWig with its chromosome names.
 struct Source {
     file: String,
-    /// `BigWigRead::get_interval` takes `&mut self`; the plugin runs its batches
-    /// sequentially, so the lock is never contended.
+    /// The reader the batch's own readers are reopened from: `get_interval`
+    /// takes `&mut self`, so each pool thread reads through its own.
     reader: Mutex<BigWigRead<ReopenableFile>>,
     /// The file's chromosome names by the name a record reaches them under:
     /// the file's own name with a leading `chr` removed, a later chromosome
@@ -152,12 +153,11 @@ impl Source {
                     .push((index, start, end));
             }
         }
-        let mut reader = self
-            .reader
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut scores = Vec::new();
-        for (chromosome, mut windows) in windows_by_chromosome {
+        // Windows this close are one cluster, read in one query; the clusters
+        // are read side by side, each pool thread through its own reopened
+        // reader, since `get_interval` takes `&mut self`.
+        let mut clusters: Vec<(&str, u32, u32, &[Window])> = Vec::new();
+        for (chromosome, windows) in &mut windows_by_chromosome {
             windows.sort_unstable_by_key(|&(_, start, _)| start);
             let mut first = 0;
             while first < windows.len() {
@@ -169,33 +169,56 @@ impl Source {
                     cluster_end = cluster_end.max(windows[past].2);
                     past += 1;
                 }
-                let intervals: Vec<Value> = reader
-                    .get_interval(chromosome, cluster_start, cluster_end)
-                    .map_err(|error| self.read_error(error))?
-                    .collect::<Result<_, _>>()
-                    .map_err(|error| self.read_error(error))?;
-                for &(index, start, end) in &windows[first..past] {
-                    let from = intervals.partition_point(|interval| interval.end <= start);
-                    let in_window = intervals[from..]
-                        .iter()
-                        .take_while(|interval| interval.start < end)
-                        .map(|interval| Value {
-                            start: interval.start.max(start),
-                            end: interval.end.min(end),
-                            value: interval.value,
-                        });
-                    if let Some(score) = score(in_window, method) {
-                        scores.push((index, score));
-                    }
-                }
+                clusters.push((
+                    chromosome,
+                    cluster_start,
+                    cluster_end,
+                    &windows[first..past],
+                ));
                 first = past;
             }
         }
+        let read = clusters
+            .par_iter()
+            .map_init(
+                || {
+                    self.reader
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .reopen()
+                },
+                |reader, &(chromosome, cluster_start, cluster_end, windows)| {
+                    let reader = reader.as_mut().map_err(|error| self.read_error(&*error))?;
+                    let intervals: Vec<Value> = reader
+                        .get_interval(chromosome, cluster_start, cluster_end)
+                        .map_err(|error| self.read_error(&error))?
+                        .collect::<Result<_, _>>()
+                        .map_err(|error| self.read_error(&error))?;
+                    let mut scores = Vec::new();
+                    for &(index, start, end) in windows {
+                        let from = intervals.partition_point(|interval| interval.end <= start);
+                        let in_window = intervals[from..]
+                            .iter()
+                            .take_while(|interval| interval.start < end)
+                            .map(|interval| Value {
+                                start: interval.start.max(start),
+                                end: interval.end.min(end),
+                                value: interval.value,
+                            });
+                        if let Some(score) = score(in_window, method) {
+                            scores.push((index, score));
+                        }
+                    }
+                    Ok(scores)
+                },
+            )
+            .collect::<Result<Vec<Scores>, PluginError>>()?;
+        let mut scores: Scores = read.into_iter().flatten().collect();
         scores.sort_unstable_by_key(|(index, _)| *index);
         Ok(scores)
     }
 
-    fn read_error(&self, error: bigtools::BBIReadError) -> PluginError {
+    fn read_error(&self, error: &dyn std::fmt::Display) -> PluginError {
         PluginError::Run(format!("{NAME}: reading {}: {error}", self.file))
     }
 }
@@ -454,6 +477,37 @@ mod tests {
             .run_batch(std::slice::from_mut(&mut variant))
             .unwrap();
         variant.plugin_data.get(FIELD).cloned()
+    }
+
+    /// A batch whose windows fall in many clusters, read side by side on a
+    /// pool, gives each variant the score a batch of that variant alone gives.
+    #[test]
+    fn a_batch_read_side_by_side_scores_each_variant_as_alone() {
+        let plugin = plugin(&[&fixture()]);
+        let spans = [(106, 106), (100, 103), (200, 210), (301, 302), (150, 150)];
+        let one = |i: usize| {
+            let (start, end) = spans[i % spans.len()];
+            // Every fifth variant lies a cluster gap past the last, on no data.
+            let shift = if i % 5 == 4 { 5_000 * i as u64 } else { 0 };
+            variant("21", start + shift, end + shift)
+        };
+        let mut variants: Vec<InputVariant> = (0..200).map(one).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| plugin.run_batch(&mut variants)).unwrap();
+        for (i, written) in variants.iter().enumerate() {
+            assert_eq!(
+                written.plugin_data.get(FIELD).cloned(),
+                score(&plugin, one(i)),
+                "variant {i}"
+            );
+        }
+        assert_eq!(
+            variants[0].plugin_data.get(FIELD).map(String::as_str),
+            Some("-1.500")
+        );
     }
 
     #[test]

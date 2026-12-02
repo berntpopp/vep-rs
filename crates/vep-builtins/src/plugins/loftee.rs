@@ -106,6 +106,7 @@
 //! the `GC_TO_GT_DONOR` filter and the `NON_CAN_SPLICE` and `NAGNAG_SITE`
 //! flags; without it those checks are skipped.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -540,6 +541,10 @@ struct GerpReader {
     /// 0 as Ensembl VEP's plugin counts it, so the run warns once, not once
     /// per row.
     no_chromosome_warned: AtomicBool,
+    /// The batch's interval sums by chromosome and 1-based range: a transcript's
+    /// rows and the variants of one gene walk the same exons, and a sum depends
+    /// on its interval alone. Cleared at each batch.
+    sums: Mutex<HashMap<(String, u64, u64), f64>>,
 }
 
 /// The GERP source's open file, per format.
@@ -554,6 +559,25 @@ enum GerpData {
 }
 
 impl GerpReader {
+    /// The sum `read` gives over `[lo, hi]` on `chr`, read once per batch; a
+    /// read that fails is not kept, so each row meets its failure as before.
+    fn sum_once(
+        &self,
+        chr: &str,
+        lo: u64,
+        hi: u64,
+        read: impl FnOnce() -> Result<f64, GerpReadFailure>,
+    ) -> Result<f64, GerpReadFailure> {
+        let key = (chr.to_string(), lo, hi);
+        let sums = || self.sums.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(sum) = sums().get(&key) {
+            return Ok(*sum);
+        }
+        let sum = read()?;
+        sums().insert(key, sum);
+        Ok(sum)
+    }
+
     fn open(
         source: &GerpSource,
         assembly: Option<vep_core::assembly::Assembly>,
@@ -599,6 +623,7 @@ impl GerpReader {
             data,
             path: path.to_string(),
             no_chromosome_warned: AtomicBool::new(false),
+            sums: Mutex::new(HashMap::new()),
         })
     }
 
@@ -749,6 +774,13 @@ impl BuiltinPlugin for LofteePlugin {
     /// rayon pool, warning of the batch's first interval on a chromosome the
     /// GERP file lacks.
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+        if let Some(reader) = &self.gerp_reader {
+            reader
+                .sums
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
         self.first_note_only(|| run_batch_in_parallel(self, variants))
     }
 }
@@ -1479,7 +1511,7 @@ fn gerp_weighted_dist(
         if let (Some(totals), true) = (exon_totals.as_ref(), whole_exon) {
             weighted_dist += totals.of_exon(index + 1)?;
         } else {
-            match summer.sum_interval(chr, lo, hi) {
+            match reader.sum_once(chr, lo, hi, || summer.sum_interval(chr, lo, hi)) {
                 Ok(total) => weighted_dist += total,
                 Err(GerpReadFailure::NoChromosome) => reader.note_no_chromosome(chr, lo, hi),
                 // The text names the file and the error, never the interval, so a
@@ -2772,6 +2804,41 @@ mod tests {
         );
     }
 
+    /// An interval's sum is read once per batch: the second walk over it reads
+    /// nothing, a failed read is not kept, and the batch's clearing reads again.
+    #[test]
+    fn an_interval_sum_is_read_once_per_batch() {
+        use crate::test_fixtures::{write_tabix_fixture, IndexSpec};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lines = ["#chrom\tpos\tGERP", "21\t100\t1.5", "21\t101\t2.0"];
+        let path = write_tabix_fixture(
+            dir.path(),
+            "gerp_once.synthetic.txt.gz",
+            &lines,
+            IndexSpec::standard(),
+        );
+        let reader = GerpReader::open(
+            &GerpSource::TabixTsv(path.to_string_lossy().to_string()),
+            None,
+        )
+        .unwrap();
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            GerpSummer::of(&reader).sum_interval("21", 100, 101)
+        };
+        assert_eq!(reader.sum_once("21", 100, 101, read).unwrap(), 3.5);
+        assert_eq!(reader.sum_once("21", 100, 101, read).unwrap(), 3.5);
+        assert_eq!(reads.get(), 1);
+        let failing = || Err(GerpReadFailure::FailsRow("made-up failure".into()));
+        assert!(reader.sum_once("21", 1, 2, failing).is_err());
+        assert_eq!(reader.sum_once("21", 1, 2, || Ok(0.25)).unwrap(), 0.25);
+        reader.sums.lock().unwrap().clear();
+        assert_eq!(reader.sum_once("21", 100, 101, read).unwrap(), 3.5);
+        assert_eq!(reads.get(), 2);
+    }
+
     /// The per-base TSV is summed verbatim (`$gerp += $res[2]` upstream), with no
     /// length multiplier, unlike the bigWig path's `length * value`.
     #[test]
@@ -2962,7 +3029,7 @@ mod tests {
     /// one at 1500 first and the rest at earlier bases of the exon, so each
     /// walks its own interval, the second of one at 1500. The fields of the
     /// two rows at 1500 come back.
-    fn two_gerp_batches(p: &LofteePlugin, chr: &str) -> Vec<IndexMap<String, String>> {
+    fn two_gerp_batches(p: &LofteePlugin, chr: &str) -> Vec<vep_core::variant::PluginData> {
         let batch = |positions: &[u64], first_record: u64| -> Vec<InputVariant> {
             positions
                 .iter()

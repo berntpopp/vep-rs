@@ -42,6 +42,7 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use vep_core::codon::{reverse_complement, seq_is_dna};
 use vep_core::consequence::{LofteeContext, TranscriptConsequence};
 use vep_core::transcript::{Exon, Intron};
@@ -1151,77 +1152,81 @@ impl BuiltinPlugin for MaxEntScanPlugin {
         else {
             return Ok(());
         };
-        let mut ncss_cache: NcssCache = HashMap::new();
-        let mut first_death: Option<Died> = None;
-        for variant in variants.iter_mut() {
-            // The plugin declares `VariationFeature` rows alone (`variant_feature_types`,
-            // BaseVepPlugin.pm:100), so Ensembl VEP never runs it on a structural variant.
-            if variant.is_structural
-                || !variant
-                    .transcript_consequences
-                    .iter()
-                    .any(|tc| self.annotates_row(tc))
-            {
-                continue;
-            }
-            let chr_start = variant
-                .start
-                .min(variant.end)
-                .saturating_sub(WINDOW_FLANK)
-                .max(1);
-            let chr_end = variant.start.max(variant.end) + WINDOW_FLANK;
-            let Some(bases) = fasta
-                .sequence(&variant.chr, chr_start, chr_end)
-                .or_else(|| {
-                    let length = fasta.sequence_length(&variant.chr)?;
-                    fasta.sequence(&variant.chr, chr_start, chr_end.min(length))
-                })
-            else {
-                continue;
-            };
-            let window = Window {
-                chr_start: chr_start as i64,
-                bases,
-            };
-            let feature_seqs = [
-                Self::feature_seq(variant, 1),
-                Self::feature_seq(variant, -1),
-            ];
-            let mut swa_cache: [Option<Result<Fields, Died>>; 2] = [None, None];
-            for tc_idx in 0..variant.transcript_consequences.len() {
-                let tc = &variant.transcript_consequences[tc_idx];
-                if !self.annotates_row(tc) {
-                    continue;
+        // A variant reads the shared tables and reference alone, so the variants
+        // run side by side, each pool thread with its own NCSS cache: a cached
+        // value depends on its key alone. The first death is the first in
+        // variant order.
+        let deaths: Vec<Option<Died>> = variants
+            .par_iter_mut()
+            .map_init(NcssCache::new, |ncss_cache, variant| {
+                let mut first_death: Option<Died> = None;
+                // The plugin declares `VariationFeature` rows alone (`variant_feature_types`,
+                // BaseVepPlugin.pm:100), so Ensembl VEP never runs it on a structural variant.
+                if variant.is_structural
+                    || !variant
+                        .transcript_consequences
+                        .iter()
+                        .any(|tc| self.annotates_row(tc))
+                {
+                    return None;
                 }
-                let Some(ctx) = tc.loftee_ctx.as_deref() else {
-                    continue;
+                let chr_start = variant
+                    .start
+                    .min(variant.end)
+                    .saturating_sub(WINDOW_FLANK)
+                    .max(1);
+                let chr_end = variant.start.max(variant.end) + WINDOW_FLANK;
+                let bases = fasta
+                    .sequence(&variant.chr, chr_start, chr_end)
+                    .or_else(|| {
+                        let length = fasta.sequence_length(&variant.chr)?;
+                        fasta.sequence(&variant.chr, chr_start, chr_end.min(length))
+                    })?;
+                let window = Window {
+                    chr_start: chr_start as i64,
+                    bases,
                 };
-                let side = usize::from(ctx.strand < 0);
-                let row = Row {
-                    tables,
-                    fasta,
-                    window: &window,
-                    variant,
-                    strand: ctx.strand,
-                    feature_seq: &feature_seqs[side],
-                    verbose: self.verbose,
-                };
-                let fields =
-                    match self.row_fields(&row, tc, ctx, &mut swa_cache[side], &mut ncss_cache) {
-                        Ok(fields) => fields,
-                        Err(died) => {
-                            first_death.get_or_insert(died);
-                            continue;
-                        }
+                let feature_seqs = [
+                    Self::feature_seq(variant, 1),
+                    Self::feature_seq(variant, -1),
+                ];
+                let mut swa_cache: [Option<Result<Fields, Died>>; 2] = [None, None];
+                for tc_idx in 0..variant.transcript_consequences.len() {
+                    let tc = &variant.transcript_consequences[tc_idx];
+                    if !self.annotates_row(tc) {
+                        continue;
+                    }
+                    let Some(ctx) = tc.loftee_ctx.as_deref() else {
+                        continue;
                     };
-                let row = &mut variant.transcript_consequences[tc_idx];
-                row.plugin_data.reserve(fields.len());
-                for (key, value) in fields {
-                    row.set_plugin_value(key.to_string(), value, false);
+                    let side = usize::from(ctx.strand < 0);
+                    let row = Row {
+                        tables,
+                        fasta,
+                        window: &window,
+                        variant,
+                        strand: ctx.strand,
+                        feature_seq: &feature_seqs[side],
+                        verbose: self.verbose,
+                    };
+                    let fields =
+                        match self.row_fields(&row, tc, ctx, &mut swa_cache[side], ncss_cache) {
+                            Ok(fields) => fields,
+                            Err(died) => {
+                                first_death.get_or_insert(died);
+                                continue;
+                            }
+                        };
+                    let row = &mut variant.transcript_consequences[tc_idx];
+                    row.plugin_data.reserve(fields.len());
+                    for (key, value) in fields {
+                        row.set_plugin_value(key.to_string(), value, false);
+                    }
                 }
-            }
-        }
-        match first_death {
+                first_death
+            })
+            .collect();
+        match deaths.into_iter().flatten().next() {
             Some(died) => Err(PluginError::Run(format!("{NAME}: {died}"))),
             None => Ok(()),
         }
@@ -1407,7 +1412,7 @@ mod tests {
         v
     }
 
-    fn annotate(p: &MaxEntScanPlugin, mut v: InputVariant) -> IndexMap<String, String> {
+    fn annotate(p: &MaxEntScanPlugin, mut v: InputVariant) -> vep_core::variant::PluginData {
         p.run_batch(std::slice::from_mut(&mut v)).unwrap();
         v.transcript_consequences.remove(0).plugin_data
     }
@@ -1949,7 +1954,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let fields = |out: &IndexMap<String, String>| {
+        let fields = |out: &vep_core::variant::PluginData| {
             [
                 "MaxEntScan_ref",
                 "MaxEntScan_alt",
@@ -2200,7 +2205,7 @@ mod tests {
         let mut p = plugin(&["verbose"]);
         let (fa, ctx) = forward_layout(dir.path());
         p.set_reference_fasta(Some(fa));
-        let mes = |out: &IndexMap<String, String>| {
+        let mes = |out: &vep_core::variant::PluginData| {
             [
                 "MaxEntScan_ref_seq",
                 "MaxEntScan_alt_seq",
@@ -2333,7 +2338,7 @@ mod tests {
     fn short_intron_windows_score_only_within_three_bases_of_the_intron() {
         let dir = tempfile::tempdir().unwrap();
         let mes_seq_len =
-            |out: &IndexMap<String, String>| out.get("MaxEntScan_ref_seq").map(String::len);
+            |out: &vep_core::variant::PluginData| out.get("MaxEntScan_ref_seq").map(String::len);
         // Forward strand: a two-base intron 201-202 and a 20-base intron 301-320.
         let mut p = plugin(&["verbose"]);
         let fa = fasta(dir.path(), "23", 400, &[]);
@@ -2483,13 +2488,47 @@ mod tests {
         assert_eq!(field("MES-SWA_acceptor_diff"), "3.031");
     }
 
+    /// A batch scored side by side on a pool, each thread with its own NCSS
+    /// cache, writes each variant's fields as a batch of that variant alone
+    /// writes them.
+    #[test]
+    fn a_batch_side_by_side_writes_each_variant_as_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = plugin(&["SWA", "NCSS"]);
+        let (fa, ctx) = forward_layout(dir.path());
+        p.set_reference_fasta(Some(fa));
+        let one = |i: usize| match i % 4 {
+            0 => variant("21", 123, 123, b"G", b"A", row(&ctx, Some("1/3"), None)),
+            1 => variant("21", 125, 125, b"T", b"C", row(&ctx, None, Some("1/2"))),
+            2 => variant("21", 221, 221, b"G", b"A", row(&ctx, Some("2/3"), None)),
+            _ => variant("21", 275, 275, b"A", b"C", row(&ctx, None, Some("2/2"))),
+        };
+        let mut variants: Vec<InputVariant> = (0..300).map(one).collect();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| p.run_batch(&mut variants))
+            .unwrap();
+        for (i, written) in variants.iter().enumerate() {
+            assert_eq!(
+                written.transcript_consequences[0].plugin_data,
+                annotate(&p, one(i)),
+                "variant {i}"
+            );
+        }
+        assert!(variants[2].transcript_consequences[0]
+            .plugin_data
+            .contains_key("MES-NCSS_upstream_acceptor"));
+    }
+
     #[test]
     fn ncss_from_intron_number_and_from_exon_number() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = plugin(&["NCSS", "verbose"]);
         let (fa, ctx) = forward_layout(dir.path());
         p.set_reference_fasta(Some(fa));
-        let ncss = |out: &IndexMap<String, String>| -> Vec<(String, String)> {
+        let ncss = |out: &vep_core::variant::PluginData| -> Vec<(String, String)> {
             out.iter()
                 .filter(|(k, _)| k.starts_with("MES-NCSS_") && !k.ends_with("_seq"))
                 .map(|(k, v)| (k.clone(), format!("{v} {}", out[&format!("{k}_seq")])))

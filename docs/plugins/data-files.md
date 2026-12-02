@@ -72,6 +72,16 @@ A store built on other columns is refused there, and the refusal names the
 flags that rebuild it. The converter checks a store through the data file's
 index, so a data file with no index is converted with `--no-verify`.
 
+### Keep the tables on a local disk
+
+A tabix lookup reads the bgzf blocks of the 16 kb index tile its variant falls
+in, so a run reads far more of a large table than the rows it writes. A whole
+exome with 30 plugins at 16 threads reads 54 GB, 13 GB of it from CADD. With
+the tables on a local NVMe disk and in the page cache, one such run took 28 s
+on a 16-core machine; read from an SMB share on the same machine, it took
+623 s. Copy the plugin tables to a local disk before a run when they live on
+network storage.
+
 ### The layout flags of a store
 
 A store spans each row as the plugin's tabix reader does. It answers a query
@@ -135,15 +145,17 @@ data path and `.vpdi` path that name one file through a link, are refused.
 The converter reads the data file once and writes each row as it reads it, so
 it keeps no row in memory while it reads: for each chromosome it holds the
 name and a few counts. While it runs it needs room beside the output for the
-store and the rows of one chromosome more, in scratch files it removes.
+store and 20 bytes for each distinct start, in scratch files it removes. A
+data file that gives a chromosome in two runs, or a row below the start
+before it, needs room for the rows read up to there once more.
 
 The converter writes each file whole under a scratch name beside its own and
 renames it into place, the data first and the index last. A run that starts
 while the files are written therefore finds no part-written store. A scratch
 name ends in the converter's process id, a role and `.partial`. The two files
 have the roles `data` and `index`. What the converter keeps of each chromosome
-while it reads has the roles `rows`, `starts` and `spans`, each followed by
-the chromosome's number.
+while it reads has the role `starts` and, in a data file not sorted by
+chromosome and start, `rows`, each followed by the chromosome's number.
 
 An earlier store's index is removed once both scratch files are written
 whole, before they are renamed. A conversion that is refused or fails before

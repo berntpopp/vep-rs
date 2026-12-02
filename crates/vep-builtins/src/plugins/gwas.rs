@@ -1000,13 +1000,13 @@ mod tests {
         )
     }
 
-    fn annotate(plugin: &GwasPlugin, variant: InputVariant) -> IndexMap<String, String> {
+    fn annotate(plugin: &GwasPlugin, variant: InputVariant) -> vep_core::variant::PluginData {
         let mut variants = vec![variant];
         plugin.run_batch(&mut variants).unwrap();
         variants.remove(0).plugin_data
     }
 
-    fn value<'a>(data: &'a IndexMap<String, String>, field: &str) -> Option<&'a str> {
+    fn value<'a>(data: &'a vep_core::variant::PluginData, field: &str) -> Option<&'a str> {
         data.get(field).map(String::as_str)
     }
 

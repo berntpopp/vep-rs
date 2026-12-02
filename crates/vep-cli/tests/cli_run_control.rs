@@ -3914,7 +3914,7 @@ fn no_progress_silences_the_progress_line_and_keeps_info() {
 /// A progress line is due each time the count of annotated variants passes
 /// another 10,000: 25,000 records print exactly `\rProcessed 10000 variants...`
 /// and `\rProcessed 20000 variants...` on both coordinators, the batched one as
-/// its count grows by whole batches of 5,000 (`progress_due`), the streaming
+/// its count grows by whole batches, each multiple it passes (`progress_due`), the streaming
 /// one as its tasks finish (`multiple_passed`), the second line after its last
 /// batch is handed out. 12,000 records, all handed out before 10,000 of them
 /// are done, print the one line in both modes. `--quiet` prints nothing at all
@@ -3938,6 +3938,14 @@ fn progress_line_appears_every_ten_thousand_variants_unless_quiet_or_no_progress
             progress_counts(&stderr),
             [10_000, 20_000],
             "{mode}:\n{stderr}"
+        );
+        // A batch of 7,000 passes 10,000 and 20,000 inside a batch, and the
+        // lines still name the multiples.
+        let stderr = run(&args, &["--pipeline_mode", mode, "--buffer_size", "7000"]);
+        assert_eq!(
+            progress_counts(&stderr),
+            [10_000, 20_000],
+            "{mode}, 7,000 a batch:\n{stderr}"
         );
         assert!(
             summary_line(&stderr).starts_with("Processed 25000 variants ("),
@@ -3990,8 +3998,10 @@ fn a_line_written_after_a_progress_line_opens_a_line_of_its_own() {
         chromosome Z does not overlap any features";
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out.txt");
+    // The lines are counted at batches of 5,000, the size these inputs are cut to.
     let run = |args: &[String], extra: &[&str]| {
-        let output = run_with(args, extra, &out);
+        let extra = [extra, &["--buffer_size", "5000"]].concat();
+        let output = run_with(args, &extra, &out);
         (output.status.code(), text(&output.stderr))
     };
     let last_line = |stderr: &str| stderr.lines().last().unwrap_or("").to_string();

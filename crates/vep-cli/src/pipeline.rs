@@ -164,7 +164,7 @@ use vep_io::output::vcf_output::VcfOutputFormatter;
 /// Batches a stage may hold ahead of the next one.
 pub(crate) const PIPELINE_DEPTH: usize = 8;
 
-/// Input records rendered per rayon task.
+/// Most input records in one rayon task.
 const RENDER_CHUNK_RECORDS: usize = 64;
 
 /// Smallest fused task, in units. A fused task carries a record's annotation as
@@ -174,10 +174,11 @@ const RENDER_CHUNK_RECORDS: usize = 64;
 /// [`RENDER_CHUNK_RECORDS`].
 const FUSED_CHUNK_MIN_RECORDS: usize = 8;
 
-/// Fused tasks per pool thread per batch; the tail a worker idles at the
-/// barrier is about one task long, so more tasks per worker means a shorter
-/// idle tail at the cost of smaller output buffers.
-const FUSED_TASKS_PER_WORKER: usize = 6;
+/// Tasks per pool thread per batch; the tail a worker idles at the barrier is
+/// about one task long, so more tasks per worker means a shorter idle tail at
+/// the cost of smaller output buffers. At 32, a 5,000-record batch on 16
+/// threads runs tasks of 9 records.
+const FUSED_TASKS_PER_WORKER: usize = 32;
 
 /// One line of a [`LineBatch`] as the reader classified it.
 enum Item {
@@ -1008,10 +1009,10 @@ pub(crate) fn tabix_contig_order(
 /// the input's index gives the contig order, the ones after it as far as
 /// `--prewarm_ahead` says (under `all` the whole order is queued as the reader
 /// starts; an `auto` that reaches the helper has no file size and is one
-/// chromosome ahead). One load at a time keeps the parse's
-/// transient memory to a single chromosome. A load that fails here is not
-/// reported: the batch's own warm-up loads the same chromosome again and meets
-/// the same error.
+/// chromosome ahead). [`PREWARM_LOADS`] loads run at a time, so one
+/// chromosome's merge, which runs on its helper alone, overlaps the next one's
+/// shard reads and parse. A load that fails here is not reported: the batch's
+/// own warm-up loads the same chromosome again and meets the same error.
 struct Prewarmer<'env> {
     transcripts: &'env LazyTranscriptIndexes,
     synonyms: &'env ChromosomeSynonyms,
@@ -1031,14 +1032,21 @@ impl<'env> Prewarmer<'env> {
         ahead: PrewarmAhead,
     ) -> Self {
         let (queue, requests) = mpsc::channel::<String>();
-        thread::Builder::new()
-            .name("vep-prewarm".into())
-            .spawn_scoped(scope, move || {
-                for chr in requests {
+        let requests = Arc::new(Mutex::new(requests));
+        for _ in 0..PREWARM_LOADS {
+            let requests = Arc::clone(&requests);
+            thread::Builder::new()
+                .name("vep-prewarm".into())
+                .spawn_scoped(scope, move || loop {
+                    let next = requests
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .recv();
+                    let Ok(chr) = next else { break };
                     let _ = prewarm_chromosome(transcripts, regulatory, &chr);
-                }
-            })
-            .expect("spawn the prewarm thread");
+                })
+                .expect("spawn the prewarm thread");
+        }
         let ahead = ahead.for_compressed_bytes(None);
         let mut prewarmer = Self {
             transcripts,
@@ -1081,6 +1089,11 @@ impl<'env> Prewarmer<'env> {
         let _ = self.queue.send(chr.to_string());
     }
 }
+
+/// The chromosome loads the [`Prewarmer`] runs at a time: a second load reads
+/// and parses while the first merges, and each more holds another
+/// chromosome's parse in memory.
+const PREWARM_LOADS: usize = 2;
 
 /// The records a reader counts on one chromosome in a row before it warms the
 /// whole chromosome ahead of the batches: a sorted input that dense is cheaper
@@ -1174,8 +1187,7 @@ pub(crate) struct Coordinator<'a> {
     /// `--pipeline_depth`, resolved: batches a stage may hold ahead of the next.
     pub depth: usize,
     /// `--render_task_records`, resolved: units per pool task, or `None` for the
-    /// built-in sizing ([`fused_chunk_units`], or [`RENDER_CHUNK_RECORDS`] on the
-    /// plugin path).
+    /// built-in sizing ([`fused_chunk_units`]), on the plugin path's render too.
     pub task_records: Option<usize>,
 }
 
@@ -1231,14 +1243,16 @@ impl Coordinator<'_> {
         }
     }
 
-    /// The batched coordinator's progress line, when `progress` is on, each
-    /// time `variant_count`, which grows by whole batches, has passed another
-    /// 10,000 since `reported`, the count at the last line. An input under
-    /// 10,000 variants prints none.
+    /// The batched coordinator's progress lines, when `progress` is on: one for
+    /// each multiple of 10,000 that `variant_count`, which grows by whole
+    /// batches, has passed since `reported`, the multiple of the last line. An
+    /// input under 10,000 variants prints none.
     fn report_progress(&self, variant_count: u64, reported: &mut u64) {
-        if self.progress && progress_due(variant_count, *reported) {
-            crate::stderr::progress(format_args!("Processed {} variants...", variant_count));
-            *reported = variant_count;
+        // One line per multiple of 10,000 passed, as the streaming coordinator
+        // prints, whatever the batch size.
+        while self.progress && progress_due(variant_count, *reported) {
+            *reported = (*reported / 10000 + 1) * 10000;
+            crate::stderr::progress(format_args!("Processed {} variants...", *reported));
         }
     }
 
@@ -3486,12 +3500,14 @@ fn written_allele_of_hom_ref_copy(record: &[InputVariant]) -> Option<InputVarian
 fn fused_chunk_units(units: usize, c: &Coordinator<'_>) -> usize {
     match c.task_records {
         Some(records) => records.max(1),
-        None => {
-            let workers = c.pool.current_num_threads().max(1);
-            (units / (workers * FUSED_TASKS_PER_WORKER))
-                .clamp(FUSED_CHUNK_MIN_RECORDS, RENDER_CHUNK_RECORDS)
-        }
+        None => built_in_chunk_units(units, c.pool.current_num_threads()),
     }
+}
+
+/// The built-in units per task for a batch of `units` on `workers` threads.
+fn built_in_chunk_units(units: usize, workers: usize) -> usize {
+    (units / (workers.max(1) * FUSED_TASKS_PER_WORKER))
+        .clamp(FUSED_CHUNK_MIN_RECORDS, RENDER_CHUNK_RECORDS)
 }
 
 /// The end, in the batch's variants, of the last record among `units`, or
@@ -3684,8 +3700,8 @@ fn unit_chunks<'b>(
     tasks
 }
 
-/// Renders an annotated batch into one chunk per [`RENDER_CHUNK_RECORDS`]
-/// units, or per `--render_task_records` when set, each task freeing its
+/// Renders an annotated batch into one chunk per [`fused_chunk_units`] units,
+/// the size a fused task takes, each task freeing its
 /// records once they are rendered, on the thread that renders them, as a
 /// [`fused_task`] does: the consequences are the bulk of a batch's allocations
 /// and were made on the pool's threads, and freeing them there keeps each
@@ -3706,7 +3722,7 @@ fn render_batch(
     } = batch;
     let ctx = c.write_ctx;
     let reserve = spare.chunk_reserve;
-    let chunk_units = c.task_records.unwrap_or(RENDER_CHUNK_RECORDS).max(1);
+    let chunk_units = fused_chunk_units(units.len(), c);
     let rows_rendered = fills_rows(ctx);
     let tasks = unit_chunks(units, variants, chunk_units);
     let text: &Vec<u8> = text;
@@ -4692,6 +4708,16 @@ mod tests {
     use super::*;
     use crate::vcf_parser::{parse_vcf_line, RecordInfo};
     use std::io::{BufReader, Cursor};
+
+    /// A 5,000-record batch on 16 threads runs tasks of 9 records; a small
+    /// batch keeps the floor and a lone thread the ceiling.
+    #[test]
+    fn built_in_tasks_keep_every_worker_busy_to_the_batch_end() {
+        assert_eq!(built_in_chunk_units(5000, 16), 9);
+        assert_eq!(built_in_chunk_units(100, 16), FUSED_CHUNK_MIN_RECORDS);
+        assert_eq!(built_in_chunk_units(5000, 1), RENDER_CHUNK_RECORDS);
+        assert_eq!(built_in_chunk_units(5000, 0), RENDER_CHUNK_RECORDS);
+    }
 
     /// Which parser refusals the `--chr` list silences: every refusal of an
     /// Ensembl-format line; a skipped SPDI line unless its text opens with
@@ -9523,6 +9549,50 @@ mod tests {
                 vec!["20".to_string(), "21".to_string(), "22".to_string()]
             )
         );
+    }
+
+    /// A chromosome the helper queued loads while another chromosome's load
+    /// still waits on its shard, so one chromosome's merge overlaps the next
+    /// one's reads; every queued chromosome is loaded once the helper ends.
+    #[cfg(unix)]
+    #[test]
+    fn prewarmer_loads_a_queued_chromosome_while_another_load_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = |chr: &str| dir.path().join("transcripts").join(chr).join("1-1000.json");
+        for chr in ["20", "21"] {
+            std::fs::create_dir_all(shard(chr).parent().unwrap()).unwrap();
+        }
+        // A FIFO holds the load of `20` until the test writes the shard.
+        let made = std::process::Command::new("mkfifo")
+            .arg(shard("20"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        std::fs::write(shard("21"), "[]").unwrap();
+        let transcripts = LazyTranscriptIndexes::new(dir.path().to_str().unwrap(), 0, 0).unwrap();
+        let no_synonyms = ChromosomeSynonyms::new();
+        let order = ["20".to_string(), "21".to_string()];
+        let overlapped = thread::scope(|scope| {
+            let prewarmer = Prewarmer::spawn(
+                scope,
+                &transcripts,
+                None,
+                &no_synonyms,
+                &order,
+                PrewarmAhead::All,
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while transcripts.loaded_whole("21").is_none() && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let overlapped = transcripts.loaded_whole("21").is_some();
+            std::fs::write(shard("20"), "[]").unwrap();
+            drop(prewarmer);
+            overlapped
+        });
+        assert!(overlapped, "21 waited for the load of 20");
+        assert!(transcripts.loaded_whole("20").is_some());
+        assert!(transcripts.loaded_whole("21").is_some());
     }
 
     /// The reader takes its next batch's buffers from the return channel.

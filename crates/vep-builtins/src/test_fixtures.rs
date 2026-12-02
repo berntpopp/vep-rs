@@ -349,7 +349,7 @@ pub fn write_tabix_fixture(
         // placed at the first base and digits past the range at the last.
         let cell = fields[spec.start_col - 1];
         let pos: u64 = crate::tabix::leading_integer(cell)
-            .or_else(|| crate::tabix::minus_leads_a_number(cell).then_some(0))
+            .or_else(|| crate::tabix::minus_leads_a_number(cell.as_bytes()).then_some(0))
             .or_else(|| {
                 cell.starts_with(|digit: char| digit.is_ascii_digit())
                     .then_some(u64::MAX)

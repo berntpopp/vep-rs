@@ -30,6 +30,7 @@
 use std::collections::HashMap;
 
 use indexmap::IndexMap;
+use rayon::prelude::*;
 use vep_core::codon::reverse_complement;
 use vep_core::consequence::{RowKind, TranscriptConsequence};
 use vep_core::coordinate::Strand;
@@ -191,13 +192,15 @@ impl BuiltinPlugin for AncestralAllelePlugin {
         let Some(source) = &self.source else {
             return Ok(());
         };
-        for variant in variants
-            .iter_mut()
+        // Each variant reads the FASTA alone, so the variants run side by side
+        // on the run's pool.
+        variants
+            .par_iter_mut()
             .filter(|variant| !variant.variant_class.is_structural())
-        {
-            let value = source.ancestral_allele(variant);
-            variant.set_plugin_value(FIELD.to_string(), value, false, self.feature_types());
-        }
+            .for_each(|variant| {
+                let value = source.ancestral_allele(variant);
+                variant.set_plugin_value(FIELD.to_string(), value, false, self.feature_types());
+            });
         Ok(())
     }
 
@@ -256,6 +259,32 @@ mod tests {
             .run_batch(std::slice::from_mut(&mut variant))
             .unwrap();
         variant.plugin_data.get(FIELD).cloned()
+    }
+
+    /// A batch run side by side on a pool gives each variant the allele a
+    /// batch of that variant alone gives it.
+    #[test]
+    fn a_batch_side_by_side_writes_each_variant_as_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = plugin(&write_fasta(dir.path()));
+        let one = |i: usize| {
+            let position = 1 + (i % 10) as u64;
+            variant("21", position, position, b"A", b"G")
+        };
+        let mut variants: Vec<InputVariant> = (0..300).map(one).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| plugin.run_batch(&mut variants)).unwrap();
+        for (i, written) in variants.iter().enumerate() {
+            assert_eq!(
+                written.plugin_data.get(FIELD).cloned(),
+                aa(&plugin, one(i)),
+                "variant {i}"
+            );
+        }
+        assert_eq!(variants[0].plugin_data[FIELD], "A");
     }
 
     #[test]

@@ -56,6 +56,7 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 use noodles::bgzf;
+use rayon::prelude::*;
 use vep_core::assembly::Assembly;
 use vep_core::consequence::TranscriptConsequence;
 use vep_core::variant::InputVariant;
@@ -590,19 +591,23 @@ impl BuiltinPlugin for SpliceAiPlugin {
         data: PrefetchData,
     ) -> Result<(), PluginError> {
         let batches: Vec<BatchQueryResult> = data.downcast()?;
-        for variant in variants
-            .iter_mut()
+        // A variant reads the batch's records alone, so the variants run side
+        // by side on the run's pool.
+        variants
+            .par_iter_mut()
             .filter(|variant| self.annotates_variant(variant))
-        {
-            let (start, end) = Self::query_bounds(variant);
-            let records: Vec<&TabixRecord> = batches
-                .iter()
-                .flat_map(|batch| batch.lookup(table_contig(variant, self.assembly), start, end))
-                .collect();
-            if !records.is_empty() {
-                self.annotate_variant(variant, &records);
-            }
-        }
+            .for_each(|variant| {
+                let (start, end) = Self::query_bounds(variant);
+                let records: Vec<&TabixRecord> = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch.lookup(table_contig(variant, self.assembly), start, end)
+                    })
+                    .collect();
+                if !records.is_empty() {
+                    self.annotate_variant(variant, &records);
+                }
+            });
         Ok(())
     }
 
@@ -746,6 +751,42 @@ mod tests {
     /// The default and tab formats print one field, the record's value after
     /// its allele, under the one header of `SpliceAI.pm:219` with the file's
     /// version (`:193-206`); the key=value grammar is `params_to_hash` alone.
+    /// A batch annotated side by side on a pool writes each variant's rows as
+    /// a batch of that variant alone writes them.
+    #[test]
+    fn a_batch_side_by_side_writes_each_variant_as_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = snv_file(dir.path());
+        let plugin = loaded(OutputFormat::Vep, &[format!("snv={}", path.display())]);
+        let shapes = [
+            (100, "A", "G", "SOD1"),
+            (100, "A", "T", "SOD1"),
+            (200, "C", "T", "GENE2"),
+            (300, "A", "G", "SOD1"),
+        ];
+        let one = |i: usize| {
+            let (pos, reference, alt, symbol) = shapes[i % shapes.len()];
+            snv(pos, reference.as_bytes(), alt.as_bytes(), &[Some(symbol)])
+        };
+        let mut variants: Vec<InputVariant> = (0..300).map(one).collect();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| plugin.run_batch(&mut variants))
+            .unwrap();
+        for (i, written) in variants.iter().enumerate() {
+            let mut alone = vec![one(i)];
+            plugin.run_batch(&mut alone).unwrap();
+            assert_eq!(
+                fields_of(written, 0),
+                fields_of(&alone[0], 0),
+                "variant {i}"
+            );
+        }
+        assert!(!fields_of(&variants[0], 0).is_empty());
+    }
+
     #[test]
     fn default_output_is_one_pipe_joined_field() {
         let dir = tempfile::tempdir().unwrap();

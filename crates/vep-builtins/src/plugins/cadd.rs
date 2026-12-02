@@ -22,6 +22,7 @@
 use std::borrow::Cow;
 
 use indexmap::IndexMap;
+use rayon::prelude::*;
 use tracing::{debug, warn};
 
 use crate::annotation_store::{check_table_or_store, open_best_store_with, AnnotationStore};
@@ -729,10 +730,11 @@ impl BuiltinPlugin for CaddPlugin {
     ) -> Result<(), PluginError> {
         let batch_results: Vec<BatchQueryResult> = data.downcast()?;
 
-        let mut failure = None;
-        for variant in variants.iter_mut() {
+        // A variant reads the batch's records alone, so the variants run side
+        // by side; its warning and the first failure keep their input order.
+        map_in_order(variants.par_iter_mut(), |variant| {
             let Some(side) = self.variant_side(variant) else {
-                continue;
+                return Ok(());
             };
             let (start, end) = side.region(variant);
             let records: Vec<Vec<&TabixRecord>> = batch_results
@@ -748,7 +750,7 @@ impl BuiltinPlugin for CaddPlugin {
                     "{}",
                     record_cap_warning(&variant.original_chr, side.position, variant.end, answered)
                 );
-                continue;
+                return Ok(());
             }
             // The first row of the first file that matches writes the fields its
             // file carries (CADD.pm:237-253, 270-275): every column of the
@@ -776,16 +778,13 @@ impl BuiltinPlugin for CaddPlugin {
                     }
                 }
                 Ok(None) => {}
-                Err(error) => {
-                    failure.get_or_insert(error);
-                }
+                Err(error) => return Err(error),
             }
-        }
-
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+            Ok(())
+        })
+        .into_iter()
+        .find(Result::is_err)
+        .unwrap_or(Ok(()))
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
@@ -1221,6 +1220,40 @@ mod tests {
         // The A>G allele at 5030000 must match, not the A>C on the preceding
         // line, which also exercises the multi-record read path.
         assert_eq!(scores(&variants[0]), (Some("6.543"), Some("0.456789")));
+    }
+
+    /// A batch annotated side by side on a pool gives each variant the scores
+    /// a batch of that variant alone gives it.
+    #[test]
+    fn a_batch_side_by_side_scores_each_variant_as_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let g38 = cadd_fixture(dir.path(), "pool_cadd_grch38.tsv.gz", "GRCh38");
+        let mut plugin = CaddPlugin::new();
+        plugin.set_assembly(Some(Assembly::Grch38));
+        plugin.init(&[format!("snv={}", g38.display())]).unwrap();
+        let shapes: [(u64, &[u8], &[u8]); 4] = [
+            (5030000, b"A", b"C"),
+            (5030000, b"A", b"G"),
+            (5030001, b"C", b"A"),
+            (5030002, b"T", b"G"),
+        ];
+        let one = |i: usize| {
+            let (pos, reference, alt) = shapes[i % shapes.len()];
+            InputVariant::new("21".into(), pos, pos, reference.to_vec(), alt.to_vec())
+        };
+        let mut variants: Vec<InputVariant> = (0..300).map(one).collect();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| plugin.run_batch(&mut variants))
+            .unwrap();
+        for (i, written) in variants.iter().enumerate() {
+            let mut alone = vec![one(i)];
+            plugin.run_batch(&mut alone).unwrap();
+            assert_eq!(scores(written), scores(&alone[0]), "variant {i}");
+        }
+        assert_eq!(scores(&variants[1]), (Some("6.543"), Some("0.456789")));
     }
 
     /// Ensembl VEP reads the rows from two bases before the record's start

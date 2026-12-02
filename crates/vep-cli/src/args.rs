@@ -470,9 +470,12 @@ pub struct Args {
     )]
     pub is_multispecies: Option<String>,
 
-    /// Number of variants to process per batch
-    #[arg(help_heading = "Runtime", long = "buffer_size", default_value_t = 5000)]
-    pub buffer_size: usize,
+    /// Number of variants to process per batch. Without the flag a batch holds
+    /// 500 variants per annotation thread, at least 5000 and at most 50000, and
+    /// fewer where 1/8 of the memory available to the run could not hold them;
+    /// the output is the same at every size
+    #[arg(help_heading = "Runtime", long = "buffer_size")]
+    pub buffer_size: Option<usize>,
 
     /// A record whose end minus start exceeds this many bases is oversize, a sequence
     /// record included; -1 lifts the limit, as in Ensembl VEP 116. With a FASTA, a
@@ -1571,7 +1574,7 @@ mod tests {
         assert_eq!(args.output_format, "vep");
         assert_eq!(args.format, "guess");
         assert_eq!(args.species, "homo_sapiens");
-        assert_eq!(args.buffer_size, 5000);
+        assert_eq!(args.buffer_size, None);
         assert_eq!(args.fork, 0);
         assert!(args.cache.is_none());
         assert!(!args.offline);
@@ -1855,7 +1858,7 @@ mod tests {
         assert_eq!(args.dir_cache.as_deref(), Some("/cache"));
         assert_eq!(args.dir_plugins.as_deref(), Some("/plugins"));
         assert_eq!(args.cache_version, Some(115));
-        assert_eq!(args.buffer_size, 1000);
+        assert_eq!(args.buffer_size, Some(1000));
         assert_eq!(args.output_format, "json");
         assert!(args.force_overwrite);
         assert!(args.no_headers);

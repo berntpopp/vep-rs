@@ -518,7 +518,7 @@ are serialised once per row before the row's plugins run. Ensembl VEP's
 
 Tabix-based plugins use the `TabixAnnotator` engine (or the `BinaryAnnotator`
 when the data file's `.vpd` store is accepted). The engine batches I/O across
-the entire variant buffer (`--buffer_size`, default 5000):
+the entire variant buffer (`--buffer_size`):
 
 1. Collect query regions from all variants in the batch
 2. Group the regions by chromosome and sort each chromosome's regions by position

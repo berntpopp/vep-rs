@@ -960,7 +960,11 @@ pub struct Config {
     pub species: String,
     pub assembly: Option<String>,
 
+    /// The `--buffer_size` value, 5000 where the flag is absent.
     pub buffer_size: usize,
+    /// Whether `--buffer_size` was given; without it [`Config::batch_size`]
+    /// sizes a batch from the annotation threads and the available memory.
+    pub(crate) buffer_size_given: bool,
     /// The `--max_sv_size` limit; `None` is the flag's `-1`, no limit. Ensembl VEP
     /// 116 drops a record whose span, end minus start, is wider before annotation
     /// and writes nothing for it in any format (`Parser.pm` `validate_vf`), a
@@ -1587,7 +1591,8 @@ impl Config {
             shift_length: args.shift_length,
             species: args.species,
             assembly: state.scalar("assembly").map(str::to_string),
-            buffer_size: args.buffer_size,
+            buffer_size: args.buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE),
+            buffer_size_given: args.buffer_size.is_some(),
             max_sv_size: u64::try_from(args.max_sv_size).ok(),
             fork: Fork::from_raw(args.fork),
             // clap validated the text with `decompression_threads_text`.
@@ -1779,7 +1784,8 @@ impl Default for Config {
             shift_length: false,
             species: "homo_sapiens".to_string(),
             assembly: None,
-            buffer_size: 5000,
+            buffer_size: DEFAULT_BUFFER_SIZE,
+            buffer_size_given: false,
             max_sv_size: Some(vep_core::sv_record::DEFAULT_MAX_SV_SIZE),
             fork: Fork::Auto,
             decompression_threads: DECOMPRESSION_THREADS_DEFAULT,
@@ -2427,6 +2433,76 @@ impl FromStr for WriterStrategy {
     }
 }
 
+/// Ensembl VEP's `--buffer_size` default (`Config.pm` line 300), and the
+/// smallest batch [`Config::batch_size`] chooses.
+pub(crate) const DEFAULT_BUFFER_SIZE: usize = 5000;
+/// The variants a batch holds per annotation thread when `--buffer_size` is
+/// absent: a larger batch leaves the pool's workers less idle at its end.
+const BATCH_VARIANTS_PER_THREAD: usize = 500;
+/// The largest batch [`Config::batch_size`] chooses.
+const MAX_AUTO_BATCH: usize = 50_000;
+/// The memory one variant of a batch can hold through the pipeline, measured on
+/// genome-wide ClinVar with 30 plugins; a whole genome holds about a tenth of it.
+const BATCH_BYTES_PER_VARIANT: u64 = 400_000;
+
+impl Config {
+    /// The records a batch holds on `threads` annotation threads: `--buffer_size`
+    /// where given, otherwise [`batch_size_for`] on the memory this run may use.
+    pub(crate) fn batch_size(&self, threads: usize) -> usize {
+        if self.buffer_size_given {
+            self.buffer_size
+        } else {
+            batch_size_for(threads, available_memory_bytes())
+        }
+    }
+}
+
+/// The batch size without `--buffer_size`: [`BATCH_VARIANTS_PER_THREAD`] per
+/// thread between [`DEFAULT_BUFFER_SIZE`] and [`MAX_AUTO_BATCH`], lowered so a
+/// batch of [`BATCH_BYTES_PER_VARIANT`] variants fits in an eighth of
+/// `available` bytes; [`DEFAULT_BUFFER_SIZE`] where the memory is unknown.
+pub(crate) fn batch_size_for(threads: usize, available: Option<u64>) -> usize {
+    let Some(available) = available else {
+        return DEFAULT_BUFFER_SIZE;
+    };
+    let fits = usize::try_from(available / 8 / BATCH_BYTES_PER_VARIANT).unwrap_or(usize::MAX);
+    threads
+        .saturating_mul(BATCH_VARIANTS_PER_THREAD)
+        .min(MAX_AUTO_BATCH)
+        .min(fits)
+        .max(DEFAULT_BUFFER_SIZE)
+}
+
+/// The memory this process may still use on Linux: `MemAvailable` of
+/// `/proc/meminfo`, lowered to the cgroup limit's headroom where one is set.
+/// `None` elsewhere, or where neither file reads.
+fn available_memory_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let mut available = kib.saturating_mul(1024);
+    let read =
+        |path: &str| -> Option<u64> { std::fs::read_to_string(path).ok()?.trim().parse().ok() };
+    // cgroup v2 names no limit with `max`, which does not parse; v1 writes a
+    // limit near `i64::MAX` instead, which the minimum leaves alone.
+    let limit = read("/sys/fs/cgroup/memory.max")
+        .zip(read("/sys/fs/cgroup/memory.current"))
+        .or_else(|| {
+            read("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                .zip(read("/sys/fs/cgroup/memory/memory.usage_in_bytes"))
+        });
+    if let Some((max, current)) = limit {
+        available = available.min(max.saturating_sub(current));
+    }
+    Some(available)
+}
+
 /// Resolve the `--pipeline_depth` value: `0` is `crate::pipeline::PIPELINE_DEPTH`.
 /// The flag's parser bounds the value, so it fits a `usize` on every target.
 pub(crate) fn resolve_pipeline_depth(raw: u64) -> usize {
@@ -3020,6 +3096,34 @@ mod tests {
 
     /// `0` on each numeric runtime knob is the built-in value; any other value
     /// passes through.
+    /// Without `--buffer_size` a batch holds 500 variants per thread between
+    /// 5000 and 50000, as many as an eighth of the available memory holds at
+    /// 400 kB a variant, and 5000 where the memory is unknown; a given value,
+    /// zero included, is kept.
+    #[test]
+    fn a_batch_is_sized_from_the_threads_and_the_memory_without_buffer_size() {
+        let plenty = Some(512 * 1024 * 1024 * 1024);
+        assert_eq!(batch_size_for(1, plenty), 5000);
+        assert_eq!(batch_size_for(16, plenty), 8000);
+        assert_eq!(batch_size_for(48, plenty), 24_000);
+        assert_eq!(batch_size_for(192, plenty), 50_000);
+        // 16 GB hold 2 GB of batch: 5000 variants at 400 kB.
+        assert_eq!(batch_size_for(48, Some(16_000_000_000)), 5000);
+        // 64 GB hold 8 GB of batch: 20000 variants.
+        assert_eq!(batch_size_for(48, Some(64_000_000_000)), 20_000);
+        assert_eq!(batch_size_for(48, None), 5000);
+        assert_eq!(batch_size_for(0, plenty), 5000);
+
+        let mut config = Config::default();
+        assert!(!config.buffer_size_given);
+        assert_eq!(config.buffer_size, 5000);
+        config.buffer_size_given = true;
+        for given in [0, 7, 5000, 200_000] {
+            config.buffer_size = given;
+            assert_eq!(config.batch_size(48), given);
+        }
+    }
+
     #[test]
     fn zero_resolves_to_the_built_in_runtime_values() {
         assert_eq!(resolve_pipeline_depth(0), crate::pipeline::PIPELINE_DEPTH);

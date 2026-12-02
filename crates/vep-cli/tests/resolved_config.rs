@@ -205,7 +205,11 @@ fn resolved_config_prints_the_defaults_and_an_indexed_input_shape() {
     );
     let value = |name: &str| lines.iter().find(|(n, _)| *n == name).unwrap().1;
     assert_eq!(value("fork"), fork);
-    assert_eq!(value("buffer_size"), "5000");
+    // Without --buffer_size a batch is 500 variants per annotation thread,
+    // 5000 to 50000, and lower where the host's memory could not hold it.
+    let batch: usize = value("buffer_size").parse().unwrap();
+    let by_threads = (fork.parse::<usize>().unwrap() * 500).clamp(5000, 50_000);
+    assert!((5000..=by_threads).contains(&batch), "buffer_size {batch}");
     assert_eq!(value("decompression_threads"), threads);
     assert_eq!(
         value("compression_threads"),

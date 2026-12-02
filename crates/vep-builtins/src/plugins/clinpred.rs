@@ -42,6 +42,7 @@
 use std::path::Path;
 
 use indexmap::IndexMap;
+use rayon::prelude::*;
 use tracing::debug;
 
 use crate::annotation_store::{open_best_store_with, AnnotationStore};
@@ -241,9 +242,14 @@ impl BuiltinPlugin for ClinPredPlugin {
         if batch.is_empty() {
             return Ok(());
         }
-        for variant in variants.iter_mut().filter(|v| self.annotates_variant(v)) {
+        // A variant reads the batch's records alone, so the variants run side
+        // by side on the run's pool.
+        variants.par_iter_mut().for_each(|variant| {
+            if !self.annotates_variant(variant) {
+                return;
+            }
             let Some(alt) = Self::scorable_alt(variant) else {
-                continue;
+                return;
             };
             let position = variant.start;
             let Some(cell) = Self::matching_score(
@@ -251,7 +257,7 @@ impl BuiltinPlugin for ClinPredPlugin {
                 position,
                 alt,
             ) else {
-                continue;
+                return;
             };
             // A matched row lacking its score cell scores as Ensembl VEP's
             // undefined value, an unmarked empty value here; a present empty
@@ -269,7 +275,7 @@ impl BuiltinPlugin for ClinPredPlugin {
                     }
                 }
             }
-        }
+        });
         Ok(())
     }
 
@@ -573,6 +579,46 @@ mod tests {
         );
         assert_eq!(scores(&plugin, snv(5030000, b"A", b"A", &gate)), [None]);
         assert_eq!(scores(&plugin, snv(5030001, b"A", b"G", &gate)), [None]);
+    }
+
+    /// A batch scored side by side on a pool gives each variant the score a
+    /// batch of that variant alone gives it.
+    #[test]
+    fn a_batch_side_by_side_scores_each_variant_as_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "pool_synthetic.tsv.gz",
+            "#Chromosome\tPosition\tReference\tAlternate\tScore",
+            &[
+                "21\t5030000\tA\tC\t0.111111",
+                "21\t5030000\tA\tG\t0.222222",
+                "21\t5030000\tA\tT\t0.333333",
+            ],
+        );
+        let plugin = loaded(&[format!("file={path}")]);
+        let gate = [Consequence::MissenseVariant];
+        let alts: [&[u8]; 4] = [b"C", b"G", b"T", b"A"];
+        let one = |i: usize| snv(5030000, b"A", alts[i % 4], &gate);
+        let mut variants: Vec<InputVariant> = (0..300).map(one).collect();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| plugin.run_batch(&mut variants))
+            .unwrap();
+        for (i, written) in variants.iter().enumerate() {
+            let got: Vec<Option<String>> = written
+                .transcript_consequences
+                .iter()
+                .map(|tc| tc.plugin_data.get(FIELD).cloned())
+                .collect();
+            assert_eq!(got, scores(&plugin, one(i)), "variant {i}");
+        }
+        assert_eq!(
+            variants[2].transcript_consequences[0].plugin_data[FIELD],
+            "0.333333"
+        );
     }
 
     /// The commented first line of the prepared file (`ClinPred.pm:41`) is a

@@ -1809,7 +1809,11 @@ fn push_opt(out: &mut Vec<u8>, value: Option<&str>) {
 }
 
 /// Appends `values` joined by `sep`.
-fn push_joined<'a>(out: &mut Vec<u8>, values: impl IntoIterator<Item = &'a str>, sep: &str) {
+pub(crate) fn push_joined<'a>(
+    out: &mut Vec<u8>,
+    values: impl IntoIterator<Item = &'a str>,
+    sep: &str,
+) {
     for (i, v) in values.into_iter().enumerate() {
         if i > 0 {
             out.extend_from_slice(sep.as_bytes());
@@ -2004,6 +2008,47 @@ fn write_row_field_value(
         }
         return;
     }
+    write_row_field_value_without_plugin(out, field, variant, tc, options, list_sep, pushes)
+}
+
+/// [`write_field_value`] on a row whose `plugin_value` under `field` the
+/// caller read as absent ([`PluginColumns::fill`]), so the plugin maps are not
+/// asked again.
+pub(crate) fn write_field_value_without_plugin(
+    out: &mut Vec<u8>,
+    field: &str,
+    variant: &InputVariant,
+    tc: Option<&TranscriptConsequence>,
+    options: &FieldOptions,
+    list_sep: &str,
+) {
+    // A summary row carries no plugin value, which `plugin_value` answers
+    // without a lookup.
+    if tc.is_none() && variant.summary_terms.is_some() {
+        return write_field_value(out, field, variant, tc, options, list_sep);
+    }
+    write_row_field_value_without_plugin(
+        out,
+        field,
+        variant,
+        tc,
+        options,
+        list_sep,
+        CustomPushes::Listed,
+    )
+}
+
+/// `write_row_field_value` past the plugin's value: the row's own value and
+/// the `--custom` sources' values under `field`.
+fn write_row_field_value_without_plugin(
+    out: &mut Vec<u8>,
+    field: &str,
+    variant: &InputVariant,
+    tc: Option<&TranscriptConsequence>,
+    options: &FieldOptions,
+    list_sep: &str,
+    pushes: CustomPushes,
+) {
     if custom_key_spells_a_default_column(field, options) {
         write_column_beside_a_custom_key(out, field, variant, tc, options, list_sep, pushes);
         return;
@@ -3566,7 +3611,7 @@ pub fn plugin_names_a_fixed_column(
     variant: &InputVariant,
     tc: Option<&TranscriptConsequence>,
 ) -> bool {
-    let names_one = |data: &IndexMap<String, String>| {
+    let names_one = |data: &vep_core::variant::PluginData| {
         !data.is_empty() && DEFAULT_OUTPUT_COLS.iter().any(|c| data.contains_key(*c))
     };
     names_one(&variant.plugin_data) || tc.is_some_and(|x| names_one(&x.plugin_data))
@@ -3605,16 +3650,95 @@ fn variant_plugin_value_prints_on(
     kind: RowKind,
     options: &FieldOptions,
 ) -> bool {
-    let plugin_runs_on_kind = options
-        .plugin_row_kinds
-        .get(field)
-        .is_none_or(|kinds| kinds.contains(&kind));
-    plugin_runs_on_kind
+    let kinds = options.plugin_row_kinds.get(field).map(Vec::as_slice);
+    variant_plugin_value_prints_on_kinds(field, variant, kind, kinds)
+}
+
+/// `variant_plugin_value_prints_on` given `kinds`, the entry of
+/// [`FieldOptions::plugin_row_kinds`] for `field`.
+fn variant_plugin_value_prints_on_kinds(
+    field: &str,
+    variant: &InputVariant,
+    kind: RowKind,
+    kinds: Option<&[RowKind]>,
+) -> bool {
+    kinds.is_none_or(|kinds| kinds.contains(&kind))
         && (kind == RowKind::Intergenic
             || !variant
                 .intergenic_row_plugin_keys
                 .iter()
                 .any(|key| key == field))
+}
+
+/// The columns of a writer by name, built once, so a row's plugin values are
+/// read by walking the row's and the variant's plugin maps once
+/// ([`PluginColumns::fill`]) rather than by asking both maps for every column.
+pub(crate) struct PluginColumns {
+    /// Each distinct column name; its index is the name's slot.
+    names: indexmap::IndexSet<String, rustc_hash::FxBuildHasher>,
+    /// Per column, the slot of its name: a name listed twice has one slot.
+    slots: Vec<usize>,
+    /// Per slot, the name's entry of [`FieldOptions::plugin_row_kinds`].
+    kinds: Vec<Option<Vec<RowKind>>>,
+}
+
+impl PluginColumns {
+    pub(crate) fn new(columns: &[String], options: &FieldOptions) -> Self {
+        let mut names = indexmap::IndexSet::default();
+        let slots = columns
+            .iter()
+            .map(|column| names.insert_full(column.clone()).0)
+            .collect();
+        let kinds = names
+            .iter()
+            .map(|name| options.plugin_row_kinds.get(name).cloned())
+            .collect();
+        Self {
+            names,
+            slots,
+            kinds,
+        }
+    }
+
+    /// Fills `values` with `plugin_value` of every column name on the row, for
+    /// [`Self::value`] to read: the variant's values that print on the row's
+    /// kind, then the row's own over them. A row without a plugin value
+    /// leaves `values` empty.
+    pub(crate) fn fill<'a>(
+        &self,
+        values: &mut Vec<Option<&'a str>>,
+        variant: &'a InputVariant,
+        tc: Option<&'a TranscriptConsequence>,
+    ) {
+        values.clear();
+        if variant.plugin_data.is_empty() && tc.is_none_or(|row| row.plugin_data.is_empty()) {
+            return;
+        }
+        values.resize(self.names.len(), None);
+        let summary_row = tc.is_none() && variant.summary_terms.is_some();
+        if !summary_row {
+            let kind = RowKind::of_row(tc.map(|x| x.feature_type));
+            for (key, value) in &variant.plugin_data {
+                if let Some(slot) = self.names.get_index_of(key.as_str()) {
+                    let kinds = self.kinds[slot].as_deref();
+                    if variant_plugin_value_prints_on_kinds(key, variant, kind, kinds) {
+                        values[slot] = Some(value.as_str());
+                    }
+                }
+            }
+        }
+        for (key, value) in tc.iter().flat_map(|row| &row.plugin_data) {
+            if let Some(slot) = self.names.get_index_of(key.as_str()) {
+                values[slot] = Some(value.as_str());
+            }
+        }
+    }
+
+    /// The plugin value of the column at `column` among the `values`
+    /// [`Self::fill`] left.
+    pub(crate) fn value<'a>(&self, values: &[Option<&'a str>], column: usize) -> Option<&'a str> {
+        values.get(self.slots[column]).copied().flatten()
+    }
 }
 
 /// A field a loaded plugin adds to the output: its name and the description the
@@ -6576,6 +6700,123 @@ mod tests {
             "row"
         );
         assert!(extra_keys(&variant, Some(&written), &options).contains(&"VPlugin"));
+    }
+
+    /// [`PluginColumns::fill`] leaves under every column what `plugin_value`
+    /// reads for it, and [`write_field_value_without_plugin`] writes a column
+    /// without one as [`write_field_value`] does: on a row of each kind, the
+    /// intergenic row and a `--summary` row, for a row's value over the
+    /// record's, a record's value off the kinds its plugin does not run on, a
+    /// key kept to the intergenic row, a key naming a fixed column, a key no
+    /// column names and a column listed twice.
+    #[test]
+    fn plugin_columns_read_what_plugin_value_reads() {
+        let options = FieldOptions {
+            symbol: true,
+            regulatory: true,
+            plugin_row_kinds: Arc::new(HashMap::from([(
+                "VPlugin".to_string(),
+                vec![RowKind::Transcript],
+            )])),
+            ..Default::default()
+        };
+        let columns: Vec<String> = [
+            "Allele",
+            "Gene",
+            "VPlugin",
+            "Consequence",
+            "WPlugin",
+            "UPlugin",
+            "RowOnly",
+            "Gene",
+            "SYMBOL",
+            "IMPACT",
+            "Absent",
+            "VPlugin",
+        ]
+        .map(String::from)
+        .to_vec();
+        let plugin_columns = PluginColumns::new(&columns, &options);
+
+        let mut variant =
+            InputVariant::new("21".into(), 1_005, 1_005, b"A".to_vec(), b"G".to_vec());
+        variant.variant_class = VariantClass::Snv;
+        for (key, value) in [
+            ("VPlugin", "v"),
+            ("WPlugin", ""),
+            ("UPlugin", "u"),
+            ("Unlisted", "x"),
+            ("IMPACT", "plugin impact"),
+        ] {
+            variant
+                .plugin_data
+                .insert(key.to_string(), value.to_string());
+        }
+        variant
+            .intergenic_row_plugin_keys
+            .push("UPlugin".to_string());
+        let row = |kind: FeatureType, values: &[(&str, &str)]| {
+            let mut consequence = TranscriptConsequence::default();
+            consequence.feature_id = Some(Arc::from("F1"));
+            consequence.feature_type = kind;
+            consequence.consequences = smallvec::smallvec![Consequence::RegulatoryRegionVariant];
+            for (key, value) in values {
+                consequence
+                    .plugin_data
+                    .insert(key.to_string(), value.to_string());
+            }
+            consequence
+        };
+        let rows = [
+            row(FeatureType::Transcript, &[]),
+            row(
+                FeatureType::Transcript,
+                &[("Gene", "plugin gene"), ("RowOnly", "r"), ("Unlisted", "y")],
+            ),
+            row(
+                FeatureType::RegulatoryFeature,
+                &[("VPlugin", "row"), ("WPlugin", "row w"), ("UPlugin", "")],
+            ),
+            row(FeatureType::MotifFeature, &[("IMPACT", "")]),
+        ];
+        let mut summary = variant.clone();
+        summary.summary_terms = Some(Default::default());
+        let mut bare = variant.clone();
+        bare.plugin_data.clear();
+
+        let mut values = Vec::new();
+        let mut checked = 0;
+        for record in [&variant, &summary, &bare] {
+            for tc in rows.iter().map(Some).chain([None]) {
+                plugin_columns.fill(&mut values, record, tc);
+                for (at, column) in columns.iter().enumerate() {
+                    let read = plugin_value(column, record, tc, &options);
+                    assert_eq!(
+                        plugin_columns.value(&values, at),
+                        read,
+                        "{column} on {tc:?}"
+                    );
+                    if read.is_none() {
+                        let mut written = Vec::new();
+                        write_field_value_without_plugin(
+                            &mut written,
+                            column,
+                            record,
+                            tc,
+                            &options,
+                            "&",
+                        );
+                        assert_eq!(
+                            written_text(written),
+                            field_value(column, record, tc, &options, "&"),
+                            "{column} on {tc:?}"
+                        );
+                    }
+                    checked += usize::from(read.is_some());
+                }
+            }
+        }
+        assert!(checked > 20, "{checked} plugin values read");
     }
 
     /// Under a key two plugins write, the one loaded later stands on a row

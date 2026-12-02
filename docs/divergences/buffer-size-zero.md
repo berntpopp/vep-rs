@@ -25,7 +25,7 @@
 
 ### 1.1 What a reader needs to know first
 
-Both engines read the input in portions and annotate one portion at a time. `--buffer_size` sets how many records a portion holds, 5000 unless the run says otherwise. A larger portion uses more memory and fewer reads of the cache. The setting is meant to change how a run uses its machine and never what the run writes.
+Both engines read the input in portions and annotate one portion at a time. `--buffer_size` sets how many records a portion holds. Without it Ensembl VEP's portion holds 5000, and vep-rs's 500 per annotation thread between 5000 and 50000. A larger portion uses more memory and fewer reads of the cache. The setting is meant to change how a run uses its machine and never what the run writes.
 
 ### 1.2 The record
 
