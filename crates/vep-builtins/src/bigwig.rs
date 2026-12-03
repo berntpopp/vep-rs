@@ -15,7 +15,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -26,60 +26,175 @@ use bigtools::{BigWigRead, BigWigReadOpenError};
 
 use crate::PluginError;
 
-/// Buffer size per reopened bigWig handle: absorbs small R-tree header/node
-/// reads in a single `pread` syscall without inflating process RSS.
-const BIGWIG_BUF_BYTES: usize = 64 << 10;
+/// Aligned page size (`16 KiB`) for the per-handle bigWig LRU cache: covers an
+/// `8 KiB` R-tree node without 64 KiB read amplification on scattered data
+/// blocks.
+const PAGE_SHIFT: u32 = 14;
+const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
 
-/// Buffered, independently seekable bigWig handle. On Unix, reopened handles
-/// share one `Arc<File>` via stateless `pread` (`FileExt::read_at`), avoiding
-/// per-thread `File::open` and `lseek` syscalls and keeping file descriptors
-/// constant across worker counts. Buffering is armed only after
-/// `BigWigRead::open` finishes so header parsing never prefetches data blocks
-/// ahead of time.
+/// Per-handle LRU page slots (`16 * 16 KiB = 256 KiB`): keeps all active
+/// R-tree levels pinned across alternating index and data-block seeks while
+/// also caching nearby compressed data blocks.
+const CACHE_SLOTS: usize = 16;
+
+/// Sentinel page index for an empty cache slot (`pos >> PAGE_SHIFT` can never
+/// equal `u64::MAX`).
+const EMPTY_PAGE: u64 = u64::MAX;
+
 #[cfg(unix)]
-pub(crate) struct BigWigHandle {
-    file: Arc<File>,
-    armed: Arc<AtomicBool>,
-    pos: u64,
-    buf: Box<[u8]>,
-    buf_start: u64,
-    buf_len: usize,
+type HandleFile = Arc<File>;
+#[cfg(not(unix))]
+type HandleFile = File;
+
+struct PageCache {
+    pages: [u64; CACHE_SLOTS],
+    lens: [usize; CACHE_SLOTS],
+    last_used: [u64; CACHE_SLOTS],
+    clock: u64,
+    data: Box<[u8]>,
 }
 
-#[cfg(unix)]
+impl PageCache {
+    fn new() -> Self {
+        Self {
+            pages: [EMPTY_PAGE; CACHE_SLOTS],
+            lens: [0; CACHE_SLOTS],
+            last_used: [0; CACHE_SLOTS],
+            clock: 0,
+            data: vec![0u8; CACHE_SLOTS * PAGE_SIZE].into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn find(&mut self, page_idx: u64) -> Option<usize> {
+        for (slot, &cached) in self.pages.iter().enumerate() {
+            if cached == page_idx {
+                self.clock = self.clock.wrapping_add(1);
+                self.last_used[slot] = self.clock;
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn victim(&self) -> usize {
+        let mut best_slot = 0;
+        let mut best_age = u64::MAX;
+        for slot in 0..CACHE_SLOTS {
+            if self.pages[slot] == EMPTY_PAGE {
+                return slot;
+            }
+            if self.last_used[slot] < best_age {
+                best_age = self.last_used[slot];
+                best_slot = slot;
+            }
+        }
+        best_slot
+    }
+
+    #[inline]
+    fn slot(&self, slot: usize) -> &[u8] {
+        let start = slot * PAGE_SIZE;
+        &self.data[start..start + PAGE_SIZE]
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, slot: usize) -> &mut [u8] {
+        let start = slot * PAGE_SIZE;
+        &mut self.data[start..start + PAGE_SIZE]
+    }
+}
+
+#[inline]
+fn read_file_at_once(file: &mut HandleFile, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        loop {
+            match file.read_at(buf, offset) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        loop {
+            match file.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+fn fill_page(file: &mut HandleFile, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = read_file_at_once(file, &mut buf[filled..], offset + filled as u64)?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+/// Independently seekable bigWig handle with a per-handle 16-slot LRU page
+/// cache. Each reopened worker opens its own `File` descriptor (falling back
+/// to the shared `Arc<File>` on Unix if the path was unlinked after open),
+/// avoiding kernel `struct file` readahead/refcount contention across threads.
+/// Caching is armed only after `BigWigRead::open` finishes so header parsing
+/// never prefetches data blocks ahead of time.
+pub(crate) struct BigWigHandle {
+    path: PathBuf,
+    file: HandleFile,
+    armed: Arc<AtomicBool>,
+    pos: u64,
+    cache: Option<Box<PageCache>>,
+}
+
 impl BigWigHandle {
     fn open(path: &Path) -> io::Result<(Self, Arc<AtomicBool>)> {
         let file = File::open(path)?;
+        #[cfg(unix)]
+        let file = Arc::new(file);
         let armed = Arc::new(AtomicBool::new(false));
         Ok((
             Self {
-                file: Arc::new(file),
+                path: path.to_owned(),
+                file,
                 armed: Arc::clone(&armed),
                 pos: 0,
-                buf: Box::new([]),
-                buf_start: 0,
-                buf_len: 0,
+                cache: None,
             },
             armed,
         ))
     }
 }
 
-#[cfg(unix)]
 impl Reopen for BigWigHandle {
     fn reopen(&self) -> io::Result<Self> {
+        #[cfg(unix)]
+        let file = File::open(&self.path)
+            .map(Arc::new)
+            .unwrap_or_else(|_| Arc::clone(&self.file));
+        #[cfg(not(unix))]
+        let file = File::open(&self.path)?;
         Ok(Self {
-            file: Arc::clone(&self.file),
+            path: self.path.clone(),
+            file,
             armed: Arc::clone(&self.armed),
             pos: 0,
-            buf: vec![0u8; BIGWIG_BUF_BYTES].into_boxed_slice(),
-            buf_start: 0,
-            buf_len: 0,
+            cache: None,
         })
     }
 }
 
-#[cfg(unix)]
 impl Seek for BigWigHandle {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let next = match pos {
@@ -100,140 +215,42 @@ impl Seek for BigWigHandle {
     }
 }
 
-#[cfg(unix)]
 impl Read for BigWigHandle {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        use std::os::unix::fs::FileExt;
         if dst.is_empty() {
             return Ok(0);
         }
-        if !self.armed.load(Ordering::Acquire) {
-            loop {
-                match self.file.read_at(dst, self.pos) {
-                    Ok(n) => {
-                        self.pos += n as u64;
-                        return Ok(n);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        if self.buf.is_empty() {
-            self.buf = vec![0u8; BIGWIG_BUF_BYTES].into_boxed_slice();
-        }
-        let buf_end = self.buf_start.saturating_add(self.buf_len as u64);
-        if self.pos >= self.buf_start && self.pos < buf_end {
-            let off = (self.pos - self.buf_start) as usize;
-            let n = (self.buf_len - off).min(dst.len());
-            dst[..n].copy_from_slice(&self.buf[off..off + n]);
-            self.pos += n as u64;
+        if !self.armed.load(Ordering::Acquire) || dst.len() >= PAGE_SIZE {
+            let n = read_file_at_once(&mut self.file, dst, self.pos)?;
+            self.pos = self.pos.saturating_add(n as u64);
             return Ok(n);
         }
-        if dst.len() >= self.buf.len() {
-            loop {
-                match self.file.read_at(dst, self.pos) {
-                    Ok(n) => {
-                        self.pos += n as u64;
-                        return Ok(n);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        let n = loop {
-            match self.file.read_at(&mut self.buf, self.pos) {
-                Ok(n) => break n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        };
-        self.buf_start = self.pos;
-        self.buf_len = n;
-        let copied = n.min(dst.len());
-        dst[..copied].copy_from_slice(&self.buf[..copied]);
-        self.pos += copied as u64;
-        Ok(copied)
-    }
-}
-
-#[cfg(not(unix))]
-enum NonUnixReader {
-    Unbuffered(File),
-    Buffered(io::BufReader<File>),
-}
-
-#[cfg(not(unix))]
-pub(crate) struct BigWigHandle {
-    path: std::path::PathBuf,
-    armed: Arc<AtomicBool>,
-    reader: Option<NonUnixReader>,
-}
-
-#[cfg(not(unix))]
-impl BigWigHandle {
-    fn open(path: &Path) -> io::Result<(Self, Arc<AtomicBool>)> {
-        let file = File::open(path)?;
-        let armed = Arc::new(AtomicBool::new(false));
-        Ok((
-            Self {
-                path: path.to_owned(),
-                armed: Arc::clone(&armed),
-                reader: Some(NonUnixReader::Unbuffered(file)),
-            },
-            armed,
-        ))
-    }
-
-    fn maybe_arm(&mut self) {
-        if self.armed.load(Ordering::Acquire) {
-            if let Some(NonUnixReader::Unbuffered(file)) = self.reader.take() {
-                self.reader = Some(NonUnixReader::Buffered(io::BufReader::with_capacity(
-                    BIGWIG_BUF_BYTES,
-                    file,
-                )));
-            }
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl Reopen for BigWigHandle {
-    fn reopen(&self) -> io::Result<Self> {
-        let file = File::open(&self.path)?;
-        let reader = if self.armed.load(Ordering::Acquire) {
-            NonUnixReader::Buffered(io::BufReader::with_capacity(BIGWIG_BUF_BYTES, file))
+        let page_idx = self.pos >> PAGE_SHIFT;
+        let off = (self.pos as usize) & (PAGE_SIZE - 1);
+        let cache = self.cache.get_or_insert_with(|| Box::new(PageCache::new()));
+        let slot = if let Some(slot) = cache.find(page_idx) {
+            slot
         } else {
-            NonUnixReader::Unbuffered(file)
+            let slot = cache.victim();
+            // Invalidate before reading so a partial I/O failure never leaves
+            // overwritten bytes tagged with the evicted page index.
+            cache.pages[slot] = EMPTY_PAGE;
+            cache.lens[slot] = 0;
+            let filled = fill_page(&mut self.file, cache.slot_mut(slot), page_idx << PAGE_SHIFT)?;
+            cache.pages[slot] = page_idx;
+            cache.lens[slot] = filled;
+            cache.clock = cache.clock.wrapping_add(1);
+            cache.last_used[slot] = cache.clock;
+            slot
         };
-        Ok(Self {
-            path: self.path.clone(),
-            armed: Arc::clone(&self.armed),
-            reader: Some(reader),
-        })
-    }
-}
-
-#[cfg(not(unix))]
-impl Seek for BigWigHandle {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.maybe_arm();
-        match self.reader.as_mut().expect("reader present") {
-            NonUnixReader::Unbuffered(f) => f.seek(pos),
-            NonUnixReader::Buffered(r) => r.seek(pos),
+        let len = cache.lens[slot];
+        if off >= len {
+            return Ok(0);
         }
-    }
-}
-
-#[cfg(not(unix))]
-impl Read for BigWigHandle {
-    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        self.maybe_arm();
-        match self.reader.as_mut().expect("reader present") {
-            NonUnixReader::Unbuffered(f) => f.read(dst),
-            NonUnixReader::Buffered(r) => r.read(dst),
-        }
+        let n = (len - off).min(dst.len());
+        dst[..n].copy_from_slice(&cache.slot(slot)[off..off + n]);
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
     }
 }
 
@@ -507,5 +524,69 @@ mod tests {
         for got in results {
             assert_eq!(got, expected);
         }
+    }
+
+    #[test]
+    fn bigwig_handle_page_cache_handles_arming_eviction_boundaries_and_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pages.bin");
+        // Span more than CACHE_SLOTS aligned pages plus a partial final page.
+        let total = (CACHE_SLOTS + 4) * PAGE_SIZE + 137;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let (mut handle, armed) = BigWigHandle::open(&path).unwrap();
+        // Before arming, reads bypass the page cache.
+        let mut head = [0u8; 32];
+        handle.read_exact(&mut head).unwrap();
+        assert_eq!(&head, &payload[..32]);
+        assert!(handle.cache.is_none());
+
+        // Arm caching and exercise boundary straddling, LRU eviction, large
+        // uncached reads, SeekFrom::End, and past-EOF reads.
+        armed.store(true, Ordering::Release);
+        for page in 0..(CACHE_SLOTS + 4) {
+            let at = (page * PAGE_SIZE + PAGE_SIZE - 11) as u64;
+            handle.seek(SeekFrom::Start(at)).unwrap();
+            let mut cross = [0u8; 29];
+            handle.read_exact(&mut cross).unwrap();
+            assert_eq!(&cross, &payload[at as usize..at as usize + 29]);
+        }
+        // Re-read page 0 after eviction.
+        handle.seek(SeekFrom::Start(17)).unwrap();
+        let mut back = [0u8; 64];
+        handle.read_exact(&mut back).unwrap();
+        assert_eq!(&back, &payload[17..81]);
+
+        // Large read (>= PAGE_SIZE) bypasses the cache.
+        handle.seek(SeekFrom::Start(500)).unwrap();
+        let mut big = vec![0u8; PAGE_SIZE + 100];
+        handle.read_exact(&mut big).unwrap();
+        assert_eq!(&big, &payload[500..500 + PAGE_SIZE + 100]);
+
+        // Tail read and EOF.
+        handle.seek(SeekFrom::End(-16)).unwrap();
+        let mut tail = [0u8; 16];
+        handle.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail, &payload[total - 16..]);
+        assert_eq!(handle.read(&mut tail).unwrap(), 0);
+        handle.seek(SeekFrom::Start(total as u64 + 500)).unwrap();
+        assert_eq!(handle.read(&mut tail).unwrap(), 0);
+
+        // Reopen works even after the path is unlinked on Unix.
+        let mut reopened = handle.reopen().unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            let mut after_unlink = handle.reopen().unwrap();
+            after_unlink.seek(SeekFrom::Start(4096)).unwrap();
+            let mut slice = [0u8; 32];
+            after_unlink.read_exact(&mut slice).unwrap();
+            assert_eq!(&slice, &payload[4096..4128]);
+        }
+        reopened.seek(SeekFrom::Start(123)).unwrap();
+        let mut slice = [0u8; 32];
+        reopened.read_exact(&mut slice).unwrap();
+        assert_eq!(&slice, &payload[123..155]);
     }
 }
