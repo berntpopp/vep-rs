@@ -29,11 +29,15 @@
 //! cannot be read whole is read over each batch's variant spans instead, so a
 //! line that fails to read fails only the variants whose span reaches it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use bstr::ByteSlice;
 use indexmap::IndexMap;
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use tracing::debug;
 
 use crate::annotation_store::AnnotationStore;
@@ -115,70 +119,141 @@ pub enum MatchBy {
 }
 
 /// One row of the constraint table as the plugin reads it: where its span
-/// ends and the three cells it is matched and valued by.
+/// ends and its LOEUF cell (the match key is stored once in [`Contig::by_id`]).
 struct GeneRow {
     end: u64,
-    transcript: Option<Box<str>>,
-    gene_id: Option<Box<str>>,
     loeuf: Option<Box<str>>,
+    /// Pre-parsed numeric value of `loeuf` for `match_by=gene`, avoiding
+    /// millions of repeated `str::parse::<f64>()` calls on static table rows.
+    loeuf_num: Option<f64>,
     /// Whether the LOEUF cell lies before the trailing empty cells
     /// `split /\t/` drops (`LOEUF.pm:215`).
     loeuf_split: bool,
 }
 
 /// One chromosome of the table: its rows in ascending filed-at key order,
-/// each key's in file order, and the longest span among them.
+/// each key's in file order, plus an O(1) index by the active `match_by` ID.
 struct Contig {
     keys: Vec<u64>,
     rows: Vec<GeneRow>,
-    longest_span: u64,
+    by_id: FxHashMap<Box<str>, SmallVec<[usize; 4]>>,
 }
 
 impl Contig {
-    fn of((keys, records): (Vec<u64>, Vec<TabixRecord>), layout: Layout) -> Self {
-        let mut longest_span = 0;
-        let rows = records
-            .iter()
-            .map(|record| {
-                longest_span = longest_span.max(record.end.saturating_sub(record.start));
-                let text = |index| cell(record, index).map(Box::from);
-                GeneRow {
-                    end: record.end,
-                    transcript: text(layout.transcript),
-                    gene_id: text(layout.gene_id),
-                    loeuf: text(layout.loeuf),
-                    loeuf_split: layout.loeuf < split_field_count(&record.columns),
-                }
-            })
-            .collect();
-        Self {
-            keys,
-            rows,
-            longest_span,
+    fn from_indexed_rows(keys: Vec<u64>, indexed: Vec<(Option<Box<str>>, GeneRow)>) -> Self {
+        let mut by_id: FxHashMap<Box<str>, SmallVec<[usize; 4]>> = FxHashMap::default();
+        let mut rows = Vec::with_capacity(indexed.len());
+        for (idx, (id, row)) in indexed.into_iter().enumerate() {
+            if let Some(id) = id {
+                by_id.entry(id).or_default().push(idx);
+            }
+            rows.push(row);
         }
+        Self { keys, rows, by_id }
     }
 
-    /// The rows whose span overlaps `start..=end`, in the order
-    /// `BatchQueryResult::lookup` gives the records of a region query.
-    fn overlapping(&self, start: u64, end: u64) -> Vec<&GeneRow> {
-        let (start, end) = normalize_range_bounds(start, end);
-        let reach = start.saturating_sub(self.longest_span);
-        let lo = self.keys.partition_point(|&k| k < reach);
-        let hi = lo + self.keys[lo..].partition_point(|&k| k <= end);
-        self.rows[lo..hi]
+    fn of(
+        (keys, records): (Vec<u64>, Vec<TabixRecord>),
+        layout: Layout,
+        match_by: MatchBy,
+    ) -> Self {
+        let id_col = match match_by {
+            MatchBy::Gene => layout.gene_id,
+            MatchBy::Transcript => layout.transcript,
+        };
+        let indexed = records
             .iter()
-            .filter(|row| row.end >= start)
-            .collect()
+            .map(|record| {
+                let id = cell(record, id_col).map(Box::from);
+                let loeuf: Option<Box<str>> = cell(record, layout.loeuf).map(Box::from);
+                let loeuf_num = match match_by {
+                    MatchBy::Gene => loeuf.as_deref().and_then(number_of),
+                    MatchBy::Transcript => None,
+                };
+                (
+                    id,
+                    GeneRow {
+                        end: record.end,
+                        loeuf,
+                        loeuf_num,
+                        loeuf_split: layout.loeuf < split_field_count(&record.columns),
+                    },
+                )
+            })
+            .collect();
+        Self::from_indexed_rows(keys, indexed)
+    }
+
+    /// Extract `(match_id, GeneRow)` directly from raw tab-separated bytes
+    /// without allocating a full `TabixRecord` or the unused ID column.
+    fn row_from_raw(
+        end: u64,
+        line: &[u8],
+        layout: Layout,
+        match_by: MatchBy,
+    ) -> (Option<Box<str>>, GeneRow) {
+        let id_col = match match_by {
+            MatchBy::Gene => layout.gene_id,
+            MatchBy::Transcript => layout.transcript,
+        };
+        let mut id: Option<Box<str>> = None;
+        let mut loeuf: Option<Box<str>> = None;
+        let mut last_non_empty: Option<usize> = None;
+        let mut pos = 0usize;
+        let mut col = 0usize;
+        loop {
+            let next_tab = line[pos..].find_byte(b'\t').map_or(line.len(), |i| pos + i);
+            let mut raw = &line[pos..next_tab];
+            while let Some(stripped) = raw.strip_suffix(b"\r") {
+                raw = stripped;
+            }
+            if !raw.is_empty() {
+                last_non_empty = Some(col);
+            }
+            if col == id_col || col == layout.loeuf {
+                let s: Box<str> = match std::str::from_utf8(raw) {
+                    Ok(s) => Box::from(s),
+                    Err(_) => Box::from(String::from_utf8_lossy(raw).as_ref()),
+                };
+                if col == id_col && col == layout.loeuf {
+                    id = Some(s.clone());
+                    loeuf = Some(s);
+                } else if col == id_col {
+                    id = Some(s);
+                } else {
+                    loeuf = Some(s);
+                }
+            }
+            if next_tab == line.len() {
+                break;
+            }
+            pos = next_tab + 1;
+            col += 1;
+        }
+        let split_count = last_non_empty.map_or(0, |last| last + 1);
+        let loeuf_num = match match_by {
+            MatchBy::Gene => loeuf.as_deref().and_then(number_of),
+            MatchBy::Transcript => None,
+        };
+        (
+            id,
+            GeneRow {
+                end,
+                loeuf,
+                loeuf_num,
+                loeuf_split: layout.loeuf < split_count,
+            },
+        )
     }
 }
 
 /// LOEUF gene-constraint plugin.
 pub struct LoeufPlugin {
-    /// Annotation store over the constraint table, set by `init`.
-    store: Option<Box<dyn AnnotationStore>>,
+    /// Tabix annotator over the constraint table, set by `init`.
+    store: Option<TabixAnnotator>,
     /// The chromosomes of the table read so far, by the name a variant asks
     /// for them under; `None` for one that could not be read whole.
-    contigs: Mutex<HashMap<String, Option<Arc<Contig>>>>,
+    contigs: Mutex<FxHashMap<String, Option<Arc<Contig>>>>,
     layout: Option<Layout>,
     match_by: Option<MatchBy>,
     /// The run's assembly, which names a mitochondrial record's contig to the
@@ -197,7 +272,7 @@ impl LoeufPlugin {
     pub fn new() -> Self {
         Self {
             store: None,
-            contigs: Mutex::new(HashMap::new()),
+            contigs: Mutex::new(FxHashMap::default()),
             layout: None,
             match_by: None,
             assembly: None,
@@ -217,33 +292,36 @@ impl LoeufPlugin {
         })
     }
 
-    /// The value the row prints for its record set: with `match_by=transcript`
-    /// the first record naming the row's transcript, its LOEUF cell as written
-    /// (`LOEUF.pm:177-182`), the empty string for an empty cell before a filled
-    /// one (`true` beside it), which the array slice of `:218` keeps where the
-    /// `split /\t/` of `:215` drops a trailing empty cell into the undefined
-    /// value; with `match_by=gene` the smallest numeric LOEUF over the records
-    /// naming the row's gene, as that record wrote it, ties to the earlier
-    /// record (`:184-205`). `None` when nothing matches.
-    fn value_for(&self, rows: &[&GeneRow], tc: &TranscriptConsequence) -> Option<(String, bool)> {
+    /// O(1) indexed lookup of the value the row prints for a variant overlapping
+    /// `start..=end` on `contig`.
+    fn value_for(
+        &self,
+        contig: &Contig,
+        start: u64,
+        end: u64,
+        tc: &TranscriptConsequence,
+    ) -> Option<(String, bool)> {
         match self.match_by? {
-            MatchBy::Transcript => rows
-                .iter()
-                .find(|row| row.transcript.as_deref() == Some(tc.transcript_id()))
-                .map(|row| {
-                    let value = row.loeuf.as_deref().filter(|_| row.loeuf_split);
-                    (value.unwrap_or("").to_string(), value == Some(""))
-                }),
+            MatchBy::Transcript => {
+                let indices = contig.by_id.get(tc.transcript_id())?;
+                for &idx in indices {
+                    if contig.keys[idx] <= end && contig.rows[idx].end >= start {
+                        let row = &contig.rows[idx];
+                        let value = row.loeuf.as_deref().filter(|_| row.loeuf_split);
+                        return Some((value.unwrap_or("").to_string(), value == Some("")));
+                    }
+                }
+                None
+            }
             MatchBy::Gene => {
+                let indices = contig.by_id.get(tc.gene_id())?;
                 let mut minimum: Option<(f64, &str)> = None;
-                for row in rows {
-                    if row.gene_id.as_deref() != Some(tc.gene_id()) {
+                for &idx in indices {
+                    if contig.keys[idx] > end || contig.rows[idx].end < start {
                         continue;
                     }
-                    let Some(text) = row.loeuf.as_deref() else {
-                        continue;
-                    };
-                    let Some(number) = number_of(text) else {
+                    let row = &contig.rows[idx];
+                    let (Some(text), Some(number)) = (row.loeuf.as_deref(), row.loeuf_num) else {
                         continue;
                     };
                     if minimum.is_none_or(|(least, _)| number < least) {
@@ -255,25 +333,30 @@ impl LoeufPlugin {
         }
     }
 
-    /// The chromosome a variant names `chr`, read on the first call for it:
-    /// one region query from the first base to the last the index can address,
-    /// so the rows are the ones every region query on the chromosome reads.
+    /// The chromosome a variant names `chr`, read on the first call for it via
+    /// raw parallel BGZF streaming (falling back to `query_batch` if needed).
     /// `None` when that read fails, which is kept, so the chromosome is not
     /// read whole again.
     fn contig(
         &self,
-        store: &dyn AnnotationStore,
+        store: &TabixAnnotator,
         layout: Layout,
+        match_by: MatchBy,
         chr: &str,
     ) -> Option<Arc<Contig>> {
         let contigs = || self.contigs.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(contig) = contigs().get(chr) {
             return contig.clone();
         }
-        let read = store
-            .query_batch(&[(chr, 1, u64::MAX)])
-            .ok()
-            .map(|batch| Arc::new(Contig::of(batch.into_records_of(chr), layout)));
+        let read = match store.scan_chr_raw(chr, &|_start, end, line| {
+            Some(Contig::row_from_raw(end, line, layout, match_by))
+        }) {
+            Ok(Some((keys, indexed))) => Some(Arc::new(Contig::from_indexed_rows(keys, indexed))),
+            _ => store
+                .query_batch(&[(chr, 1, u64::MAX)])
+                .ok()
+                .map(|batch| Arc::new(Contig::of(batch.into_records_of(chr), layout, match_by))),
+        };
         contigs().entry(chr.to_string()).or_insert(read).clone()
     }
 }
@@ -360,11 +443,9 @@ impl BuiltinPlugin for LoeufPlugin {
         // Not `open_best_store`: the table is read through tabix alone, by the
         // coordinate columns its tabix index names (the `-s 114 -b 115 -e 116`
         // of LOEUF.pm:66).
-        let store: Box<dyn AnnotationStore> = Box::new(
-            TabixAnnotator::open_plugin_table(Self::indexed_config(path)?)?
-                .keeping_trailing_whitespace()
-                .on_assembly(self.assembly),
-        );
+        let store = TabixAnnotator::open_plugin_table(Self::indexed_config(path)?)?
+            .keeping_trailing_whitespace()
+            .on_assembly(self.assembly);
         let header = store.header().ok_or_else(|| {
             PluginError::Init(format!("LOEUF: could not read headers from {file}"))
         })?;
@@ -398,33 +479,55 @@ impl BuiltinPlugin for LoeufPlugin {
     }
 
     fn prefetch(&self, variants: &[InputVariant]) -> Result<Option<PrefetchData>, PluginError> {
-        let (Some(store), Some(layout)) = (&self.store, self.layout) else {
+        let (Some(store), Some(layout), Some(match_by)) = (&self.store, self.layout, self.match_by)
+        else {
             return Ok(None);
         };
-        let mut contigs: HashMap<String, Arc<Contig>> = HashMap::new();
-        // The spans of the variants on a chromosome not read whole, queried as
-        // a batch's spans are, so a failing read fails only the variants that
-        // reach it.
-        let mut unread: BTreeMap<&str, Vec<(&str, u64, u64)>> = BTreeMap::new();
+        let mut distinct_chrs: Vec<&str> = Vec::new();
         for variant in variants.iter().filter(|v| !v.is_structural) {
             let chr = table_contig(variant, self.assembly);
-            if contigs.contains_key(chr) {
-                continue;
+            if !distinct_chrs.contains(&chr) {
+                distinct_chrs.push(chr);
             }
-            if !unread.contains_key(chr) {
-                if let Some(contig) = self.contig(store.as_ref(), layout, chr) {
-                    contigs.insert(chr.to_string(), contig);
-                    continue;
+        }
+        if distinct_chrs.is_empty() {
+            return Ok(None);
+        }
+        let loaded: Vec<(&str, Option<Arc<Contig>>)> =
+            if distinct_chrs.len() > 1 && rayon::current_num_threads() > 1 {
+                distinct_chrs
+                    .par_iter()
+                    .map(|&chr| (chr, self.contig(store, layout, match_by, chr)))
+                    .collect()
+            } else {
+                distinct_chrs
+                    .iter()
+                    .map(|&chr| (chr, self.contig(store, layout, match_by, chr)))
+                    .collect()
+            };
+        let mut contigs: FxHashMap<String, Arc<Contig>> = FxHashMap::default();
+        let mut unread: BTreeMap<&str, Vec<(&str, u64, u64)>> = BTreeMap::new();
+        for (chr, maybe_contig) in loaded {
+            if let Some(contig) = maybe_contig {
+                contigs.insert(chr.to_string(), contig);
+            } else {
+                unread.entry(chr).or_default();
+            }
+        }
+        if !unread.is_empty() {
+            for variant in variants.iter().filter(|v| !v.is_structural) {
+                let chr = table_contig(variant, self.assembly);
+                if let Some(regions) = unread.get_mut(chr) {
+                    regions.push((chr, variant.start, variant.end));
                 }
             }
-            unread
-                .entry(chr)
-                .or_default()
-                .push((chr, variant.start, variant.end));
-        }
-        for (chr, regions) in unread {
-            let records = store.query_batch(&regions)?.into_records_of(chr);
-            contigs.insert(chr.to_string(), Arc::new(Contig::of(records, layout)));
+            for (chr, regions) in unread {
+                let records = store.query_batch(&regions)?.into_records_of(chr);
+                contigs.insert(
+                    chr.to_string(),
+                    Arc::new(Contig::of(records, layout, match_by)),
+                );
+            }
         }
         if contigs.is_empty() {
             return Ok(None);
@@ -442,25 +545,48 @@ impl BuiltinPlugin for LoeufPlugin {
         _offset: usize,
         data: &PrefetchData,
     ) -> Result<(), PluginError> {
-        let contigs: &HashMap<String, Arc<Contig>> = data.downcast_ref()?;
+        let contigs: &FxHashMap<String, Arc<Contig>> = data.downcast_ref()?;
+        let by_gene_mode = matches!(self.match_by, Some(MatchBy::Gene));
         for variant in variants.iter_mut() {
-            if variant.is_structural {
+            if variant.is_structural || variant.transcript_consequences.is_empty() {
                 continue;
             }
             let Some(contig) = contigs.get(table_contig(variant, self.assembly)) else {
                 continue;
             };
-            let records = contig.overlapping(variant.start, variant.end);
-            if records.is_empty() {
+            if contig.rows.is_empty() {
                 continue;
             }
+            let (start, end) = normalize_range_bounds(variant.start, variant.end);
+            let use_gene_cache = by_gene_mode && variant.transcript_consequences.len() > 1;
+            let mut last_gene: Option<(String, Option<(String, bool)>)> = None;
             for tc in &mut variant.transcript_consequences {
                 if !self.annotates_row(tc) || is_flanking_row(tc) {
                     continue;
                 }
-                if let Some((value, empty_string)) = self.value_for(&records, tc) {
+                let result = if use_gene_cache {
+                    let gene_id = tc.gene_id();
+                    if let Some((ref prev_gene, ref cached)) = last_gene {
+                        if prev_gene.as_str() == gene_id {
+                            cached.clone()
+                        } else {
+                            let val = self.value_for(contig, start, end, tc);
+                            last_gene = Some((gene_id.to_string(), val.clone()));
+                            val
+                        }
+                    } else {
+                        let val = self.value_for(contig, start, end, tc);
+                        last_gene = Some((gene_id.to_string(), val.clone()));
+                        val
+                    }
+                } else {
+                    self.value_for(contig, start, end, tc)
+                };
+                if let Some((value, empty_string)) = result {
                     tc.plugin_data.insert(OUTPUT_FIELD.to_string(), value);
-                    tc.plugin_empty_strings.retain(|key| key != OUTPUT_FIELD);
+                    if !tc.plugin_empty_strings.is_empty() {
+                        tc.plugin_empty_strings.retain(|key| key != OUTPUT_FIELD);
+                    }
                     if empty_string {
                         tc.plugin_empty_strings.push(OUTPUT_FIELD.to_string());
                     }

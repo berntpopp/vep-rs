@@ -306,8 +306,14 @@ impl DbNsfpPlugin {
             .eq(row_change.bytes())
     }
 
-    /// The selected columns of `record` for a row of transcript `transcript_id`.
-    fn fields(&self, record: &TabixRecord, transcript_id: &str) -> IndexMap<String, String> {
+    /// Iterates the selected columns of `record` for `transcript_id`, calling
+    /// `emit(output_name, value)` for each populated column (dbNSFP.pm:349-431).
+    fn for_each_field(
+        &self,
+        record: &TabixRecord,
+        transcript_id: &str,
+        mut emit: impl FnMut(&str, String),
+    ) {
         // The record's `Ensembl_transcriptid` entries and the row's place among
         // them are read under `transcript_match` alone (dbNSFP.pm:349-361).
         let transcript_ids: Vec<&str> = if self.transcript_match {
@@ -319,14 +325,13 @@ impl DbNsfpPlugin {
             Vec::new()
         };
         let transcript_index = transcript_ids.iter().position(|id| *id == transcript_id);
-        let mut fields = IndexMap::with_capacity(self.selected.len());
         // A cell past the row's last filled one is undefined and skipped
         // (dbNSFP.pm:428-431, :407); an empty cell before it is the empty
         // value, written as every value but `.` is (:408).
         let present = split_field_count(&record.columns);
         for column in &self.selected {
             let Some(column_index) = column.index else {
-                fields.insert(column.output_name.clone(), INVALID_FIELD.to_string());
+                emit(&column.output_name, INVALID_FIELD.to_string());
                 continue;
             };
             let raw = if column_index == self.chr_col {
@@ -374,8 +379,31 @@ impl DbNsfpPlugin {
                     value = Cow::Owned(value.replace(from.as_str(), to));
                 }
             }
-            fields.insert(column.output_name.clone(), value.into_owned());
+            emit(&column.output_name, value.into_owned());
         }
+    }
+
+    /// Writes the selected columns of `record` directly into `row`, avoiding a
+    /// temporary per-row `IndexMap` allocation while keeping the empty-string
+    /// marks of `Tab.pm:128` and `OutputFactory/JSON.pm:327`.
+    fn write_fields(&self, record: &TabixRecord, row: &mut TranscriptConsequence) {
+        let transcript_id = row.transcript_id().to_string();
+        let mut reserved = false;
+        self.for_each_field(record, &transcript_id, |key, value| {
+            if !reserved {
+                row.plugin_data.reserve(self.selected.len());
+                reserved = true;
+            }
+            row.set_plugin_value(key.to_string(), value, true);
+        });
+    }
+
+    /// The selected columns of `record` for a row of transcript `transcript_id`.
+    fn fields(&self, record: &TabixRecord, transcript_id: &str) -> IndexMap<String, String> {
+        let mut fields = IndexMap::with_capacity(self.selected.len());
+        self.for_each_field(record, transcript_id, |key, value| {
+            fields.insert(key.to_string(), value);
+        });
         fields
     }
 
@@ -1067,7 +1095,6 @@ impl BuiltinPlugin for DbNsfpPlugin {
         let Some(store) = &self.store else {
             return Ok(None);
         };
-        // Only a single-base substitution is annotated, so only those are read.
         let regions: Vec<(&str, u64, u64)> = variants
             .iter()
             .filter(|v| self.annotates_variant(v) && v.start == v.end)
@@ -1080,51 +1107,60 @@ impl BuiltinPlugin for DbNsfpPlugin {
         Ok(Some(PrefetchData::new(batch)))
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
+        &self,
+        variants: &mut [InputVariant],
+        _offset: usize,
+        data: &PrefetchData,
+    ) -> Result<(), PluginError> {
+        let batch: &BatchQueryResult = data.downcast_ref()?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut records: Vec<&TabixRecord> = Vec::new();
+        for variant in variants.iter_mut() {
+            if !self.annotates_variant(variant) || variant.start != variant.end {
+                continue;
+            }
+            let (_, alt) = variant.forward_strand_alleles();
+            if !matches!(alt.as_ref(), b"A" | b"C" | b"G" | b"T") {
+                continue;
+            }
+            let alt = alt.into_owned();
+            records.clear();
+            records.extend(batch.lookup_iter(
+                table_contig(variant, self.assembly),
+                variant.start,
+                variant.end,
+            ));
+            if records.is_empty() {
+                continue;
+            }
+            for row in &mut variant.transcript_consequences {
+                if !self.annotates_row(row) || !self.filter.passes(row) {
+                    continue;
+                }
+                let Some(record) = records.iter().find(|record| {
+                    self.record_matches(record, variant.start, &alt, row.amino_acids.as_deref())
+                }) else {
+                    continue;
+                };
+                self.write_fields(record, row);
+            }
+        }
+        Ok(())
+    }
+
     fn annotate(
         &self,
         variants: &mut [InputVariant],
         data: PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch: BatchQueryResult = data.downcast()?;
-        for variant in variants.iter_mut() {
-            if !self.annotates_variant(variant) || variant.start != variant.end {
-                continue;
-            }
-            let records = batch.lookup(
-                table_contig(variant, self.assembly),
-                variant.start,
-                variant.end,
-            );
-            if records.is_empty() {
-                continue;
-            }
-            for tc_idx in 0..variant.transcript_consequences.len() {
-                let consequence = &variant.transcript_consequences[tc_idx];
-                if !self.annotates_row(consequence) {
-                    continue;
-                }
-                let fields = self.annotate_row(consequence, variant, &records);
-                if !fields.is_empty() {
-                    // An empty value here is a cell the row has (:407 skips
-                    // the undefined ones), Ensembl VEP's empty string: an
-                    // empty tab cell and `""` in JSON (Tab.pm:128,
-                    // OutputFactory/JSON.pm:327), which the row's list names.
-                    // A later plugin's value replaces an earlier one under
-                    // the same key (OutputFactory.pm:2239-2240), its mark too.
-                    let row = &mut variant.transcript_consequences[tc_idx];
-                    row.plugin_empty_strings
-                        .retain(|key| !fields.contains_key(key));
-                    row.plugin_empty_strings.extend(
-                        fields
-                            .iter()
-                            .filter(|(_, value)| value.is_empty())
-                            .map(|(key, _)| key.clone()),
-                    );
-                    row.plugin_data.extend(fields);
-                }
-            }
-        }
-        Ok(())
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {

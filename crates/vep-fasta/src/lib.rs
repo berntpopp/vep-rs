@@ -34,7 +34,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fs::File,
     io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -49,6 +49,7 @@ pub mod index;
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 use memmap2::Mmap;
 use noodles::bgzf;
+use rustc_hash::FxHashMap;
 use thiserror::Error;
 use vep_core::synonyms::ChromosomeSynonyms;
 
@@ -596,6 +597,9 @@ impl BgzfStorage {
     /// The uncompressed data of the block starting at `compressed_offset`.
     fn inflate(&self, compressed_offset: u64) -> Option<Vec<u8>> {
         let compressed = self.data.get(usize::try_from(compressed_offset).ok()?..)?;
+        if let Some(inflated) = inflate_canonical_bgzf_block(compressed) {
+            return Some(inflated);
+        }
         let mut reader = bgzf::io::Reader::new(Cursor::new(compressed));
         reader.fill_buf().ok().map(<[u8]>::to_vec)
     }
@@ -682,7 +686,19 @@ fn copy_from_block(
             .iter()
             .position(|b| b.storage == storage && b.compressed_offset == compressed_offset);
         let at = match hit {
-            Some(at) => at,
+            Some(at) => {
+                // Promote hit block to back (MRU) so repeated reads keep hot
+                // blocks resident instead of FIFO-evicting them.
+                let last = cache.len() - 1;
+                if at != last {
+                    if let Some(entry) = cache.remove(at) {
+                        cache.push_back(entry);
+                    }
+                    last
+                } else {
+                    at
+                }
+            }
             None => {
                 let Some(data) = inflate() else {
                     return Fetch::Corrupt;
@@ -707,6 +723,82 @@ fn copy_from_block(
             _ => Fetch::PastEnd,
         }
     })
+}
+
+/// Fast path for inflating a single canonical BGZF block via a thread-local
+/// `libdeflater::Decompressor`, verifying CRC32 and `ISIZE`. Returns `None` for
+/// non-canonical headers or unexpected lengths so the caller falls back to
+/// `noodles::bgzf::io::Reader`.
+fn inflate_canonical_bgzf_block(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 26 {
+        return None;
+    }
+    // Canonical BGZF: ID1=31, ID2=139, CM=8, FLG=FEXTRA(4) only.
+    if bytes[0] != 0x1f || bytes[1] != 0x8b || bytes[2] != 8 || bytes[3] != 4 {
+        return None;
+    }
+    let xlen = usize::from(u16::from_le_bytes([bytes[10], bytes[11]]));
+    let header_len = 12usize.checked_add(xlen)?;
+    if bytes.len() < header_len + 8 {
+        return None;
+    }
+    let extra = &bytes[12..header_len];
+    let mut bsize: Option<usize> = None;
+    let mut at = 0;
+    while at + 4 <= extra.len() {
+        let slen = usize::from(u16::from_le_bytes([extra[at + 2], extra[at + 3]]));
+        if at + 4 + slen > extra.len() {
+            return None;
+        }
+        if extra[at] == b'B' && extra[at + 1] == b'C' && slen == 2 {
+            bsize = Some(usize::from(u16::from_le_bytes([extra[at + 4], extra[at + 5]])) + 1);
+            break;
+        }
+        at += 4 + slen;
+    }
+    let block_len = bsize?;
+    if block_len < header_len + 8 || bytes.len() < block_len {
+        return None;
+    }
+    let block = &bytes[..block_len];
+    let isize = usize::try_from(u32::from_le_bytes([
+        block[block_len - 4],
+        block[block_len - 3],
+        block[block_len - 2],
+        block[block_len - 1],
+    ]))
+    .ok()?;
+    // Empty BGZF blocks fall back to `noodles` so `BgzfStorage::read_at` steps
+    // over leading empty blocks.
+    if isize == 0 || isize > BGZF_MAX_ISIZE as usize {
+        return None;
+    }
+    let expected_crc = u32::from_le_bytes([
+        block[block_len - 8],
+        block[block_len - 7],
+        block[block_len - 6],
+        block[block_len - 5],
+    ]);
+    let deflate_payload = &block[header_len..block_len - 8];
+    let mut out = vec![0u8; isize];
+    thread_local! {
+        static INFLATER: RefCell<libdeflater::Decompressor> =
+            RefCell::new(libdeflater::Decompressor::new());
+    }
+    let written = INFLATER.with(|cell| {
+        cell.borrow_mut()
+            .deflate_decompress(deflate_payload, &mut out)
+            .ok()
+    })?;
+    if written != isize {
+        return None;
+    }
+    let mut crc = libdeflater::Crc::new();
+    crc.update(&out);
+    if crc.sum() != expected_crc {
+        return None;
+    }
+    Some(out)
 }
 
 /// The uncompressed bytes of a RAZF block, `RZ_BLOCK_SIZE` (razf.h:54):
@@ -1151,6 +1243,25 @@ impl FastaStorage {
         }
     }
 
+    /// One uncompressed byte at `offset` without heap allocation.
+    fn byte_at(&self, offset: u64) -> Option<u8> {
+        let start = usize::try_from(offset).ok()?;
+        match self {
+            Self::Mmap(data) => data.get(start).copied(),
+            Self::Memory(data) => data.get(start).copied(),
+            Self::Bgzf(storage) => {
+                let mut b = [0u8; 1];
+                storage.read_at(offset, &mut b)?;
+                Some(b[0])
+            }
+            Self::Razf(storage) => {
+                let mut b = [0u8; 1];
+                storage.read_at(offset, &mut b)?;
+                Some(b[0])
+            }
+        }
+    }
+
     /// `len` uncompressed bytes from `offset`, or `None` past the end of the data.
     fn bytes(&self, offset: u64, len: usize) -> Option<Cow<'_, [u8]>> {
         let start = usize::try_from(offset).ok()?;
@@ -1201,15 +1312,15 @@ enum Case {
 pub struct IndexedFasta {
     fasta_path: PathBuf,
     sources: Vec<FastaSource>,
-    records: HashMap<String, FaiRecord>,
+    records: FxHashMap<String, FaiRecord>,
     /// The record names in `.fai` order, the files in the order they were
     /// opened.
     names: Vec<String>,
     /// Lowercased spelling -> the record it reaches ([`built_in_spellings`]).
-    aliases: HashMap<String, String>,
+    aliases: FxHashMap<String, String>,
     /// Lowercased synonym -> the records a chromosome synonym table names it
     /// for ([`Self::add_synonyms`]), sorted by name and read after `aliases`.
-    synonym_aliases: HashMap<String, Vec<String>>,
+    synonym_aliases: FxHashMap<String, Vec<String>>,
     /// Whether the handle keeps the mitochondrial names of `GRCh37` apart
     /// ([`Self::keep_grch37_mitochondrial_pairs_apart`]).
     grch37_mitochondrial_pairs_apart: bool,
@@ -1256,7 +1367,7 @@ impl IndexedFasta {
         };
 
         let mut sources: Vec<FastaSource> = Vec::with_capacity(files.len());
-        let mut records: HashMap<String, FaiRecord> = HashMap::new();
+        let mut records: FxHashMap<String, FaiRecord> = FxHashMap::default();
         let mut names: Vec<String> = Vec::new();
         for fasta_path in files {
             let encoding = encoding_of(&fasta_path)?;
@@ -1311,7 +1422,7 @@ impl IndexedFasta {
             records,
             names,
             aliases,
-            synonym_aliases: HashMap::new(),
+            synonym_aliases: FxHashMap::default(),
             grch37_mitochondrial_pairs_apart: false,
             pars: &[],
         })
@@ -1379,7 +1490,9 @@ impl IndexedFasta {
         if pos == 0 || pos > rec.len {
             return None;
         }
-        let b = self.bytes(rec, rec.byte_offset(pos)?, 1)?[0];
+        let b = self.sources[rec.source]
+            .storage
+            .byte_at(rec.byte_offset(pos)?)?;
         if b == b'\n' || b == b'\r' {
             return None;
         }
@@ -1542,11 +1655,24 @@ impl IndexedFasta {
         let (name, record) = match self.records.get_key_value(chr) {
             Some(found) => found,
             None => {
-                let asked = chr.to_ascii_lowercase();
+                // Lowercase short contig names on the stack to avoid a heap
+                // `String` allocation on every `chr`-prefix mismatch.
+                let mut stack = [0u8; 64];
+                let owned;
+                let asked: &str = if chr.len() <= stack.len() {
+                    for (dst, &src) in stack.iter_mut().zip(chr.as_bytes()) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    // Lowercasing ASCII bytes preserves UTF-8 validity.
+                    std::str::from_utf8(&stack[..chr.len()]).ok()?
+                } else {
+                    owned = chr.to_ascii_lowercase();
+                    &owned
+                };
                 let canonical = self
                     .aliases
-                    .get(&asked)
-                    .or_else(|| self.synonym_record(&asked))?;
+                    .get(asked)
+                    .or_else(|| self.synonym_record(asked))?;
                 self.records.get_key_value(canonical)?
             }
         };
@@ -1874,7 +2000,11 @@ fn mitochondrial_pair(name: &str) -> Option<bool> {
 /// mitochondrial record of another length only when `alias` is of the
 /// record's own pair of names ([`mitochondrial_pair`]). Such a record is not
 /// the sequence the other pair and the assembly's accession name.
-fn synonym_names_the_record(records: &HashMap<String, FaiRecord>, alias: &str, name: &str) -> bool {
+fn synonym_names_the_record(
+    records: &FxHashMap<String, FaiRecord>,
+    alias: &str,
+    name: &str,
+) -> bool {
     let Some(held) = mitochondrial_pair(name) else {
         return true;
     };
@@ -1933,12 +2063,12 @@ fn claim_on(alias: &str, name: &str, length: u64, grch37_pairs_apart: bool) -> O
 /// and, of equal claims, to the first record by name, so the order in which
 /// a FASTA lists its records decides nothing.
 fn built_in_spellings(
-    records: &HashMap<String, FaiRecord>,
+    records: &FxHashMap<String, FaiRecord>,
     grch37_pairs_apart: bool,
-) -> HashMap<String, String> {
+) -> FxHashMap<String, String> {
     let mut names: Vec<&String> = records.keys().collect();
     names.sort();
-    let mut claimed: HashMap<String, (Claim, &String)> = HashMap::new();
+    let mut claimed: FxHashMap<String, (Claim, &String)> = FxHashMap::default();
     for name in names {
         let length = records[name].len;
         let own = std::iter::once((name.to_ascii_lowercase(), Claim::OwnName));
@@ -4334,5 +4464,61 @@ mod tests {
         let idx = opened("MT", assembly_length - 1, Some("GRCh37"));
         assert_eq!(idx.mitochondrial_record_of_another_sequence("chrM"), None);
         assert_eq!(idx.mitochondrial_record_of_another_sequence("M"), None);
+    }
+
+    #[test]
+    fn inflate_canonical_bgzf_block_handles_canonical_and_fallbacks() {
+        let make_block = |payload: &[u8], extra_prefix: &[u8]| -> Vec<u8> {
+            let mut comp = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+            let mut deflated = vec![0u8; comp.deflate_compress_bound(payload.len())];
+            let n = comp.deflate_compress(payload, &mut deflated).unwrap();
+            deflated.truncate(n);
+            let xlen = extra_prefix.len() + 6;
+            let block_len = 12 + xlen + deflated.len() + 8;
+            let bsize = u16::try_from(block_len - 1).unwrap();
+            let mut crc = libdeflater::Crc::new();
+            crc.update(payload);
+            let mut out = Vec::with_capacity(block_len);
+            out.extend_from_slice(&[0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 255]);
+            out.extend_from_slice(&(xlen as u16).to_le_bytes());
+            out.extend_from_slice(extra_prefix);
+            out.extend_from_slice(&[b'B', b'C', 2, 0]);
+            out.extend_from_slice(&bsize.to_le_bytes());
+            out.extend_from_slice(&deflated);
+            out.extend_from_slice(&crc.sum().to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out
+        };
+
+        // Canonical block and block with an extra subfield preceding `BC`.
+        let payload = b"ACGTACGTNNacgt";
+        let canonical = make_block(payload, &[]);
+        assert_eq!(
+            inflate_canonical_bgzf_block(&canonical).as_deref(),
+            Some(&payload[..])
+        );
+        let with_extra = make_block(payload, &[b'X', b'Y', 2, 0, 1, 2]);
+        assert_eq!(
+            inflate_canonical_bgzf_block(&with_extra).as_deref(),
+            Some(&payload[..])
+        );
+        // Full 64 KiB payload.
+        let full = vec![b'A'; BGZF_MAX_ISIZE as usize];
+        let full_block = make_block(&full, &[]);
+        assert_eq!(inflate_canonical_bgzf_block(&full_block), Some(full));
+        // Empty block falls back to noodles (`None`).
+        assert_eq!(inflate_canonical_bgzf_block(&make_block(&[], &[])), None);
+        // Bad CRC, bad ISIZE, non-canonical FLG, and truncated block all fall back.
+        let mut bad_crc = canonical.clone();
+        let len = bad_crc.len();
+        bad_crc[len - 8] ^= 0xff;
+        assert_eq!(inflate_canonical_bgzf_block(&bad_crc), None);
+        let mut bad_isize = canonical.clone();
+        bad_isize[len - 4] ^= 0x01;
+        assert_eq!(inflate_canonical_bgzf_block(&bad_isize), None);
+        let mut non_canon_flg = canonical.clone();
+        non_canon_flg[3] = 4 | 8;
+        assert_eq!(inflate_canonical_bgzf_block(&non_canon_flg), None);
+        assert_eq!(inflate_canonical_bgzf_block(&canonical[..len - 1]), None);
     }
 }

@@ -277,8 +277,44 @@ impl BuiltinPlugin for GnomadcPlugin {
             return Ok(None);
         }
 
+        let mut by_chr: HashMap<&str, Vec<(u64, u64, usize)>> = HashMap::new();
+        for (idx, variant) in variants.iter().enumerate() {
+            if !self.annotates_variant(variant) {
+                continue;
+            }
+            let (start, end) = coverage_span(variant);
+            by_chr
+                .entry(table_contig(variant, self.assembly))
+                .or_default()
+                .push((start, end, idx));
+        }
+
         match backend {
             Backend::Table(table) => {
+                let mut per_variant = vec![None; variants.len()];
+                let mut fallback = false;
+                for (chr, mut spans) in by_chr {
+                    match table.aggregate_spans_f64::<MAX_VALUE_COLUMNS>(
+                        chr,
+                        &mut spans,
+                        2,
+                        self.keys.len(),
+                        numeric_bytes,
+                    )? {
+                        Some(hits) => {
+                            for (idx, sums, count) in hits {
+                                per_variant[idx] = Some((sums, count));
+                            }
+                        }
+                        None => {
+                            fallback = true;
+                            break;
+                        }
+                    }
+                }
+                if !fallback {
+                    return Ok(Some(PrefetchData::new(GnomadcPrefetch::Store(per_variant))));
+                }
                 let regions: Vec<(&str, u64, u64)> = variants
                     .iter()
                     .filter(|variant| self.annotates_variant(variant))
@@ -293,17 +329,6 @@ impl BuiltinPlugin for GnomadcPlugin {
                 ))))
             }
             Backend::Store(store) => {
-                let mut by_chr: HashMap<&str, Vec<(u64, u64, usize)>> = HashMap::new();
-                for (idx, variant) in variants.iter().enumerate() {
-                    if !self.annotates_variant(variant) {
-                        continue;
-                    }
-                    let (start, end) = coverage_span(variant);
-                    by_chr
-                        .entry(table_contig(variant, self.assembly))
-                        .or_default()
-                        .push((start, end, idx));
-                }
                 let mut per_variant = vec![None; variants.len()];
                 for (chr, mut spans) in by_chr {
                     let hits = store.aggregate_spans_f64::<MAX_VALUE_COLUMNS>(
@@ -857,16 +882,20 @@ mod tests {
         deletion.is_structural = true;
         let mut variants = vec![deletion, variant(105, 105)];
 
-        let GnomadcPrefetch::Table(fetched) = plugin
+        let fetched = plugin
             .prefetch(&variants)
             .unwrap()
             .expect("an open store prefetches")
             .downcast::<GnomadcPrefetch>()
-            .unwrap()
-        else {
-            panic!("expected table prefetch");
-        };
-        assert_eq!(fetched.lookup("21", 100, 110).len(), 1);
+            .unwrap();
+        match fetched {
+            GnomadcPrefetch::Table(batch) => assert_eq!(batch.lookup("21", 100, 110).len(), 1),
+            GnomadcPrefetch::Store(per_variant) => {
+                assert_eq!(per_variant.len(), 2);
+                assert!(per_variant[0].is_none());
+                assert!(per_variant[1].is_some());
+            }
+        }
 
         plugin.run_batch(&mut variants).unwrap();
         assert!(variants[0].plugin_data.is_empty());

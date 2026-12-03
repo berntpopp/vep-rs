@@ -251,6 +251,33 @@ impl SpliceAiPlugin {
     /// insertion or deletion allele of a multi-allelic record whose alleles
     /// share no first base (`C/G/CA`, kept unchopped) takes its record.
     fn is_variant_record(record: &TabixRecord, variant: &InputVariant) -> bool {
+        // Fast reject for SNVs: a 1-base SNV at `variant.start` with 1-base
+        // REF/ALT can only match a plain-integer-POS 1-base REF!=ALT record at
+        // `variant.start` (scientific POS like `1e2` or REF==ALT shifting are
+        // left to `matches_allele_with_position`).
+        if variant.start == variant.end
+            && variant.ref_allele.len() == 1
+            && variant
+                .alt_alleles
+                .get(variant.allele_index)
+                .is_some_and(|a| a.len() == 1)
+            && record.start != variant.start
+            && record
+                .columns
+                .get(VCF_POS_COL)
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let single_base_snv_row = match (
+                record.columns.get(VCF_REF_COL),
+                record.columns.get(VCF_ALT_COL),
+            ) {
+                (Some(r), Some(a)) => r.len() == 1 && a.len() == 1 && !r.eq_ignore_ascii_case(a),
+                _ => false,
+            };
+            if single_base_snv_row {
+                return false;
+            }
+        }
         allele_match::matches_allele_with_position(
             record,
             variant,
@@ -1834,6 +1861,14 @@ mod tests {
             SpliceAiPlugin::is_variant_record(&record(pos), &snv(100, b"A", b"G", symbol))
         };
         assert!(is_variant_record("1e2"));
+        // Tabix `leading_integer` stores `start = 1` for `POS = "1e2"`.
+        let mut sci = record("1e2");
+        sci.start = 1;
+        sci.end = 1;
+        assert!(SpliceAiPlugin::is_variant_record(
+            &sci,
+            &snv(100, b"A", b"G", symbol)
+        ));
         assert!(is_variant_record(" 100"));
         assert!(!is_variant_record("abc"));
         assert!(!is_variant_record("0"));

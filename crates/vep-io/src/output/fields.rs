@@ -2099,15 +2099,13 @@ fn write_core_field_value(
     options: &FieldOptions,
     list_sep: &str,
 ) {
+    if field != "Consequence" {
+        if let Some(fast) = FastCoreField::from_name(field) {
+            write_fast_core_field(out, fast, variant, tc, options, list_sep);
+            return;
+        }
+    }
     match field {
-        "Uploaded_variation" => variant.write_uploaded_variation(out),
-        "Location" => match genomic_shift(variant, tc, options) {
-            Some((shift, strand)) => {
-                out.extend_from_slice(variant.location_shifted(shift, strand).as_bytes())
-            }
-            None => variant.write_location(out),
-        },
-        "Allele" => write_row_allele(out, variant, tc, options),
         "Consequence" => match tc {
             Some(x) => write_terms(out, &x.consequences, options.terms),
             None => {
@@ -2115,89 +2113,6 @@ fn write_core_field_value(
                 out.extend_from_slice(options.terms.term(consequence).as_bytes());
             }
         },
-        "IMPACT" => {
-            let impact = match tc {
-                Some(x) => x.impact,
-                None => intergenic_row_consequence(variant).impact(),
-            };
-            out.extend_from_slice(impact.as_str().as_bytes());
-        }
-        "SYMBOL" => write_identifier(out, tc.and_then(|x| x.gene_symbol())),
-        "Gene" => {
-            if let Some(x) = tc {
-                write_versioned_id(out, x.gene_id(), x.gene_version(), options.gene_version);
-            }
-        }
-        "Feature_type" => push_opt(out, tc.map(|x| x.feature_type.as_str())),
-        "Feature" => {
-            if let Some(x) = tc {
-                write_versioned_id(
-                    out,
-                    x.transcript_id(),
-                    x.transcript_version(),
-                    options.transcript_version,
-                );
-            }
-        }
-        "BIOTYPE"
-            if !options.biotype
-                && tc.is_none_or(|x| x.feature_type != FeatureType::RegulatoryFeature) => {}
-        "BIOTYPE" => push_opt(out, tc.and_then(|x| x.biotype())),
-        "EXON" => push_opt(out, tc.and_then(|x| x.exon.as_deref())),
-        "INTRON" => push_opt(out, tc.and_then(|x| x.intron.as_deref())),
-        "HGVSc" | "HGVSp" if !options.hgvs => {}
-        "HGVSc" => push_opt(out, tc.and_then(|x| x.hgvsc.as_deref())),
-        "HGVSp" => {
-            if let Some(v) = tc.and_then(|x| x.hgvsp.as_deref()) {
-                if options.no_escape {
-                    out.extend_from_slice(v.as_bytes());
-                } else {
-                    push_joined(out, v.split('='), "%3D");
-                }
-            }
-        }
-        "cDNA_position" => write_position_column(
-            out,
-            tc.and_then(|x| match own_span_positions(x, options) {
-                Some(own) => own.cdna.as_deref(),
-                None => x.cdna_position.as_deref(),
-            }),
-            tc.and_then(|x| x.cdna_total)
-                .filter(|_| options.total_length),
-        ),
-        "CDS_position" => write_position_column(
-            out,
-            tc.and_then(|x| match own_span_positions(x, options) {
-                Some(own) => own.cds.as_deref(),
-                None => x.cds_position.as_deref(),
-            }),
-            tc.and_then(|x| x.cds_total)
-                .filter(|_| options.total_length),
-        ),
-        "Protein_position" => write_position_column(
-            out,
-            tc.and_then(|x| match own_span_positions(x, options) {
-                Some(own) => own.protein.as_deref(),
-                None => x.protein_position.as_deref(),
-            }),
-            tc.and_then(|x| x.protein_total)
-                .filter(|_| options.total_length),
-        ),
-        "Amino_acids" => push_opt(out, tc.and_then(|x| x.amino_acids.as_deref())),
-        "Codons" => push_opt(out, tc.and_then(|x| x.codons.as_deref())),
-        "Existing_variation" => push_joined(
-            out,
-            variant.existing_variation.iter().map(String::as_str),
-            list_sep,
-        ),
-        "ALLELE_NUM" => push_decimal(
-            out,
-            u64::from(
-                variant
-                    .allele_num
-                    .unwrap_or(variant.allele_index as u32 + 1),
-            ),
-        ),
         "IND" => push_opt(out, variant.individual.as_deref()),
         // The `--individual_zyg` list, every named sample's `sample:ZYG`
         // (OutputFactory.pm:981-987), joined as the format joins a list; else the
@@ -2211,14 +2126,6 @@ fn write_core_field_value(
         "REF_ALLELE" if variant.is_structural => {}
         "REF_ALLELE" => out.extend_from_slice(feature_reference(variant, options).as_bytes()),
         "UPLOADED_ALLELE" => push_opt(out, variant.uploaded_allele(options.minimal).as_deref()),
-        "DISTANCE" => {
-            if let Some(d) = tc
-                .filter(|x| options.distance_shown(x))
-                .and_then(|x| x.distance)
-            {
-                push_decimal(out, d);
-            }
-        }
         "OverlapBP" => {
             if let Some((bp, _)) = sv_overlap(variant, tc) {
                 push_decimal(out, bp);
@@ -2229,37 +2136,6 @@ fn write_core_field_value(
                 out.extend_from_slice(format!("{pc:.2}").as_bytes());
             }
         }
-        "STRAND"
-            if tc.is_some_and(|x| {
-                x.feature_type == FeatureType::RegulatoryFeature
-                    || (variant.is_structural && x.feature_type == FeatureType::MotifFeature)
-            }) => {}
-        "STRAND" => {
-            if let Some(x) = tc {
-                push_signed(out, i64::from(x.strand));
-            }
-        }
-        "FLAGS" => {
-            if let Some(x) = tc {
-                push_joined(
-                    out,
-                    x.flags()
-                        .iter()
-                        .filter(|f| f.starts_with("cds_"))
-                        .map(String::as_str),
-                    list_sep,
-                );
-            }
-        }
-        "PICK" => {
-            // An intergenic allele is flagged like a transcript allele
-            // (`VariationFeatureOverlapAllele_to_output_hash`, OutputFactory.pm:1363).
-            let picked = tc.map_or(variant.intergenic_pick, |x| x.picked);
-            if options.include_pick && picked {
-                out.push(b'1');
-            }
-        }
-        "VARIANT_CLASS" => out.extend_from_slice(variant.class_so_term().as_bytes()),
         "AMBIGUITY" => {
             if let Some(code) = variant.ambiguity_code() {
                 let mut encoded = [0u8; 4];
@@ -2269,67 +2145,6 @@ fn write_core_field_value(
         "MINIMISED" => {
             if variant.minimised {
                 out.push(b'1');
-            }
-        }
-        "SYMBOL_SOURCE" => write_identifier(out, tc.and_then(|x| x.gene_symbol_source())),
-        "HGNC_ID" => write_identifier(out, tc.and_then(|x| x.hgnc_id())),
-        "CANONICAL" => {
-            if tc.is_some_and(|x| x.canonical) {
-                out.extend_from_slice(b"YES");
-            }
-        }
-        // The MANE sets the transcript belongs to, each listed under its own
-        // flag state (OutputFactory.pm:1596-1610): `--mane_select` alone never
-        // lists `MANE_Plus_Clinical`.
-        "MANE" => {
-            let select = options.mane_select && tc.is_some_and(|x| x.mane_select().is_some());
-            let plus_clinical =
-                options.mane_plus_clinical && tc.is_some_and(|x| x.mane_plus_clinical().is_some());
-            let sets = [
-                select.then_some("MANE_Select"),
-                plus_clinical.then_some("MANE_Plus_Clinical"),
-            ];
-            push_joined(out, sets.into_iter().flatten(), list_sep);
-        }
-        "MANE_SELECT" => push_opt(
-            out,
-            tc.and_then(|x| x.mane_select()).filter(|v| perl_true(v)),
-        ),
-        "MANE_PLUS_CLINICAL" => push_opt(
-            out,
-            tc.and_then(|x| x.mane_plus_clinical())
-                .filter(|v| perl_true(v)),
-        ),
-        // The level's digit run as the attribute spelt it (`$hash->{TSL} = $1`,
-        // OutputFactory.pm:1620): `007` prints `007`.
-        "TSL" => push_opt(out, tc.and_then(|x| x.tsl())),
-        "GENCODE_PRIMARY" => {
-            if tc.is_some_and(|x| x.gencode_primary()) {
-                out.push(b'1');
-            }
-        }
-        // `s/principal/P/; s/alternative/A/` (OutputFactory.pm:1625-1631): one
-        // substitution each, the rest of the value kept, so `principalM` is `PM`.
-        "APPRIS" => {
-            if let Some(v) = tc.and_then(|x| x.appris()).filter(|v| perl_true(v)) {
-                let graded = v
-                    .replacen("principal", "P", 1)
-                    .replacen("alternative", "A", 1);
-                out.extend_from_slice(graded.as_bytes());
-            }
-        }
-        "CCDS" => write_identifier(out, tc.and_then(|x| x.ccds())),
-        "ENSP" => write_identifier(out, tc.and_then(|x| x.protein_id()).as_deref()),
-        "SWISSPROT" => write_identifier_list(out, tc.and_then(|x| x.swissprot()), list_sep),
-        "TREMBL" => write_identifier_list(out, tc.and_then(|x| x.trembl()), list_sep),
-        "UNIPARC" => write_identifier_list(out, tc.and_then(|x| x.uniparc()), list_sep),
-        "UNIPROT_ISOFORM" => {
-            write_identifier_list(out, tc.and_then(|x| x.uniprot_isoform()), list_sep)
-        }
-        "HGVSg" => push_opt(out, variant.hgvsg.as_deref()),
-        "NEAREST" => {
-            if let Some(values) = variant.nearest.as_deref() {
-                push_joined(out, values.iter().map(String::as_str), list_sep);
             }
         }
         "SPDI" => push_opt(out, row_spdi(variant, tc, options).map(|(spdi, _)| spdi)),
@@ -3801,42 +3616,489 @@ impl PluginColumns {
         }
     }
 
-    /// Fills `values` (length `self.len()`) with `plugin_value` of every column
-    /// name on the row. Returns `false` when the row carries no plugin values.
-    pub(crate) fn fill_slice<'a>(
+    /// Fills `values` with the variant-level plugin values for `(variant, kind,
+    /// summary_row)` once per allele/kind group. Returns `true` if any slot was
+    /// populated.
+    pub(crate) fn fill_variant_slice<'a>(
         &self,
         values: &mut [Option<&'a str>],
         variant: &'a InputVariant,
-        tc: Option<&'a TranscriptConsequence>,
+        kind: RowKind,
+        summary_row: bool,
     ) -> bool {
-        if variant.plugin_data.is_empty() && tc.is_none_or(|row| row.plugin_data.is_empty()) {
+        values.fill(None);
+        if summary_row || variant.plugin_data.is_empty() {
             return false;
         }
-        values.fill(None);
-        let summary_row = tc.is_none() && variant.summary_terms.is_some();
-        if !summary_row {
-            let kind = RowKind::of_row(tc.map(|x| x.feature_type));
-            for (key, value) in &variant.plugin_data {
-                if let Some(slot) = self.names.get_index_of(key.as_str()) {
-                    let kinds = self.kinds[slot].as_deref();
-                    if variant_plugin_value_prints_on_kinds(key, variant, kind, kinds) {
-                        values[slot] = Some(value.as_str());
+        let mut any = false;
+        for (key, value) in &variant.plugin_data {
+            if let Some(slot) = self.names.get_index_of(key.as_str()) {
+                let kinds = self.kinds[slot].as_deref();
+                if variant_plugin_value_prints_on_kinds(key, variant, kind, kinds) {
+                    values[slot] = Some(value.as_str());
+                    any = true;
+                }
+            }
+        }
+        any
+    }
+
+    /// Overlays `tc`'s per-row plugin values on top of `values`, recording each
+    /// overwritten `(slot, previous_value)` in `saved` so [`Self::restore_row_slice`]
+    /// can undo the overlay in O(row_plugin_data.len()) without re-hashing
+    /// `variant.plugin_data`.
+    pub(crate) fn overlay_row_slice<'a>(
+        &self,
+        values: &mut [Option<&'a str>],
+        tc: Option<&'a TranscriptConsequence>,
+        saved: &mut Vec<(usize, Option<&'a str>)>,
+    ) -> bool {
+        saved.clear();
+        let Some(row) = tc else {
+            return false;
+        };
+        if row.plugin_data.is_empty() {
+            return false;
+        }
+        let mut any = false;
+        for (key, value) in &row.plugin_data {
+            if let Some(slot) = self.names.get_index_of(key.as_str()) {
+                saved.push((slot, values[slot]));
+                values[slot] = Some(value.as_str());
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Restores the slots modified by [`Self::overlay_row_slice`].
+    #[inline]
+    pub(crate) fn restore_row_slice<'a>(
+        values: &mut [Option<&'a str>],
+        saved: &mut Vec<(usize, Option<&'a str>)>,
+    ) {
+        for &(slot, prev) in saved.iter().rev() {
+            values[slot] = prev;
+        }
+        saved.clear();
+    }
+
+    /// The plugin value of the column at `column` among the `values`
+    /// [`Self::fill_variant_slice`] / [`Self::overlay_row_slice`] left.
+    #[inline]
+    pub(crate) fn value<'a>(&self, values: &[Option<&'a str>], column: usize) -> Option<&'a str> {
+        values.get(self.slots[column]).copied().flatten()
+    }
+}
+
+/// Writes `APPRIS` with the first `"principal"` replaced by `"P"` and the first
+/// `"alternative"` replaced by `"A"` (OutputFactory.pm:1625-1631), without
+/// allocating.
+fn write_appris(out: &mut Vec<u8>, v: &str) {
+    // Perl applies `s/principal/P/` then `s/alternative/A/`. Because
+    // `"alternative"` contains no `'P'`, searching outside the `"principal"`
+    // span (prefix first, then suffix) is identical and never overlaps.
+    let bytes = v.as_bytes();
+    if let Some(p) = v.find("principal") {
+        let p_end = p + "principal".len();
+        if let Some(a) = v[..p].find("alternative") {
+            let a_end = a + "alternative".len();
+            out.extend_from_slice(&bytes[..a]);
+            out.push(b'A');
+            out.extend_from_slice(&bytes[a_end..p]);
+            out.push(b'P');
+            out.extend_from_slice(&bytes[p_end..]);
+        } else if let Some(rel_a) = v[p_end..].find("alternative") {
+            let a = p_end + rel_a;
+            let a_end = a + "alternative".len();
+            out.extend_from_slice(&bytes[..p]);
+            out.push(b'P');
+            out.extend_from_slice(&bytes[p_end..a]);
+            out.push(b'A');
+            out.extend_from_slice(&bytes[a_end..]);
+        } else {
+            out.extend_from_slice(&bytes[..p]);
+            out.push(b'P');
+            out.extend_from_slice(&bytes[p_end..]);
+        }
+    } else if let Some(a) = v.find("alternative") {
+        let a_end = a + "alternative".len();
+        out.extend_from_slice(&bytes[..a]);
+        out.push(b'A');
+        out.extend_from_slice(&bytes[a_end..]);
+    } else {
+        out.extend_from_slice(bytes);
+    }
+}
+
+/// Core fields dispatched via a dense enum jump table instead of per-row `&str`
+/// matching when no `--custom` source or unflagged plugin collides with them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FastCoreField {
+    UploadedVariation,
+    Location,
+    Allele,
+    Consequence,
+    Impact,
+    Symbol,
+    Gene,
+    FeatureType,
+    Feature,
+    Biotype,
+    Exon,
+    Intron,
+    Hgvsc,
+    Hgvsp,
+    CdnaPosition,
+    CdsPosition,
+    ProteinPosition,
+    AminoAcids,
+    Codons,
+    ExistingVariation,
+    AlleleNum,
+    Distance,
+    Strand,
+    Flags,
+    Pick,
+    VariantClass,
+    SymbolSource,
+    HgncId,
+    Canonical,
+    Mane,
+    ManeSelect,
+    ManePlusClinical,
+    Tsl,
+    GencodePrimary,
+    Appris,
+    Ccds,
+    Ensp,
+    Swissprot,
+    Trembl,
+    Uniparc,
+    UniprotIsoform,
+    Hgvsg,
+    Nearest,
+}
+
+impl FastCoreField {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "Uploaded_variation" => Self::UploadedVariation,
+            "Location" => Self::Location,
+            "Allele" => Self::Allele,
+            "Consequence" => Self::Consequence,
+            "IMPACT" => Self::Impact,
+            "SYMBOL" => Self::Symbol,
+            "Gene" => Self::Gene,
+            "Feature_type" => Self::FeatureType,
+            "Feature" => Self::Feature,
+            "BIOTYPE" => Self::Biotype,
+            "EXON" => Self::Exon,
+            "INTRON" => Self::Intron,
+            "HGVSc" => Self::Hgvsc,
+            "HGVSp" => Self::Hgvsp,
+            "cDNA_position" => Self::CdnaPosition,
+            "CDS_position" => Self::CdsPosition,
+            "Protein_position" => Self::ProteinPosition,
+            "Amino_acids" => Self::AminoAcids,
+            "Codons" => Self::Codons,
+            "Existing_variation" => Self::ExistingVariation,
+            "ALLELE_NUM" => Self::AlleleNum,
+            "DISTANCE" => Self::Distance,
+            "STRAND" => Self::Strand,
+            "FLAGS" => Self::Flags,
+            "PICK" => Self::Pick,
+            "VARIANT_CLASS" => Self::VariantClass,
+            "SYMBOL_SOURCE" => Self::SymbolSource,
+            "HGNC_ID" => Self::HgncId,
+            "CANONICAL" => Self::Canonical,
+            "MANE" => Self::Mane,
+            "MANE_SELECT" => Self::ManeSelect,
+            "MANE_PLUS_CLINICAL" => Self::ManePlusClinical,
+            "TSL" => Self::Tsl,
+            "GENCODE_PRIMARY" => Self::GencodePrimary,
+            "APPRIS" => Self::Appris,
+            "CCDS" => Self::Ccds,
+            "ENSP" => Self::Ensp,
+            "SWISSPROT" => Self::Swissprot,
+            "TREMBL" => Self::Trembl,
+            "UNIPARC" => Self::Uniparc,
+            "UNIPROT_ISOFORM" => Self::UniprotIsoform,
+            "HGVSg" => Self::Hgvsg,
+            "NEAREST" => Self::Nearest,
+            _ => return None,
+        })
+    }
+
+    /// Whether every byte this field writes is guaranteed clean ASCII for VCF
+    /// CSQ subfields (generated solely from enums, integers, or static ASCII
+    /// literals — never arbitrary strings that a synthetic test could set).
+    #[inline]
+    pub(crate) fn is_always_vcf_clean(self, options: &FieldOptions) -> bool {
+        match self {
+            Self::Consequence => options.terms == Vocabulary::So,
+            Self::Impact
+            | Self::FeatureType
+            | Self::AlleleNum
+            | Self::Distance
+            | Self::Strand
+            | Self::Pick
+            | Self::Canonical
+            | Self::Mane
+            | Self::GencodePrimary => true,
+            _ => false,
+        }
+    }
+}
+
+/// Pre-compiled dispatch descriptor for one output column, resolved once when
+/// constructing the formatter.
+#[derive(Clone, Copy)]
+pub(crate) enum CompiledField {
+    /// Column is not produced under the current flags.
+    Unproduced,
+    /// Column can only be populated by a plugin (or custom source if present).
+    PurePlugin,
+    /// Core field with no custom-key or unflagged-plugin collision.
+    Core(FastCoreField),
+    /// General fallback to [`write_field_value_without_plugin`].
+    Fallback,
+}
+
+/// Pre-compiles one output column for [`VcfOutputFormatter`] / [`TabOutputFormatter`].
+pub(crate) fn compile_field(field: &str, options: &FieldOptions) -> CompiledField {
+    if !field_is_produced(field, options) {
+        return CompiledField::Unproduced;
+    }
+    if is_pure_plugin_field(field, options) {
+        return CompiledField::PurePlugin;
+    }
+    if !custom_key_spells_a_default_column(field, options)
+        && !custom_key_spells_a_flag_field(field, options)
+        && !options.unflagged_plugin_fields.iter().any(|f| f == field)
+    {
+        if let Some(core) = FastCoreField::from_name(field) {
+            return CompiledField::Core(core);
+        }
+    }
+    CompiledField::Fallback
+}
+
+/// Fast enum-dispatched equivalent of [`write_core_field_value`] for compiled
+/// core fields on non-summary rows.
+#[inline]
+pub(crate) fn write_fast_core_field(
+    out: &mut Vec<u8>,
+    field: FastCoreField,
+    variant: &InputVariant,
+    tc: Option<&TranscriptConsequence>,
+    options: &FieldOptions,
+    list_sep: &str,
+) {
+    match field {
+        FastCoreField::UploadedVariation => variant.write_uploaded_variation(out),
+        FastCoreField::Location => match genomic_shift(variant, tc, options) {
+            Some((shift, strand)) => {
+                out.extend_from_slice(variant.location_shifted(shift, strand).as_bytes())
+            }
+            None => variant.write_location(out),
+        },
+        FastCoreField::Allele => write_row_allele(out, variant, tc, options),
+        FastCoreField::Consequence => match tc {
+            Some(x) => push_joined(
+                out,
+                x.consequences.iter().map(|&term| options.terms.term(term)),
+                list_sep,
+            ),
+            None => {
+                let consequence = intergenic_row_consequence(variant);
+                out.extend_from_slice(options.terms.term(consequence).as_bytes());
+            }
+        },
+        FastCoreField::Impact => {
+            let impact = match tc {
+                Some(x) => x.impact,
+                None => intergenic_row_consequence(variant).impact(),
+            };
+            out.extend_from_slice(impact.as_str().as_bytes());
+        }
+        FastCoreField::Symbol => write_identifier(out, tc.and_then(|x| x.gene_symbol())),
+        FastCoreField::Gene => {
+            if let Some(x) = tc {
+                write_versioned_id(out, x.gene_id(), x.gene_version(), options.gene_version);
+            }
+        }
+        FastCoreField::FeatureType => push_opt(out, tc.map(|x| x.feature_type.as_str())),
+        FastCoreField::Feature => {
+            if let Some(x) = tc {
+                write_versioned_id(
+                    out,
+                    x.transcript_id(),
+                    x.transcript_version(),
+                    options.transcript_version,
+                );
+            }
+        }
+        FastCoreField::Biotype => {
+            if options.biotype
+                || tc.is_some_and(|x| x.feature_type == FeatureType::RegulatoryFeature)
+            {
+                push_opt(out, tc.and_then(|x| x.biotype()));
+            }
+        }
+        FastCoreField::Exon => push_opt(out, tc.and_then(|x| x.exon.as_deref())),
+        FastCoreField::Intron => push_opt(out, tc.and_then(|x| x.intron.as_deref())),
+        FastCoreField::Hgvsc => {
+            if options.hgvs {
+                push_opt(out, tc.and_then(|x| x.hgvsc.as_deref()));
+            }
+        }
+        FastCoreField::Hgvsp => {
+            if options.hgvs {
+                if let Some(v) = tc.and_then(|x| x.hgvsp.as_deref()) {
+                    if options.no_escape {
+                        out.extend_from_slice(v.as_bytes());
+                    } else {
+                        push_joined(out, v.split('='), "%3D");
                     }
                 }
             }
         }
-        for (key, value) in tc.iter().flat_map(|row| &row.plugin_data) {
-            if let Some(slot) = self.names.get_index_of(key.as_str()) {
-                values[slot] = Some(value.as_str());
+        FastCoreField::CdnaPosition => write_position_column(
+            out,
+            tc.and_then(|x| match own_span_positions(x, options) {
+                Some(own) => own.cdna.as_deref(),
+                None => x.cdna_position.as_deref(),
+            }),
+            tc.and_then(|x| x.cdna_total)
+                .filter(|_| options.total_length),
+        ),
+        FastCoreField::CdsPosition => write_position_column(
+            out,
+            tc.and_then(|x| match own_span_positions(x, options) {
+                Some(own) => own.cds.as_deref(),
+                None => x.cds_position.as_deref(),
+            }),
+            tc.and_then(|x| x.cds_total)
+                .filter(|_| options.total_length),
+        ),
+        FastCoreField::ProteinPosition => write_position_column(
+            out,
+            tc.and_then(|x| match own_span_positions(x, options) {
+                Some(own) => own.protein.as_deref(),
+                None => x.protein_position.as_deref(),
+            }),
+            tc.and_then(|x| x.protein_total)
+                .filter(|_| options.total_length),
+        ),
+        FastCoreField::AminoAcids => push_opt(out, tc.and_then(|x| x.amino_acids.as_deref())),
+        FastCoreField::Codons => push_opt(out, tc.and_then(|x| x.codons.as_deref())),
+        FastCoreField::ExistingVariation => push_joined(
+            out,
+            variant.existing_variation.iter().map(String::as_str),
+            list_sep,
+        ),
+        FastCoreField::AlleleNum => push_decimal(
+            out,
+            u64::from(
+                variant
+                    .allele_num
+                    .unwrap_or(variant.allele_index as u32 + 1),
+            ),
+        ),
+        FastCoreField::Distance => {
+            if let Some(d) = tc
+                .filter(|x| options.distance_shown(x))
+                .and_then(|x| x.distance)
+            {
+                push_decimal(out, d);
             }
         }
-        true
-    }
-
-    /// The plugin value of the column at `column` among the `values`
-    /// [`Self::fill_slice`] left.
-    pub(crate) fn value<'a>(&self, values: &[Option<&'a str>], column: usize) -> Option<&'a str> {
-        values.get(self.slots[column]).copied().flatten()
+        FastCoreField::Strand => {
+            if let Some(x) = tc {
+                if x.feature_type != FeatureType::RegulatoryFeature
+                    && !(variant.is_structural && x.feature_type == FeatureType::MotifFeature)
+                {
+                    push_signed(out, i64::from(x.strand));
+                }
+            }
+        }
+        FastCoreField::Flags => {
+            if let Some(x) = tc {
+                push_joined(
+                    out,
+                    x.flags()
+                        .iter()
+                        .filter(|f| f.starts_with("cds_"))
+                        .map(String::as_str),
+                    list_sep,
+                );
+            }
+        }
+        FastCoreField::Pick => {
+            let picked = tc.map_or(variant.intergenic_pick, |x| x.picked);
+            if options.include_pick && picked {
+                out.push(b'1');
+            }
+        }
+        FastCoreField::VariantClass => out.extend_from_slice(variant.class_so_term().as_bytes()),
+        FastCoreField::SymbolSource => {
+            write_identifier(out, tc.and_then(|x| x.gene_symbol_source()))
+        }
+        FastCoreField::HgncId => write_identifier(out, tc.and_then(|x| x.hgnc_id())),
+        FastCoreField::Canonical => {
+            if tc.is_some_and(|x| x.canonical) {
+                out.extend_from_slice(b"YES");
+            }
+        }
+        FastCoreField::Mane => {
+            let select = options.mane_select && tc.is_some_and(|x| x.mane_select().is_some());
+            let plus_clinical =
+                options.mane_plus_clinical && tc.is_some_and(|x| x.mane_plus_clinical().is_some());
+            let sets = [
+                select.then_some("MANE_Select"),
+                plus_clinical.then_some("MANE_Plus_Clinical"),
+            ];
+            push_joined(out, sets.into_iter().flatten(), list_sep);
+        }
+        FastCoreField::ManeSelect => push_opt(
+            out,
+            tc.and_then(|x| x.mane_select()).filter(|v| perl_true(v)),
+        ),
+        FastCoreField::ManePlusClinical => push_opt(
+            out,
+            tc.and_then(|x| x.mane_plus_clinical())
+                .filter(|v| perl_true(v)),
+        ),
+        FastCoreField::Tsl => push_opt(out, tc.and_then(|x| x.tsl())),
+        FastCoreField::GencodePrimary => {
+            if tc.is_some_and(|x| x.gencode_primary()) {
+                out.push(b'1');
+            }
+        }
+        FastCoreField::Appris => {
+            if let Some(v) = tc.and_then(|x| x.appris()).filter(|v| perl_true(v)) {
+                write_appris(out, v);
+            }
+        }
+        FastCoreField::Ccds => write_identifier(out, tc.and_then(|x| x.ccds())),
+        FastCoreField::Ensp => write_identifier(out, tc.and_then(|x| x.protein_id()).as_deref()),
+        FastCoreField::Swissprot => {
+            write_identifier_list(out, tc.and_then(|x| x.swissprot()), list_sep)
+        }
+        FastCoreField::Trembl => write_identifier_list(out, tc.and_then(|x| x.trembl()), list_sep),
+        FastCoreField::Uniparc => {
+            write_identifier_list(out, tc.and_then(|x| x.uniparc()), list_sep)
+        }
+        FastCoreField::UniprotIsoform => {
+            write_identifier_list(out, tc.and_then(|x| x.uniprot_isoform()), list_sep)
+        }
+        FastCoreField::Hgvsg => push_opt(out, variant.hgvsg.as_deref()),
+        FastCoreField::Nearest => {
+            if let Some(values) = variant.nearest.as_deref() {
+                push_joined(out, values.iter().map(String::as_str), list_sep);
+            }
+        }
     }
 }
 
@@ -6801,13 +7063,11 @@ mod tests {
         assert!(extra_keys(&variant, Some(&written), &options).contains(&"VPlugin"));
     }
 
-    /// [`PluginColumns::fill_slice`] leaves under every column what `plugin_value`
-    /// reads for it, and [`write_field_value_without_plugin`] writes a column
-    /// without one as [`write_field_value`] does: on a row of each kind, the
-    /// intergenic row and a `--summary` row, for a row's value over the
-    /// record's, a record's value off the kinds its plugin does not run on, a
-    /// key kept to the intergenic row, a key naming a fixed column, a key no
-    /// column names and a column listed twice.
+    /// Two-phase [`PluginColumns::fill_variant_slice`] +
+    /// [`PluginColumns::overlay_row_slice`] + [`PluginColumns::restore_row_slice`]
+    /// leaves under every column what `plugin_value` reads for it across
+    /// multi-row overlays and variant transitions, and
+    /// [`write_field_value_without_plugin`] matches [`write_field_value`].
     #[test]
     fn plugin_columns_read_what_plugin_value_reads() {
         let options = FieldOptions {
@@ -6873,6 +7133,10 @@ mod tests {
                 &[("Gene", "plugin gene"), ("RowOnly", "r"), ("Unlisted", "y")],
             ),
             row(
+                FeatureType::Transcript,
+                &[("VPlugin", "row2"), ("RowOnly", "r2")],
+            ),
+            row(
                 FeatureType::RegulatoryFeature,
                 &[("VPlugin", "row"), ("WPlugin", "row w"), ("UPlugin", "")],
             ),
@@ -6884,10 +7148,21 @@ mod tests {
         bare.plugin_data.clear();
 
         let mut values = vec![None; plugin_columns.len()];
+        let mut saved = Vec::new();
         let mut checked = 0;
         for record in [&variant, &summary, &bare] {
+            let mut cached_kind: Option<(RowKind, bool)> = None;
+            let mut var_has_plugins = false;
             for tc in rows.iter().map(Some).chain([None]) {
-                let has_any = plugin_columns.fill_slice(&mut values, record, tc);
+                let kind = RowKind::of_row(tc.map(|x| x.feature_type));
+                let summary_row = tc.is_none() && record.summary_terms.is_some();
+                if cached_kind != Some((kind, summary_row)) {
+                    var_has_plugins =
+                        plugin_columns.fill_variant_slice(&mut values, record, kind, summary_row);
+                    cached_kind = Some((kind, summary_row));
+                }
+                let row_has_plugins = plugin_columns.overlay_row_slice(&mut values, tc, &mut saved);
+                let has_any = var_has_plugins || row_has_plugins;
                 for (at, column) in columns.iter().enumerate() {
                     let read = plugin_value(column, record, tc, &options);
                     let got = if has_any {
@@ -6914,9 +7189,146 @@ mod tests {
                     }
                     checked += usize::from(read.is_some());
                 }
+                if !saved.is_empty() {
+                    PluginColumns::restore_row_slice(&mut values, &mut saved);
+                }
             }
         }
         assert!(checked > 20, "{checked} plugin values read");
+    }
+
+    #[test]
+    fn compile_field_and_fast_core_match_general_writer() {
+        let mut options = attribute_options();
+        options.hgvs = true;
+        options.hgvsg = true;
+        options.numbers = true;
+        options.nearest = true;
+        options.allele_number = true;
+        options.check_existing = true;
+        options.include_pick = true;
+        options.mane = true;
+        options.mane_select = true;
+        options.mane_plus_clinical = true;
+        options.biotype = true;
+        options.variant_class = true;
+        options.canonical = true;
+        options.symbol = true;
+        options.tsl = true;
+        options.appris = true;
+        options.gencode_primary = true;
+        options.ccds = true;
+        options.protein = true;
+        options.uniprot = true;
+        let mut variant =
+            InputVariant::new("21".into(), 1_005, 1_005, b"A".to_vec(), b"G".to_vec());
+        variant.variant_class = VariantClass::Snv;
+        variant.hgvsg = Some("21:g.1005A>G".to_string());
+        variant.nearest = Some(vec!["GENE1".to_string(), "GENE2".to_string()]);
+        variant.existing_variation = vec!["rs1".to_string(), "rs2".to_string()];
+        let mut tc = ndufv3_consequence();
+        tc.consequences = smallvec::smallvec![
+            Consequence::MissenseVariant,
+            Consequence::SpliceRegionVariant
+        ];
+        tc.picked = true;
+        tc.canonical = true;
+        tc.hgvsc = Some("ENST00000354250:c.10A>G".to_string());
+        tc.hgvsp = Some("ENSP00000346218:p.Val4=".to_string());
+        tc.distance = Some(42);
+        let mut reg = TranscriptConsequence::default();
+        reg.feature_type = FeatureType::RegulatoryFeature;
+        reg.feature_id = Some(Arc::from("ENSR1"));
+        reg.consequences = smallvec::smallvec![Consequence::RegulatoryRegionVariant];
+
+        let all_core = [
+            "Uploaded_variation",
+            "Location",
+            "Allele",
+            "Consequence",
+            "IMPACT",
+            "SYMBOL",
+            "Gene",
+            "Feature_type",
+            "Feature",
+            "BIOTYPE",
+            "EXON",
+            "INTRON",
+            "HGVSc",
+            "HGVSp",
+            "cDNA_position",
+            "CDS_position",
+            "Protein_position",
+            "Amino_acids",
+            "Codons",
+            "Existing_variation",
+            "ALLELE_NUM",
+            "DISTANCE",
+            "STRAND",
+            "FLAGS",
+            "PICK",
+            "VARIANT_CLASS",
+            "SYMBOL_SOURCE",
+            "HGNC_ID",
+            "CANONICAL",
+            "MANE",
+            "MANE_SELECT",
+            "MANE_PLUS_CLINICAL",
+            "TSL",
+            "GENCODE_PRIMARY",
+            "APPRIS",
+            "CCDS",
+            "ENSP",
+            "SWISSPROT",
+            "TREMBL",
+            "UNIPARC",
+            "UNIPROT_ISOFORM",
+            "HGVSg",
+            "NEAREST",
+        ];
+        for name in all_core {
+            let compiled = compile_field(name, &options);
+            let CompiledField::Core(core) = compiled else {
+                panic!("expected CompiledField::Core for {name}");
+            };
+            for row in [Some(&tc), Some(&reg), None] {
+                for sep in ["&", ","] {
+                    let mut fast = Vec::new();
+                    write_fast_core_field(&mut fast, core, &variant, row, &options, sep);
+                    let mut general = Vec::new();
+                    write_field_value_without_plugin(
+                        &mut general,
+                        name,
+                        &variant,
+                        row,
+                        &options,
+                        sep,
+                    );
+                    let expected = if name == "Consequence" && sep == "&" {
+                        String::from_utf8(general).unwrap().replace(',', "&")
+                    } else {
+                        String::from_utf8(general).unwrap()
+                    };
+                    let got = String::from_utf8(fast).unwrap();
+                    assert_eq!(got, expected, "field={name} sep={sep} row={row:?}");
+                    if sep == "&" && core.is_always_vcf_clean(&options) {
+                        assert!(
+                            got.bytes().all(|b| b.is_ascii()
+                                && b >= 0x21
+                                && !matches!(b, b',' | b';' | b'=' | b'|' | b'%')),
+                            "clean field {name} emitted non-clean bytes: {got:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Custom/unflagged collision falls back instead of compiling as Core.
+        let mut colliding = options.clone();
+        colliding.unflagged_plugin_fields = Arc::from(["SYMBOL".to_string()]);
+        assert!(matches!(
+            compile_field("SYMBOL", &colliding),
+            CompiledField::Fallback
+        ));
     }
 
     /// Under a key two plugins write, the one loaded later stands on a row
@@ -7994,6 +8406,10 @@ mod tests {
             ("principal1", "P1"),
             ("alternative2", "A2"),
             ("principal4", "P4"),
+            ("principalternative", "Pternative"),
+            ("principalternative_alternative1", "Pternative_A1"),
+            ("alternative_principal1", "A_P1"),
+            ("principal1_alternative2", "P1_A2"),
         ] {
             edit_transcript(&mut tc, |t| t.appris = Some(raw.to_string()));
             assert_eq!(value("APPRIS", &tc, &options), printed, "{raw}");

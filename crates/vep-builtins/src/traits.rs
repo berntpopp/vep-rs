@@ -114,6 +114,53 @@ pub struct RunContext<'a> {
     pub plugin_dirs: &'a [String],
 }
 
+/// Thread-local buffer for holding stderr lines emitted by `print_on_stderr`
+/// during parallel chunk execution so they replay in exact `(plugin, chunk)`
+/// order, matching single-threaded execution.
+pub(crate) mod stderr_hold {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HELD: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn record_if_held(line: &str) -> bool {
+        HELD.with(|slot| {
+            if let Some(buf) = slot.borrow_mut().as_mut() {
+                buf.push(line.to_string());
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub(crate) fn holding<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        struct Guard(Option<Option<Vec<String>>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    HELD.with(|slot| *slot.borrow_mut() = prev);
+                }
+            }
+        }
+        let prev = HELD.with(|slot| slot.borrow_mut().replace(Vec::new()));
+        let mut guard = Guard(Some(prev));
+        let value = f();
+        let prev = guard.0.take().flatten();
+        let captured = HELD
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), prev))
+            .unwrap_or_default();
+        (value, captured)
+    }
+
+    pub(crate) fn flush(lines: Vec<String>) {
+        for line in lines {
+            super::print_on_stderr(&line);
+        }
+    }
+}
+
 /// Prints `line` on standard error alone, the channel a bare `warn` in an
 /// Ensembl VEP plugin reaches: printed under `--quiet` too and never in the
 /// warnings file, which carries the run's own warnings and is compared with
@@ -121,7 +168,9 @@ pub struct RunContext<'a> {
 /// called [`vep_core::stderr::drop_refused_writes`], as the `vep` binary does;
 /// in any other process the line is written as `eprintln!` writes it.
 pub(crate) fn print_on_stderr(line: &str) {
-    vep_core::stderr::write(format_args!("{line}\n"));
+    if !stderr_hold::record_if_held(line) {
+        vep_core::stderr::write(format_args!("{line}\n"));
+    }
 }
 
 /// [`print_on_stderr`] of `WARNING: <text>`, the shape of most such lines.
@@ -609,8 +658,22 @@ pub(crate) fn run_into_map<P: BuiltinPlugin + ?Sized>(
     Ok(result)
 }
 
+/// Flushes per-chunk stderr lines in chunk order and returns the first error.
+fn finish_parallel_chunks(
+    results: Vec<(Result<(), PluginError>, Vec<String>)>,
+) -> Result<(), PluginError> {
+    let mut first_err = None;
+    for (res, stderr_lines) in results {
+        stderr_hold::flush(stderr_lines);
+        if first_err.is_none() && res.is_err() {
+            first_err = Some(res);
+        }
+    }
+    first_err.unwrap_or(Ok(()))
+}
+
 /// Runs [`BuiltinPlugin::annotate_chunk`] across `variants` in parallel chunks,
-/// preserving warning order and returning the first error in variant order.
+/// preserving warning and stderr order and returning the first error in variant order.
 pub(crate) fn annotate_in_chunks<P: BuiltinPlugin + ?Sized>(
     plugin: &P,
     variants: &mut [InputVariant],
@@ -620,18 +683,18 @@ pub(crate) fn annotate_in_chunks<P: BuiltinPlugin + ?Sized>(
     if variants.len() <= 64 || threads == 1 {
         return plugin.annotate_chunk(variants, 0, data);
     }
-    let chunk_len = (variants.len() / (threads * 4)).clamp(64, 512);
-    map_in_order(
+    let chunk_len = variants.len().div_ceil(threads * 2).clamp(64, 512);
+    let results = map_in_order(
         variants.par_chunks_mut(chunk_len).enumerate(),
-        |(chunk_idx, chunk)| plugin.annotate_chunk(chunk, chunk_idx * chunk_len, data),
-    )
-    .into_iter()
-    .find(Result::is_err)
-    .unwrap_or(Ok(()))
+        |(chunk_idx, chunk)| {
+            stderr_hold::holding(|| plugin.annotate_chunk(chunk, chunk_idx * chunk_len, data))
+        },
+    );
+    finish_parallel_chunks(results)
 }
 
 /// Runs [`BuiltinPlugin::run_chunk`] across `variants` in parallel chunks,
-/// preserving warning order and returning the first error in variant order.
+/// preserving warning and stderr order and returning the first error in variant order.
 pub(crate) fn run_chunk_in_parallel<P: BuiltinPlugin + ?Sized>(
     plugin: &P,
     variants: &mut [InputVariant],
@@ -640,27 +703,43 @@ pub(crate) fn run_chunk_in_parallel<P: BuiltinPlugin + ?Sized>(
     if variants.len() <= 64 || threads == 1 {
         return plugin.run_chunk(variants);
     }
-    let chunk_len = (variants.len() / (threads * 4)).clamp(64, 512);
-    map_in_order(variants.par_chunks_mut(chunk_len), |chunk| {
-        plugin.run_chunk(chunk)
-    })
-    .into_iter()
-    .find(Result::is_err)
-    .unwrap_or(Ok(()))
+    let chunk_len = variants.len().div_ceil(threads * 2).clamp(64, 512);
+    let results = map_in_order(variants.par_chunks_mut(chunk_len), |chunk| {
+        stderr_hold::holding(|| plugin.run_chunk(chunk))
+    });
+    finish_parallel_chunks(results)
 }
 
 /// The default [`BuiltinPlugin::run_batch`] with the variants spread over the
-/// current rayon pool, for a plugin whose `run` reads shared data alone: the
-/// fields, the warnings and the failure returned are the serial default's,
-/// the first failure in variant order (`map_in_order`).
+/// current rayon pool in coarse chunks, preserving warnings, stderr, and first
+/// failure in variant order.
 pub(crate) fn run_batch_in_parallel<P: BuiltinPlugin + ?Sized>(
     plugin: &P,
     variants: &mut [InputVariant],
 ) -> Result<(), PluginError> {
-    map_in_order(variants.par_iter_mut(), |variant| run_rows(plugin, variant))
-        .into_iter()
-        .find(Result::is_err)
-        .unwrap_or(Ok(()))
+    let threads = rayon::current_num_threads().max(1);
+    if variants.len() <= 64 || threads == 1 {
+        let mut first_err = None;
+        for variant in variants.iter_mut() {
+            if let Err(err) = run_rows(plugin, variant) {
+                first_err.get_or_insert(err);
+            }
+        }
+        return first_err.map_or(Ok(()), Err);
+    }
+    let chunk_len = variants.len().div_ceil(threads * 2).clamp(64, 512);
+    let results = map_in_order(variants.par_chunks_mut(chunk_len), |chunk| {
+        stderr_hold::holding(|| {
+            let mut first_err = None;
+            for variant in chunk.iter_mut() {
+                if let Err(err) = run_rows(plugin, variant) {
+                    first_err.get_or_insert(err);
+                }
+            }
+            first_err.map_or(Ok(()), Err)
+        })
+    });
+    finish_parallel_chunks(results)
 }
 
 /// The default reading of [`BuiltinPlugin::remote_data_file`]: the URL
@@ -1183,5 +1262,39 @@ mod tests {
         };
         assert_eq!(marked(&variants[0]), [true, false, true, false]);
         assert_eq!(marked(&variants[1]), [true]);
+    }
+
+    #[test]
+    fn stderr_hold_captures_lines_in_order() {
+        let ((), lines) = stderr_hold::holding(|| {
+            print_on_stderr("first line");
+            print_on_stderr("second line");
+        });
+        assert_eq!(lines, vec!["first line", "second line"]);
+    }
+
+    #[test]
+    fn stderr_hold_nested_and_panic_unwind() {
+        let (inner_lines, outer_lines) = stderr_hold::holding(|| {
+            print_on_stderr("outer-before");
+            let ((), inner) = stderr_hold::holding(|| {
+                print_on_stderr("inner-line");
+            });
+            print_on_stderr("outer-after");
+            let panicked = std::panic::catch_unwind(|| {
+                let _ = stderr_hold::holding(|| {
+                    print_on_stderr("panicking-inner");
+                    panic!("boom");
+                });
+            });
+            assert!(panicked.is_err());
+            print_on_stderr("outer-after-panic");
+            inner
+        });
+        assert_eq!(inner_lines, vec!["inner-line"]);
+        assert_eq!(
+            outer_lines,
+            vec!["outer-before", "outer-after", "outer-after-panic"]
+        );
     }
 }

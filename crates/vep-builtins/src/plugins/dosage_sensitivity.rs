@@ -128,30 +128,23 @@ impl DosageSensitivityPlugin {
         Ok(scores)
     }
 
-    /// The table's symbol for the row's gene: the row's own symbol when the
-    /// table lists it, else the clone-based symbol its gene id maps to, else
-    /// the row's symbol as it stands (`DosageSensitivity.pm:169-174`).
-    fn table_symbol<'a>(&self, tc: &'a TranscriptConsequence) -> Option<&'a str> {
-        let symbol = tc.gene_symbol();
-        if symbol.is_some_and(|symbol| self.scores.contains_key(symbol)) {
-            return symbol;
-        }
-        SYMBOL_REMAP
-            .iter()
-            .find(|(gene_id, _)| *gene_id == tc.gene_id())
-            .map(|(_, clone_symbol)| *clone_symbol)
-            .or(symbol)
-    }
-
     /// The cells the row prints (`DosageSensitivity.pm:169-180`): its gene's
     /// table line, or none when the gene has no symbol or no line, or when
     /// `cover=1` and the variant does not span the transcript.
     fn gene_cells(&self, tc: &TranscriptConsequence, variant: &InputVariant) -> Option<&Cells> {
-        let symbol = self.table_symbol(tc)?;
         if self.cover && !covers_transcript(variant, tc) {
             return None;
         }
-        self.scores.get(symbol)
+        if let Some(symbol) = tc.gene_symbol() {
+            if let Some(cells) = self.scores.get(symbol) {
+                return Some(cells);
+            }
+        }
+        let clone_symbol = SYMBOL_REMAP
+            .iter()
+            .find(|(gene_id, _)| *gene_id == tc.gene_id())
+            .map(|(_, clone_symbol)| *clone_symbol)?;
+        self.scores.get(clone_symbol)
     }
 }
 
@@ -240,8 +233,10 @@ impl BuiltinPlugin for DosageSensitivityPlugin {
                     continue;
                 };
                 let tc = &mut variant.transcript_consequences[idx];
-                tc.plugin_empty_strings
-                    .retain(|key| key != P_HAPLO && key != P_TRIPLO);
+                if !tc.plugin_empty_strings.is_empty() {
+                    tc.plugin_empty_strings
+                        .retain(|key| key != P_HAPLO && key != P_TRIPLO);
+                }
                 tc.plugin_data.reserve(2);
                 for (field, cell) in fields_of(cells) {
                     if cell == Some("") {
@@ -648,13 +643,18 @@ mod tests {
     #[test]
     fn stable_id_remap_covers_the_fourteen_clone_symbols() {
         let dir = tempfile::tempdir().unwrap();
-        let plugin = plugin(dir.path(), None);
+        let mut plugin = plugin(dir.path(), None);
         assert_eq!(SYMBOL_REMAP.len(), 14);
         for (gene_id, clone_symbol) in SYMBOL_REMAP {
+            plugin
+                .scores
+                .entry(clone_symbol.to_string())
+                .or_insert_with(|| (Some(clone_symbol.to_string()), None));
+            let expected = plugin.scores.get(clone_symbol);
             let tc = row(Some("AC006946.1"), gene_id, 100, 200);
-            assert_eq!(plugin.table_symbol(&tc), Some(clone_symbol), "{gene_id}");
+            assert_eq!(plugin.gene_cells(&tc, &snv(150)), expected, "{gene_id}");
             let tc = row(None, gene_id, 100, 200);
-            assert_eq!(plugin.table_symbol(&tc), Some(clone_symbol), "{gene_id}");
+            assert_eq!(plugin.gene_cells(&tc, &snv(150)), expected, "{gene_id}");
         }
         let remapped = row(Some("AC006946.1"), "ENSG00000235478", 100, 200);
         assert_eq!(

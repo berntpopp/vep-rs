@@ -4168,6 +4168,20 @@ impl AnnotationResources {
         !self.builtin_plugins.is_empty() || self.dylib_plugins.plugin_count() > 0
     }
 
+    /// Whether built-in plugins can fuse into a single chunk pass with
+    /// annotation and rendering (chunk-capable built-ins only, no dylib
+    /// plugins, no `--custom` sources).
+    pub(crate) fn can_fuse_builtin_plugins(&self) -> bool {
+        !self.builtin_plugins.is_empty()
+            && self.dylib_plugins.plugin_count() == 0
+            && !self.custom_sources_active()
+            && self.builtin_plugins.all_chunk_capable()
+    }
+
+    pub(crate) fn builtin_plugins(&self) -> &vep_builtins::BuiltinRegistry {
+        &self.builtin_plugins
+    }
+
     /// Whether any `--custom` source annotates a batch; like a plugin, a
     /// source sees a whole batch at once.
     pub(crate) fn custom_sources_active(&self) -> bool {
@@ -4331,6 +4345,12 @@ pub(crate) struct BatchPrefetch {
     pub(crate) transcripts: Arc<BatchTranscripts>,
 }
 
+impl BatchPrefetch {
+    pub(crate) fn take_plugins(&mut self) -> Option<vep_builtins::PluginPrefetch> {
+        self.plugins.take()
+    }
+}
+
 /// Reads ahead a batch's sources in parallel on `pool`, the pool `--fork`
 /// sized and never rayon's global one, under one `join` tree: the variation
 /// windows (when `variation` asks; the `--check_frequency` stage reads its own
@@ -4474,13 +4494,23 @@ impl RecordWarnings {
     /// record it names, and one naming no record of the slice among those
     /// that follow the records' warnings.
     pub(crate) fn place(&mut self, variants: &[InputVariant], held: Vec<Held>) {
+        self.place_with_ids(variants.iter().map(|v| v.input_record), held);
+    }
+
+    /// Same as [`Self::place`] using pre-extracted `input_record` IDs so a
+    /// fused pass can free variants on worker threads before placing warnings.
+    pub(crate) fn place_by_ids(&mut self, input_records: &[u64], held: Vec<Held>) {
+        self.place_with_ids(input_records.iter().copied(), held);
+    }
+
+    fn place_with_ids(&mut self, input_records: impl Iterator<Item = u64>, held: Vec<Held>) {
         if held.is_empty() {
             return;
         }
         let mut first_of_record: HashMap<u64, usize> = HashMap::new();
-        for (index, variant) in variants.iter().enumerate() {
-            if variant.input_record != 0 {
-                first_of_record.entry(variant.input_record).or_insert(index);
+        for (index, record_id) in input_records.enumerate() {
+            if record_id != 0 {
+                first_of_record.entry(record_id).or_insert(index);
             }
         }
         for Held { input_record, text } in held {
@@ -5173,6 +5203,89 @@ pub(crate) fn intergenic_shift(
     Some(shifted.map_or(0, |(start, _)| start - variant.start))
 }
 
+/// Runs only the consequence annotation pass (without plugins or custom
+/// sources) and `apply_record_rules`, returning the consequence warnings.
+pub(crate) fn annotate_consequences_only(
+    batch: &mut [InputVariant],
+    resources: &AnnotationResources,
+    transcripts: &BatchTranscripts,
+    pool: &ThreadPool,
+    use_parallel: bool,
+    stats: &PipelineStats,
+    stats_enabled: bool,
+) -> anyhow::Result<RecordWarnings> {
+    let failure = ReadFailure::default();
+    // The events each variant's annotation raised, under the variant's index:
+    // held on the thread that annotates it, so the pass reports them in record
+    // order and not as its threads reach them.
+    let drawn: Mutex<Vec<(usize, String)>> = Mutex::default();
+    let run_one = |index: usize, variant: &mut InputVariant| -> u64 {
+        let (csqs, events) = crate::warnings::holding_events(|| {
+            annotate_one(variant, resources, transcripts, &failure)
+        });
+        if !events.is_empty() {
+            drawn
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(events.into_iter().map(|text| (index, text)));
+        }
+        csqs
+    };
+    if use_parallel {
+        if stats_enabled {
+            let (vars, csqs) = pool.install(|| {
+                batch
+                    .par_iter_mut()
+                    .with_min_len(32)
+                    .enumerate()
+                    .map(|(index, v)| (1u64, run_one(index, v)))
+                    .reduce(|| (0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1))
+            });
+            stats.variants_processed.fetch_add(vars, Ordering::Relaxed);
+            stats
+                .consequences_calculated
+                .fetch_add(csqs, Ordering::Relaxed);
+        } else {
+            pool.install(|| {
+                batch
+                    .par_iter_mut()
+                    .with_min_len(32)
+                    .enumerate()
+                    .for_each(|(index, v)| {
+                        run_one(index, v);
+                    });
+            });
+        }
+    } else if stats_enabled {
+        let mut vars = 0u64;
+        let mut csqs = 0u64;
+        for (index, v) in batch.iter_mut().enumerate() {
+            csqs += run_one(index, v);
+            vars += 1;
+        }
+        stats.variants_processed.fetch_add(vars, Ordering::Relaxed);
+        stats
+            .consequences_calculated
+            .fetch_add(csqs, Ordering::Relaxed);
+    } else {
+        batch.iter_mut().enumerate().for_each(|(index, v)| {
+            run_one(index, v);
+        });
+    }
+    let mut warnings = RecordWarnings::default();
+    for (index, text) in drawn
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    {
+        warnings.push(index, text);
+    }
+    // A read failure the lookups recorded ends the run before this batch is
+    // rendered.
+    check_variation_reads(&failure)?;
+    apply_record_rules(batch, None);
+    Ok(warnings)
+}
+
 /// Annotate a batch of variants, optionally in parallel using rayon.
 ///
 /// When `use_parallel` is true, uses `par_iter_mut` to distribute annotation
@@ -5198,7 +5311,7 @@ pub(crate) fn intergenic_shift(
 /// (`vep_core::warning_hold`) and none reaches the warnings file ahead of the
 /// batch.
 pub(crate) fn annotate_batch(
-    batch: &mut Vec<InputVariant>,
+    batch: &mut [InputVariant],
     resources: &AnnotationResources,
     pool: &ThreadPool,
     use_parallel: bool,
@@ -5219,76 +5332,15 @@ pub(crate) fn annotate_batch(
     // thread that runs each pass.
     let mut held: Vec<Held> = Vec::new();
 
-    let failure = ReadFailure::default();
-    // The events each variant's annotation raised, under the variant's index:
-    // held on the thread that annotates it, so the pass reports them in record
-    // order and not as its threads reach them.
-    let drawn: Mutex<Vec<(usize, String)>> = Mutex::default();
-    let annotate_one = |index: usize, variant: &mut InputVariant| -> u64 {
-        let (csqs, events) = crate::warnings::holding_events(|| {
-            annotate_one(variant, resources, transcripts, &failure)
-        });
-        if !events.is_empty() {
-            drawn
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .extend(events.into_iter().map(|text| (index, text)));
-        }
-        csqs
-    };
-
-    if use_parallel {
-        if stats_enabled {
-            let (vars, csqs) = pool.install(|| {
-                batch
-                    .par_iter_mut()
-                    .with_min_len(32)
-                    .enumerate()
-                    .map(|(index, v)| (1u64, annotate_one(index, v)))
-                    .reduce(|| (0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1))
-            });
-            stats.variants_processed.fetch_add(vars, Ordering::Relaxed);
-            stats
-                .consequences_calculated
-                .fetch_add(csqs, Ordering::Relaxed);
-        } else {
-            pool.install(|| {
-                batch
-                    .par_iter_mut()
-                    .with_min_len(32)
-                    .enumerate()
-                    .for_each(|(index, v)| {
-                        annotate_one(index, v);
-                    });
-            });
-        }
-    } else if stats_enabled {
-        let mut vars = 0u64;
-        let mut csqs = 0u64;
-        for (index, v) in batch.iter_mut().enumerate() {
-            csqs += annotate_one(index, v);
-            vars += 1;
-        }
-        stats.variants_processed.fetch_add(vars, Ordering::Relaxed);
-        stats
-            .consequences_calculated
-            .fetch_add(csqs, Ordering::Relaxed);
-    } else {
-        batch.iter_mut().enumerate().for_each(|(index, v)| {
-            annotate_one(index, v);
-        });
-    }
-    let mut warnings = RecordWarnings::default();
-    for (index, text) in drawn
-        .into_inner()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-    {
-        warnings.push(index, text);
-    }
-    // A read failure the lookups recorded ends the run before this batch is
-    // rendered.
-    check_variation_reads(&failure)?;
-    apply_record_rules(batch, None);
+    let mut warnings = annotate_consequences_only(
+        batch,
+        resources,
+        transcripts,
+        pool,
+        use_parallel,
+        stats,
+        stats_enabled,
+    )?;
     let annotation_elapsed = annotation_phase_start.elapsed();
     debug!(
         batch_size = batch_len,
@@ -10386,7 +10438,9 @@ mod tests {
     fn annotate_variant_reserves_its_rows_once_and_keeps_the_search_order() {
         let config = vep_effects::EffectsConfig::default();
         let cases = [
-            (1, 16),
+            (1, TRANSCRIPT_ROWS_CAPACITY),
+            (TRANSCRIPT_ROWS_CAPACITY, TRANSCRIPT_ROWS_CAPACITY),
+            (TRANSCRIPT_ROWS_CAPACITY + 1, TRANSCRIPT_ROWS_CAPACITY * 2),
             (16, 16),
             (17, 32),
             (OVERLAPPING_INLINE, 32),

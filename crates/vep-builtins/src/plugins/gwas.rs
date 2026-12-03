@@ -28,12 +28,14 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+use bstr::ByteSlice;
 use indexmap::IndexMap;
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 use crate::params::{Grammar, PluginParams};
 use crate::tabix::allele_match::{dashed, minimal_forms};
-use crate::tabix::{lossy_text, BoundedLines};
+use crate::tabix::{lossy_text, BoundedLines, MAX_LINE_BYTES};
 use crate::traits::{BuiltinPlugin, PluginError};
 use vep_core::allele_trim::{trim_directions, trim_sequences, CaseRule};
 use vep_core::codon::reverse_complement;
@@ -197,7 +199,7 @@ impl GwasPlugin {
     fn open_maybe_gzipped(path: &str) -> Result<Box<dyn BufRead>, PluginError> {
         let file = std::fs::File::open(path)
             .map_err(|e| PluginError::Init(format!("GWAS: failed to open {path}: {e}")))?;
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
         // A file too short for the magic is not gzip, and a read failure
         // surfaces from the header read that follows.
         let gzipped = reader
@@ -205,7 +207,7 @@ impl GwasPlugin {
             .is_ok_and(|head| head.starts_with(&[0x1f, 0x8b]));
         if gzipped {
             let decoder = flate2::read::MultiGzDecoder::new(reader);
-            Ok(Box::new(BufReader::new(decoder)))
+            Ok(Box::new(BufReader::with_capacity(256 * 1024, decoder)))
         } else {
             Ok(Box::new(reader))
         }
@@ -367,24 +369,12 @@ impl GwasPlugin {
         (chrs.len() == starts.len()).then(|| chrs.into_iter().zip(starts).collect())
     }
 
-    /// The records of a curated catalog (GWAS.pm:254-356, 373-422), each the
-    /// association of one SNP at one location. The row's SNPs and locations
-    /// pair in order: Ensembl VEP's plugin gives every location of the row to
-    /// every SNP of the row (`:338-340`), which at a haplotype's sites reports
-    /// another SNP's risk allele; a row whose counts differ puts every SNP at
-    /// its one location, and is skipped when it names several.
-    fn load_curated(
+    /// Validate a curated catalog header line and return the 12 column indexes.
+    fn parse_curated_header(
         path: &str,
-        verbose: bool,
-    ) -> Result<HashMap<String, Vec<Record>>, PluginError> {
-        let reader = Self::open_maybe_gzipped(path)?;
-        let mut lines = BoundedLines::new(reader, Path::new(path));
-        let header_line = lines.next().transpose()?.map(lossy_text).ok_or_else(|| {
-            PluginError::Init(format!(
-                "GWAS: {path} is empty; a catalog opens with its header"
-            ))
-        })?;
-        if !is_catalog_header(&header_line) {
+        header_line: &str,
+    ) -> Result<[Option<usize>; 12], PluginError> {
+        if !is_catalog_header(header_line) {
             return Err(PluginError::Init(format!(
                 "GWAS: {path} does not open with the catalog header line, whose first column is \
                  DATE ADDED TO CATALOG"
@@ -406,99 +396,425 @@ impl GwasPlugin {
                 missing.join(", ")
             )));
         }
+        Ok(CATALOG_COLUMNS.map(column))
+    }
+
+    /// Parse one curated catalog data line, appending its records into `by_chr`.
+    #[allow(clippy::too_many_arguments)]
+    fn parse_curated_line<'a>(
+        line: &'a str,
+        line_number: usize,
+        verbose: bool,
+        cols_idx: [Option<usize>; 12],
+        cols_buf: &mut Vec<&'a str>,
+        by_chr: &mut FxHashMap<String, Vec<Record>>,
+        skipped_count: &mut u64,
+        first_skip: &mut Option<(usize, &'static str)>,
+        verbose_msgs: &mut Vec<(usize, String)>,
+    ) {
         let [pmid_col, study_col, trait_col, gene_col, risk_col, snps_col, pvalue_col, ratio_col, ratio_info_col, uri_col, chr_col, pos_col] =
-            CATALOG_COLUMNS.map(column);
+            cols_idx;
+        cols_buf.clear();
+        cols_buf.extend(line.split('\t'));
+        let field =
+            |index: Option<usize>| index.and_then(|i| cols_buf.get(i)).copied().unwrap_or("");
+        if field(trait_col).is_empty() {
+            if verbose {
+                verbose_msgs.push((
+                    line_number,
+                    format!(
+                        "GWAS: 'DISEASE/TRAIT' entry is empty for '{}'",
+                        field(snps_col)
+                    ),
+                ));
+            }
+            return;
+        }
+        let rs_ids = Self::extract_rs_ids(field(snps_col));
+        if rs_ids.is_empty() {
+            if verbose {
+                verbose_msgs.push((
+                    line_number,
+                    format!(
+                        "GWAS: Could not parse any rsIds from string '{}'",
+                        field(snps_col)
+                    ),
+                ));
+            }
+            return;
+        }
+        let rs_risk_allele = if field(risk_col).contains('?') {
+            ""
+        } else {
+            field(risk_col)
+        };
+        let Some(locations) = Self::locations(field(chr_col), field(pos_col)) else {
+            *skipped_count += 1;
+            first_skip
+                .get_or_insert((line_number, "its chromosomes and positions differ in count"));
+            return;
+        };
+        let gene = Self::normalize_gene(field(gene_col));
+        let (beta, odds) = Self::parse_ratio(field(ratio_col), field(ratio_info_col));
+        let accessions = field(uri_col).trim_end_matches(',');
+        let payload = |risk_allele: &str| -> Box<str> {
+            [
+                gene.as_str(),
+                risk_allele,
+                field(pvalue_col),
+                field(study_col),
+                field(pmid_col),
+                accessions,
+                beta.as_str(),
+                odds.as_str(),
+            ]
+            .map(|value| if perl_true(value) { value } else { "" })
+            .join("\t")
+            .into_boxed_str()
+        };
+        let pairs: Vec<(&str, &(String, String))> = if locations.len() == rs_ids.len() {
+            rs_ids.iter().copied().zip(locations.iter()).collect()
+        } else if locations.len() == 1 {
+            rs_ids.iter().map(|id| (*id, &locations[0])).collect()
+        } else {
+            *skipped_count += 1;
+            first_skip.get_or_insert((line_number, "its SNPs and its locations differ in count"));
+            return;
+        };
+        for (rs_id, (chr, start)) in pairs {
+            let Some(risk_allele) = Self::risk_allele_for_rs_id(rs_risk_allele, rs_id) else {
+                continue;
+            };
+            let Some(chr) = Self::normalize_chr(chr) else {
+                continue;
+            };
+            let Some(pos) = start.parse::<u64>().ok().filter(|pos| *pos > 0) else {
+                *skipped_count += 1;
+                first_skip.get_or_insert((line_number, "a position is not a number"));
+                continue;
+            };
+            by_chr.entry(chr).or_default().push(Record {
+                pos,
+                text: payload(&risk_allele),
+            });
+        }
+    }
+
+    /// Safe parallel `pread` fast path for large uncompressed curated catalog
+    /// files (typically ~750 MB), returning `Ok(None)` on non-Unix, gzipped,
+    /// small, or non-regular files so the caller uses `BoundedLines`.
+    #[cfg(not(unix))]
+    fn try_load_curated_parallel(
+        _path: &str,
+        _verbose: bool,
+    ) -> Result<Option<HashMap<String, Vec<Record>>>, PluginError> {
+        Ok(None)
+    }
+
+    /// Safe parallel `pread` fast path for large uncompressed curated catalog
+    /// files (typically ~750 MB), avoiding `mmap` `SIGBUS` hazards while
+    /// preserving exact `BoundedLines` line-length limits, CRLF handling, and
+    /// deterministic line-ordered errors/warnings.
+    #[cfg(unix)]
+    fn try_load_curated_parallel(
+        path: &str,
+        verbose: bool,
+    ) -> Result<Option<HashMap<String, Vec<Record>>>, PluginError> {
+        use std::os::unix::fs::FileExt;
+
+        let read_range =
+            |file: &std::fs::File, mut off: u64, buf: &mut [u8]| -> std::io::Result<usize> {
+                let mut filled = 0;
+                while filled < buf.len() {
+                    match file.read_at(&mut buf[filled..], off) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            filled += n;
+                            off += n as u64;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(filled)
+            };
+        let find_next_nl =
+            |file: &std::fs::File, from: u64, limit: u64| -> std::io::Result<Option<u64>> {
+                let mut probe = [0u8; 4096];
+                let mut off = from;
+                let mut scanned = 0usize;
+                while off < limit && scanned <= MAX_LINE_BYTES {
+                    let want = probe.len().min((limit - off) as usize);
+                    let n = read_range(file, off, &mut probe[..want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    if let Some(i) = probe[..n].find_byte(b'\n') {
+                        return Ok(Some(off + i as u64 + 1));
+                    }
+                    off += n as u64;
+                    scanned += n;
+                }
+                Ok(None)
+            };
+
+        let file = std::fs::File::open(path)
+            .map_err(|e| PluginError::Init(format!("GWAS: failed to open {path}: {e}")))?;
+        let meta = file.metadata().ok();
+        let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
+        if !meta.as_ref().is_some_and(std::fs::Metadata::is_file) || len < 256 * 1024 {
+            return Ok(None);
+        }
+        let mut magic = [0u8; 2];
+        if read_range(&file, 0, &mut magic).unwrap_or(0) < 2 || magic == [0x1f, 0x8b] {
+            return Ok(None);
+        }
+        let Some(header_end) = find_next_nl(&file, 0, len).unwrap_or(None) else {
+            return Ok(None);
+        };
+        let header_bytes_len = (header_end - 1) as usize;
+        if header_bytes_len > MAX_LINE_BYTES {
+            return Ok(None);
+        }
+        let mut header_raw = vec![0u8; header_bytes_len];
+        if read_range(&file, 0, &mut header_raw).unwrap_or(0) != header_bytes_len {
+            return Ok(None);
+        }
+        let header_slice = header_raw.strip_suffix(b"\r").unwrap_or(&header_raw);
+        let header_line = String::from_utf8_lossy(header_slice);
+        let cols_idx = Self::parse_curated_header(path, &header_line)?;
+
+        let body_len = len - header_end;
+        let n_chunks = rayon::current_num_threads().clamp(1, 16);
+        let step = body_len.div_ceil(n_chunks as u64).max(64 * 1024);
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(n_chunks);
+        let mut start = header_end;
+        while start < len {
+            let target = (start + step).min(len);
+            let end = if target >= len {
+                len
+            } else {
+                match find_next_nl(&file, target, len) {
+                    Ok(Some(nl_end)) => nl_end,
+                    // A very long line crossing the split point or I/O error:
+                    // fall back to streaming `BoundedLines`.
+                    Ok(None) | Err(_) => return Ok(None),
+                }
+            };
+            ranges.push((start, end));
+            start = end;
+        }
+
+        type ChunkOut = (
+            usize,
+            FxHashMap<String, Vec<Record>>,
+            u64,
+            Option<(usize, &'static str)>,
+            Vec<(usize, String)>,
+            Option<usize>,
+        );
+        let chunk_results: Vec<Result<ChunkOut, PluginError>> = ranges
+            .par_iter()
+            .map(|&(s, e)| {
+                let chunk_len = usize::try_from(e - s).map_err(|_| {
+                    PluginError::Init(format!("GWAS: chunk size overflow reading {path}"))
+                })?;
+                let mut buf = vec![0u8; chunk_len];
+                let got = read_range(&file, s, &mut buf).map_err(|err| {
+                    PluginError::Init(format!("GWAS: failed to read {path}: {err}"))
+                })?;
+                if got != chunk_len {
+                    return Err(PluginError::Init(format!(
+                        "GWAS: unexpected EOF while reading {path}"
+                    )));
+                }
+                let mut local_chr: FxHashMap<String, Vec<Record>> = FxHashMap::default();
+                let mut skipped_count = 0u64;
+                let mut first_skip: Option<(usize, &'static str)> = None;
+                let mut verbose_msgs: Vec<(usize, String)> = Vec::new();
+                let mut cols_buf: Vec<&str> = Vec::with_capacity(64);
+                let mut pos = 0usize;
+                let mut rel_line = 0usize;
+                while pos < buf.len() {
+                    let nl = buf[pos..].find_byte(b'\n');
+                    let line_len = nl.unwrap_or(buf.len() - pos);
+                    if line_len > MAX_LINE_BYTES {
+                        return Ok((
+                            rel_line,
+                            local_chr,
+                            skipped_count,
+                            first_skip,
+                            verbose_msgs,
+                            Some(rel_line),
+                        ));
+                    }
+                    let next = nl.map_or(buf.len(), |i| pos + i + 1);
+                    let mut raw = &buf[pos..pos + line_len];
+                    // Strip `\r` only before `\n`, matching `BoundedLines`.
+                    if nl.is_some() {
+                        if let Some(stripped) = raw.strip_suffix(b"\r") {
+                            raw = stripped;
+                        }
+                    }
+                    match std::str::from_utf8(raw) {
+                        Ok(s) => Self::parse_curated_line(
+                            s,
+                            rel_line,
+                            verbose,
+                            cols_idx,
+                            &mut cols_buf,
+                            &mut local_chr,
+                            &mut skipped_count,
+                            &mut first_skip,
+                            &mut verbose_msgs,
+                        ),
+                        Err(_) => {
+                            let owned = String::from_utf8_lossy(raw);
+                            let mut tmp_cols = Vec::with_capacity(64);
+                            Self::parse_curated_line(
+                                &owned,
+                                rel_line,
+                                verbose,
+                                cols_idx,
+                                &mut tmp_cols,
+                                &mut local_chr,
+                                &mut skipped_count,
+                                &mut first_skip,
+                                &mut verbose_msgs,
+                            );
+                        }
+                    }
+                    pos = next;
+                    rel_line += 1;
+                }
+                Ok((
+                    rel_line,
+                    local_chr,
+                    skipped_count,
+                    first_skip,
+                    verbose_msgs,
+                    None,
+                ))
+            })
+            .collect();
+
+        // Unpack in chunk order so I/O or line-length errors report the
+        // earliest chunk/line deterministically.
+        let mut unpacked = Vec::with_capacity(chunk_results.len());
+        let mut line_base = 2usize;
+        for res in chunk_results {
+            let chunk = res?;
+            if let Some(rel) = chunk.5 {
+                let abs_line = line_base + rel;
+                return Err(PluginError::Init(format!(
+                    "{path}: line {abs_line} is longer than the {MAX_LINE_BYTES}-byte limit for \
+                     one line"
+                )));
+            }
+            let count = chunk.0;
+            unpacked.push((line_base, chunk));
+            line_base += count;
+        }
 
         let mut by_chr: HashMap<String, Vec<Record>> = HashMap::new();
+        let mut total_skipped = 0u64;
+        let mut global_first_skip: Option<(usize, &'static str)> = None;
+        for (base, (_, _, skipped_count, first_skip, _, _)) in &unpacked {
+            if global_first_skip.is_none() {
+                if let Some((rel, reason)) = *first_skip {
+                    global_first_skip = Some((base + rel, reason));
+                }
+            }
+            total_skipped += *skipped_count;
+        }
+        // Emit verbose warnings and the first-skip warning in exact file line
+        // order, matching streaming `load_curated`.
+        let mut emitted_first_skip = false;
+        for (base, (_, local_chr, _, _, verbose_msgs, _)) in unpacked {
+            for (rel, msg) in verbose_msgs {
+                let abs_line = base + rel;
+                if !emitted_first_skip {
+                    if let Some((skip_line, reason)) = global_first_skip {
+                        if skip_line < abs_line {
+                            tracing::warn!("GWAS: skipping line {skip_line} of {path}: {reason}");
+                            emitted_first_skip = true;
+                        }
+                    }
+                }
+                tracing::warn!("{msg}");
+            }
+            for (chr, recs) in local_chr {
+                by_chr.entry(chr).or_default().extend(recs);
+            }
+        }
+        if !emitted_first_skip {
+            if let Some((skip_line, reason)) = global_first_skip {
+                tracing::warn!("GWAS: skipping line {skip_line} of {path}: {reason}");
+            }
+        }
+        if total_skipped > 1 {
+            tracing::warn!("GWAS: skipped {total_skipped} rows of {path}");
+        }
+        Ok(Some(by_chr))
+    }
+
+    /// The records of a curated catalog (GWAS.pm:254-356, 373-422), each the
+    /// association of one SNP at one location. The row's SNPs and locations
+    /// pair in order: Ensembl VEP's plugin gives every location of the row to
+    /// every SNP of the row (`:338-340`), which at a haplotype's sites reports
+    /// another SNP's risk allele; a row whose counts differ puts every SNP at
+    /// its one location, and is skipped when it names several.
+    fn load_curated(
+        path: &str,
+        verbose: bool,
+    ) -> Result<HashMap<String, Vec<Record>>, PluginError> {
+        if let Some(by_chr) = Self::try_load_curated_parallel(path, verbose)? {
+            return Ok(by_chr);
+        }
+        let reader = Self::open_maybe_gzipped(path)?;
+        let mut lines = BoundedLines::new(reader, Path::new(path));
+        let header_line = lines.next().transpose()?.map(lossy_text).ok_or_else(|| {
+            PluginError::Init(format!(
+                "GWAS: {path} is empty; a catalog opens with its header"
+            ))
+        })?;
+        let cols_idx = Self::parse_curated_header(path, &header_line)?;
+
+        let mut by_chr: FxHashMap<String, Vec<Record>> = FxHashMap::default();
         let mut line_number = 1usize;
-        let mut skipped = Skipped::default();
+        let mut skipped_count = 0u64;
+        let mut first_skip: Option<(usize, &'static str)> = None;
+        let mut emitted_first_skip = false;
+        let mut verbose_msgs: Vec<(usize, String)> = Vec::new();
         for line in lines {
             line_number += 1;
             let line = lossy_text(line?);
-            let cols: Vec<&str> = line.split('\t').collect();
-            let field =
-                |index: Option<usize>| index.and_then(|i| cols.get(i)).copied().unwrap_or("");
-            if field(trait_col).is_empty() {
-                if verbose {
-                    tracing::warn!(
-                        "GWAS: 'DISEASE/TRAIT' entry is empty for '{}'",
-                        field(snps_col)
-                    );
-                }
-                continue;
+            let mut cols_buf: Vec<&str> = Vec::with_capacity(64);
+            Self::parse_curated_line(
+                &line,
+                line_number,
+                verbose,
+                cols_idx,
+                &mut cols_buf,
+                &mut by_chr,
+                &mut skipped_count,
+                &mut first_skip,
+                &mut verbose_msgs,
+            );
+            for (_, msg) in verbose_msgs.drain(..) {
+                tracing::warn!("{msg}");
             }
-            let rs_ids = Self::extract_rs_ids(field(snps_col));
-            if rs_ids.is_empty() {
-                if verbose {
-                    tracing::warn!(
-                        "GWAS: Could not parse any rsIds from string '{}'",
-                        field(snps_col)
-                    );
+            if !emitted_first_skip {
+                if let Some((skip_line, reason)) = first_skip {
+                    tracing::warn!("GWAS: skipping line {skip_line} of {path}: {reason}");
+                    emitted_first_skip = true;
                 }
-                continue;
-            }
-            let rs_risk_allele = if field(risk_col).contains('?') {
-                ""
-            } else {
-                field(risk_col)
-            };
-            let Some(locations) = Self::locations(field(chr_col), field(pos_col)) else {
-                skipped.note(
-                    line_number,
-                    path,
-                    "its chromosomes and positions differ in count",
-                );
-                continue;
-            };
-            let gene = Self::normalize_gene(field(gene_col));
-            let (beta, odds) = Self::parse_ratio(field(ratio_col), field(ratio_info_col));
-            let accessions = field(uri_col).trim_end_matches(',');
-            let payload = |risk_allele: &str| -> Box<str> {
-                [
-                    gene.as_str(),
-                    risk_allele,
-                    field(pvalue_col),
-                    field(study_col),
-                    field(pmid_col),
-                    accessions,
-                    beta.as_str(),
-                    odds.as_str(),
-                ]
-                .map(|value| if perl_true(value) { value } else { "" })
-                .join("\t")
-                .into_boxed_str()
-            };
-            let pairs: Vec<(&str, &(String, String))> = if locations.len() == rs_ids.len() {
-                rs_ids.iter().copied().zip(locations.iter()).collect()
-            } else if locations.len() == 1 {
-                rs_ids.iter().map(|id| (*id, &locations[0])).collect()
-            } else {
-                skipped.note(
-                    line_number,
-                    path,
-                    "its SNPs and its locations differ in count",
-                );
-                continue;
-            };
-            for (rs_id, (chr, start)) in pairs {
-                let Some(risk_allele) = Self::risk_allele_for_rs_id(rs_risk_allele, rs_id) else {
-                    continue;
-                };
-                let Some(chr) = Self::normalize_chr(chr) else {
-                    continue;
-                };
-                let Some(pos) = start.parse::<u64>().ok().filter(|pos| *pos > 0) else {
-                    skipped.note(line_number, path, "a position is not a number");
-                    continue;
-                };
-                by_chr.entry(chr).or_default().push(Record {
-                    pos,
-                    text: payload(&risk_allele),
-                });
             }
         }
-        skipped.summarize(path);
-        Ok(by_chr)
+        if skipped_count > 1 {
+            tracing::warn!("GWAS: skipped {skipped_count} rows of {path}");
+        }
+        Ok(by_chr.into_iter().collect())
     }
 
     /// The records of a harmonised summary-statistics file (GWAS.pm:434-480,
@@ -786,33 +1102,29 @@ fn perl_space(c: char) -> bool {
 /// reference is written in; a byte order differs on about one site in eight
 /// of the catalog.
 fn collate(a: &str, b: &str) -> Ordering {
-    let alnum = |s: &str| {
+    fn alnum(s: &str) -> impl Iterator<Item = char> + '_ {
         s.chars()
             .filter(char::is_ascii_alphanumeric)
             .map(|c| c.to_ascii_lowercase())
-            .collect::<Vec<char>>()
-    };
-    let case = |s: &str| {
+    }
+    fn case(s: &str) -> impl Iterator<Item = bool> + '_ {
         s.chars()
             .filter(char::is_ascii_alphabetic)
             .map(|c| c.is_ascii_uppercase())
-            .collect::<Vec<bool>>()
-    };
-    let shape = |s: &str| {
-        s.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    u32::MAX
-                } else {
-                    c as u32
-                }
-            })
-            .collect::<Vec<u32>>()
-    };
+    }
+    fn shape(s: &str) -> impl Iterator<Item = u32> + '_ {
+        s.chars().map(|c| {
+            if c.is_ascii_alphanumeric() {
+                u32::MAX
+            } else {
+                c as u32
+            }
+        })
+    }
     alnum(a)
-        .cmp(&alnum(b))
-        .then_with(|| case(a).cmp(&case(b)))
-        .then_with(|| shape(a).cmp(&shape(b)))
+        .cmp(alnum(b))
+        .then_with(|| case(a).cmp(case(b)))
+        .then_with(|| shape(a).cmp(shape(b)))
 }
 
 impl Default for GwasPlugin {
@@ -878,9 +1190,9 @@ impl BuiltinPlugin for GwasPlugin {
             let (columns, by_chr) = Self::load_summary_statistics(file)?;
             (Source::SummaryStatistics(columns), by_chr)
         };
-        for records in by_chr.values_mut() {
+        by_chr.par_iter_mut().for_each(|(_, records)| {
             records.sort_by(|a, b| a.pos.cmp(&b.pos).then_with(|| collate(&a.text, &b.text)));
-        }
+        });
         if let Source::SummaryStatistics(columns) = &mut source {
             columns.keep_read_cells(&mut by_chr);
         }
@@ -1916,5 +2228,52 @@ mod tests {
                 path.display()
             )
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_curated_loader_matches_streaming_above_256kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large_curated.tsv");
+        let mut text = String::from(HEADER);
+        text.push_str("\r\n");
+        let mut rows = 0usize;
+        while text.len() < 300 * 1024 {
+            rows += 1;
+            let pos = 33_000_000 + rows;
+            text.push_str(&format!(
+                "2020-01-01\t12345678\tType 2 diabetes\t21\t{pos}\tAPP\trs{rows}-A\trs{rows}\t\
+                 1e-8\t1.35\t\tGCST000001\thttp://www.ebi.ac.uk/efo/EFO_0001360\r\n"
+            ));
+        }
+        // Final line with a bare `\r` (no trailing `\n`): must keep `\r` just
+        // like `BoundedLines`.
+        text.push_str(
+            "2020-01-01\t99999\tType 2 diabetes\t21\t34000000\tAPP\trs999999-G\trs999999\t\
+             1e-9\t1.5\t\tGCST999\thttp://www.ebi.ac.uk/efo/EFO_999\r",
+        );
+        std::fs::write(&path, &text).unwrap();
+        let gz_path = dir.path().join("large_curated.tsv.gz");
+        {
+            use flate2::write::GzEncoder;
+            use flate2::Compression;
+            use std::io::Write as _;
+            let mut enc = GzEncoder::new(
+                std::fs::File::create(&gz_path).unwrap(),
+                Compression::fast(),
+            );
+            enc.write_all(text.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+        let par = GwasPlugin::try_load_curated_parallel(path.to_str().unwrap(), false)
+            .unwrap()
+            .expect("should take parallel path >= 256 KiB");
+        let streamed = GwasPlugin::load_curated(gz_path.to_str().unwrap(), false).unwrap();
+        assert_eq!(par["21"].len(), rows + 1);
+        assert_eq!(par["21"].len(), streamed["21"].len());
+        for (a, b) in par["21"].iter().zip(&streamed["21"]) {
+            assert_eq!((a.pos, &a.text), (b.pos, &b.text));
+        }
+        assert!(par["21"].last().unwrap().text.contains("EFO_999\r"));
     }
 }

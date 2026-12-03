@@ -26,6 +26,7 @@ use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
 use noodles::csi::binning_index::BinningIndex;
 use noodles::tabix;
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use tracing::debug;
 use vep_core::assembly::Assembly;
 use vep_core::variant::InputVariant;
@@ -322,41 +323,20 @@ impl ChrRecords {
     }
 }
 
-/// Galloping binary search biased toward short ranges (e.g., upper bound after
-/// `lo` on a point query).
-#[inline]
-fn gallop_partition_point_u64(slice: &[u64], mut pred: impl FnMut(u64) -> bool) -> usize {
-    let len = slice.len();
-    if len == 0 || !pred(slice[0]) {
-        return 0;
-    }
-    let mut lo = 0usize;
-    let mut step = 1usize;
-    while let Some(next) = lo.checked_add(step).filter(|&i| i < len) {
-        if pred(slice[next]) {
-            lo = next;
-            step = step.saturating_mul(2);
-        } else {
-            return lo + 1 + slice[lo + 1..next].partition_point(|&v| pred(v));
-        }
-    }
-    lo + 1 + slice[lo + 1..].partition_point(|&v| pred(v))
-}
-
 /// Records are stored per chromosome in flat sorted arrays so that per-variant
 /// lookups are cache-local O(log N) binary searches instead of linear scans. A
 /// record is found by every range its `start..=end` span overlaps, not only by
 /// the ranges containing its start.
 pub struct BatchQueryResult {
     /// Records indexed by chromosome.
-    chromosomes: HashMap<String, ChrRecords>,
+    chromosomes: FxHashMap<String, ChrRecords>,
 }
 
 impl BatchQueryResult {
     /// Create an empty batch result.
     pub(crate) fn empty() -> Self {
         Self {
-            chromosomes: HashMap::new(),
+            chromosomes: FxHashMap::default(),
         }
     }
 
@@ -425,7 +405,8 @@ impl BatchQueryResult {
             Some(c) => {
                 let reach = start.saturating_sub(c.longest_span);
                 let lo = c.keys.partition_point(|&k| k < reach);
-                let hi = lo + gallop_partition_point_u64(&c.keys[lo..], |k| k <= end);
+                let hi =
+                    lo + crate::binary_store::gallop_partition_point(&c.keys[lo..], |&k| k <= end);
                 &c.records[lo..hi]
             }
             None => &[],
@@ -670,10 +651,18 @@ pub struct TabixAnnotator {
     /// What decides, on GRCh37, whether the rows of a mitochondrial contig
     /// are read for a record of the other pair of names.
     frame: MitochondrialFrame,
-    /// Shared read-only file handle for stateless `pread` (`read_at`) on Unix,
-    /// avoiding per-span `open`/`fadvise`/`lseek`/`close` syscalls.
+    /// Shared read-only file handle advised `FADV_RANDOM` for short scattered
+    /// spans via stateless `pread` (`read_at`) on Unix.
     #[cfg(unix)]
     data_file: std::fs::File,
+    /// Shared read-only file handle with default kernel readahead for long
+    /// sequential spans (`>= SLICE_BYTES`) and whole-chromosome scans, opened
+    /// lazily on first sequential read so small/random tables hold only one FD.
+    #[cfg(unix)]
+    seq_file: std::sync::OnceLock<Option<std::fs::File>>,
+    /// Cached byte length of `data_file` at open time, avoiding per-span `fstat`.
+    #[cfg(unix)]
+    data_len: u64,
 }
 
 /// A cell's text read from its bytes, as a format that spells bytes in
@@ -876,6 +865,16 @@ impl TabixAnnotator {
             ))
         })?;
         #[cfg(unix)]
+        let data_len = data_file
+            .metadata()
+            .map_err(|e| {
+                PluginError::Init(format!(
+                    "failed to stat tabix data file {}: {e}",
+                    file_path.display()
+                ))
+            })?
+            .len();
+        #[cfg(unix)]
         read_without_readahead(&data_file);
 
         debug!(
@@ -899,6 +898,10 @@ impl TabixAnnotator {
             frame,
             #[cfg(unix)]
             data_file,
+            #[cfg(unix)]
+            seq_file: std::sync::OnceLock::new(),
+            #[cfg(unix)]
+            data_len,
         })
     }
 
@@ -1315,82 +1318,173 @@ impl TabixAnnotator {
         windows: &[(u64, u64)],
         slice_bytes: usize,
     ) -> Result<Vec<TabixRecord>, PluginError> {
+        match self.query_windows_in_slices_map(
+            chr,
+            windows,
+            slice_bytes,
+            &|line, line_start, file_chr| self.record_on_raw_with_start(line, line_start, file_chr),
+        )? {
+            Some(records) => Ok(records),
+            None => self.query_windows(chr, windows),
+        }
+    }
+
+    /// Aggregate numeric columns `[first_col..first_col + col_count)` directly
+    /// over decompressed tabix line bytes for a batch of `(start, end, orig_idx)`
+    /// spans on `chr`, avoiding `TabixRecord` and per-column `String` allocations.
+    ///
+    /// Returns `Ok(None)` when the fast start-column path cannot handle the file
+    /// or encounters a span needing line-by-line fallback (caller falls back to
+    /// `query_batch`).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn aggregate_spans_f64<const N: usize>(
+        &self,
+        chr: &str,
+        spans: &mut [(u64, u64, usize)],
+        first_col: usize,
+        col_count: usize,
+        parse: impl Fn(&[u8]) -> f64 + Sync,
+    ) -> Result<Option<Vec<(usize, [f64; N], u64)>>, PluginError> {
+        debug_assert!(col_count <= N);
         let start_is_span = self
             .config
             .end_col
             .is_none_or(|end_col| end_col == self.config.start_col);
-        if !start_is_span {
-            return self.query_windows(chr, windows);
+        if !start_is_span || !self.byte_columns.is_empty() || spans.is_empty() {
+            return Ok(if spans.is_empty() {
+                Some(Vec::new())
+            } else {
+                None
+            });
         }
-        let Some((ref_seq_id, file_chr)) = self.resolve(chr)? else {
-            return Ok(Vec::new());
-        };
-        let mut chunks = Vec::new();
-        let min_shift = u32::from(self.index.min_shift());
-        let mut first = 0;
-        while first < windows.len() {
-            let past = cluster_end_for_shift(windows, first, Some(min_shift));
-            let (start, end) = (windows[first].0, windows[past - 1].1);
-            first = past;
-            let start_pos = Position::try_from(start.max(1) as usize)
-                .map_err(|e| PluginError::Run(format!("invalid start position: {e}")))?;
-            let end_pos = Position::try_from(end.max(1) as usize)
-                .map_err(|e| PluginError::Run(format!("invalid end position: {e}")))?;
-            if self
-                .index
-                .query_unoptimized_into(ref_seq_id, start_pos, end_pos, &mut chunks)
-                .is_err()
-            {
-                // The index refuses a span that ends past its last addressable
-                // position, though the windows short of it may hold records.
-                return self.query_windows(chr, windows);
+        spans.sort_unstable_by_key(|&(s, e, _)| (s, e));
+        let mut windows: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+        for &(s, e, _) in spans.iter() {
+            match windows.last_mut() {
+                Some(last) if s <= last.1.saturating_add(1) => last.1 = last.1.max(e),
+                _ => windows.push((s, e)),
             }
         }
-        let spans = merge_chunks(&chunks);
-        let read = |&(span_start, span_end): &(bgzf::VirtualPosition, bgzf::VirtualPosition)| {
-            self.span_records_by_block(span_start, span_end, slice_bytes, windows, file_chr)
+        let chr_col = self.config.chr_col;
+        let start_col = self.config.start_col;
+        let needed_cols = chr_col.max(start_col);
+        let parse_row = |line: &[u8], line_start: u64, file_chr: &bstr::BString| {
+            let trimmed = self.trim_raw_line(line);
+            let mut pos = 0usize;
+            let mut col = 0usize;
+            let mut chr_ok = false;
+            let mut vals = [0.0f64; N];
+            let end_col = first_col + col_count;
+            let stop_col = end_col.max(needed_cols + 1);
+            loop {
+                let end = trimmed[pos..]
+                    .find_byte(b'\t')
+                    .map_or(trimmed.len(), |i| pos + i);
+                let cell = without_carriage_returns(&trimmed[pos..end]);
+                if col == chr_col {
+                    if cell != file_chr.as_slice() {
+                        return None;
+                    }
+                    chr_ok = true;
+                }
+                if col >= first_col && col < end_col {
+                    vals[col - first_col] = parse(cell);
+                }
+                col += 1;
+                if end == trimmed.len() {
+                    break;
+                }
+                if col >= stop_col {
+                    break;
+                }
+                pos = end + 1;
+            }
+            if !chr_ok || col <= needed_cols {
+                return None;
+            }
+            Some((line_start, vals))
         };
-        // The spans shorter than a slice are read side by side, so a batch of
-        // scattered windows waits on many reads at once rather than one after
-        // another; a longer span holds a slice at a time and is read in turn.
-        let short: Vec<Option<_>> = spans
-            .par_iter()
-            .map(|span| {
-                let length = span.1.compressed().saturating_sub(span.0.compressed());
-                (length < slice_bytes as u64).then(|| read(span))
-            })
-            .collect();
-        let mut records = Vec::new();
-        for (span, found) in spans.iter().zip(short) {
-            match found.unwrap_or_else(|| read(span))? {
-                Some(found) => records.extend(found),
-                None => return self.query_windows(chr, windows),
+        let Some(mut rows) =
+            self.query_windows_in_slices_map(chr, &windows, SLICE_BYTES, &parse_row)?
+        else {
+            return Ok(None);
+        };
+        // Rows within a chromosome are almost always sorted by start already;
+        // verify in one linear pass and sort only if out-of-order.
+        if rows.windows(2).any(|w| w[0].0 > w[1].0) {
+            rows.sort_by_key(|&(pos, _)| pos);
+        }
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+        let mut last_span: Option<(u64, u64, [f64; N], u64)> = None;
+        for &(start, end, orig_idx) in spans.iter() {
+            if let Some((ls, le, lsums, lcount)) = last_span {
+                if ls == start && le == end {
+                    if lcount > 0 {
+                        out.push((orig_idx, lsums, lcount));
+                    }
+                    continue;
+                }
+            }
+            while cursor < rows.len() && rows[cursor].0 < start {
+                cursor += 1;
+            }
+            let mut sums = [0.0f64; N];
+            let mut count = 0u64;
+            let mut i = cursor;
+            while i < rows.len() && rows[i].0 <= end {
+                for (dst, &val) in sums.iter_mut().zip(rows[i].1.iter()).take(col_count) {
+                    *dst += val;
+                }
+                count += 1;
+                i += 1;
+            }
+            last_span = Some((start, end, sums, count));
+            if count > 0 {
+                out.push((orig_idx, sums, count));
             }
         }
-        Ok(records)
+        Ok(Some(out))
     }
 
-    /// The records of one merged span of
-    /// [`query_windows_parallel`](Self::query_windows_parallel) whose start
-    /// lies in a window, or `None` when the span is to be read line by line
-    /// instead: the blocks read leave a line open, or a block does not inflate
-    /// (the line-by-line read reaches a damaged block only when a window needs
-    /// it, and raises its own error there).
-    ///
-    /// The span's blocks, the one past its end included, are read in order in
-    /// slices of about `slice_bytes` compressed bytes, each inflated and
-    /// scanned side by side before the next is read, so a span of any length
-    /// holds one slice at a time. The last block of a slice is read for the
-    /// line that ends in it alone and opens the next slice, which begins after
-    /// that line when the block before it ends inside one.
-    fn span_records_by_block(
+    /// Lazily opened sequential-readahead file handle on Unix, falling back to
+    /// `data_file` if reopening fails.
+    #[cfg(unix)]
+    fn seq_file(&self) -> &std::fs::File {
+        self.seq_file
+            .get_or_init(|| std::fs::File::open(&self.config.file_path).ok())
+            .as_ref()
+            .unwrap_or(&self.data_file)
+    }
+
+    /// Strips a trailing line ending (and trailing ASCII whitespace when
+    /// `!self.keep_trailing_whitespace`) from a raw BGZF line slice, matching
+    /// [`Self::line_parts`].
+    #[inline]
+    fn trim_raw_line<'a>(&self, line: &'a [u8]) -> &'a [u8] {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        if self.keep_trailing_whitespace {
+            without_carriage_returns(line)
+        } else {
+            let mut end = line.len();
+            while end > 0 && line[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            &line[..end]
+        }
+    }
+
+    /// Reads the BGZF blocks covering `span_start..=span_end` in slices of
+    /// `slice_bytes` compressed bytes and passes each slice to `on_slice`.
+    /// Returns `Ok(None)` if `on_slice` requests line-by-line fallback.
+    fn for_each_span_slice(
         &self,
         span_start: bgzf::VirtualPosition,
         span_end: bgzf::VirtualPosition,
         slice_bytes: usize,
-        windows: &[(u64, u64)],
-        file_chr: &bstr::BString,
-    ) -> Result<Option<Vec<TabixRecord>>, PluginError> {
+        always_seq: bool,
+        mut on_slice: impl FnMut(&mut Slice, bool, bool) -> Result<bool, PluginError>,
+    ) -> Result<Option<()>, PluginError> {
         let not_a_block = |offset: u64| {
             PluginError::Run(format!(
                 "index {} does not describe {}: no block at offset {offset}",
@@ -1401,11 +1495,7 @@ impl TabixAnnotator {
         let start_block = span_start.compressed();
         let end_block = span_end.compressed();
         #[cfg(unix)]
-        let file_len = self
-            .data_file
-            .metadata()
-            .map_err(|e| self.read_error(e))?
-            .len();
+        let file_len = self.data_len;
         #[cfg(not(unix))]
         let file = std::fs::File::open(&self.config.file_path).map_err(|e| self.read_error(e))?;
         #[cfg(not(unix))]
@@ -1417,22 +1507,19 @@ impl TabixAnnotator {
         // the end block then holds none of the span's bytes and may be missing
         // (a file with no EOF block) or cut short.
         let end_block_holds_span_bytes = end_block == start_block || span_end.uncompressed() != 0;
-        // Size the read window to the span plus ~32 KiB for the tail block
-        // (instead of 128 KiB), cutting sparse-span I/O amplification 3-5x.
         let reach = usize::try_from(end_block - start_block).unwrap_or(usize::MAX);
-        let tail_pad = if end_block_holds_span_bytes {
-            1 << 16
+        #[cfg(unix)]
+        let file = if always_seq || reach >= slice_bytes {
+            self.seq_file()
         } else {
-            1 << 15
+            &self.data_file
         };
         #[cfg(unix)]
-        let mut blocks =
-            PreadBlockReader::new(&self.data_file, start_block, reach.saturating_add(tail_pad));
+        let mut blocks = PreadBlockReader::new(file, start_block, reach.saturating_add(1 << 17));
         #[cfg(not(unix))]
-        let mut blocks = BlockReader::new(file, start_block, reach.saturating_add(tail_pad))
+        let mut blocks = BlockReader::new(file, start_block, reach.saturating_add(1 << 17))
             .map_err(|e| self.read_error(e))?;
 
-        let mut records = Vec::new();
         let mut slice = Slice {
             blocks: Vec::new(),
             start_block,
@@ -1452,12 +1539,9 @@ impl TabixAnnotator {
                         break (true, false);
                     }
                     if slice_len >= slice_bytes {
-                        let Some(found) =
-                            self.scan_slice(&mut slice, true, false, windows, file_chr)?
-                        else {
+                        if !on_slice(&mut slice, true, false)? {
                             return Ok(None);
-                        };
-                        records.extend(found);
+                        }
                         slice_len = slice.blocks.iter().map(Vec::len).sum();
                     }
                 }
@@ -1474,13 +1558,328 @@ impl TabixAnnotator {
                 Err(_) => break (false, false),
             }
         };
-        let Some(found) =
-            self.scan_slice(&mut slice, last_is_tail, file_ended, windows, file_chr)?
-        else {
+        if !on_slice(&mut slice, last_is_tail, file_ended)? {
+            return Ok(None);
+        }
+        Ok(Some(()))
+    }
+
+    /// Scan every record of chromosome `chr` in file order directly from raw
+    /// BGZF-inflated bytes (parallelized across blocks with `libdeflater`),
+    /// invoking `extract(start, end, trimmed_line_bytes)` without materializing
+    /// `TabixRecord` or unreferenced columns.
+    ///
+    /// Returns `Ok(None)` when the file needs the line-by-line fallback (byte
+    /// column decoders, VCF `ref_col`, damaged/unclosed blocks, or invalid offsets).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scan_chr_raw<T: Send>(
+        &self,
+        chr: &str,
+        extract: &(impl Fn(u64, u64, &[u8]) -> Option<T> + Sync),
+    ) -> Result<Option<(Vec<u64>, Vec<T>)>, PluginError> {
+        if !self.byte_columns.is_empty() || self.config.ref_col.is_some() {
+            return Ok(None);
+        }
+        let Some((ref_seq_id, file_chr)) = self.resolve(chr)? else {
+            return Ok(Some((Vec::new(), Vec::new())));
+        };
+        let Some(max_pos) = binning_max_position(self.index.min_shift(), self.index.depth()) else {
             return Ok(None);
         };
-        records.extend(found);
+        let end_bound = self.last_held().min(max_pos as u64).max(1);
+        let Ok(start_pos) = Position::try_from(1usize) else {
+            return Ok(None);
+        };
+        let Ok(end_pos) = Position::try_from(end_bound as usize) else {
+            return Ok(None);
+        };
+        let mut chunks = Vec::new();
+        if self
+            .index
+            .query_unoptimized_into(ref_seq_id, start_pos, end_pos, &mut chunks)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let spans = merge_chunks(&chunks);
+        let last_held = self.last_held();
+        let target_chr: &[u8] = file_chr.as_ref();
+        let start_col = self.config.start_col;
+        let end_col = self.config.end_col;
+        let parse_line_raw = |line: &[u8]| -> Option<(u64, T)> {
+            if line.is_empty() || line.starts_with(b"#") {
+                return None;
+            }
+            let trimmed = self.trim_raw_line(line);
+            if self.line_chr_bytes(trimmed) != Some(target_chr) {
+                return None;
+            }
+            let start = self.line_start_bytes(trimmed).filter(|&s| s <= last_held)?;
+            let end = match end_col {
+                Some(ec) if ec != start_col => {
+                    let mut rest = trimmed;
+                    let mut found_col = true;
+                    for _ in 0..ec {
+                        let Some(tab) = rest.find_byte(b'\t') else {
+                            found_col = false;
+                            break;
+                        };
+                        rest = &rest[tab + 1..];
+                    }
+                    if !found_col {
+                        start
+                    } else {
+                        let e_end = rest.find_byte(b'\t').unwrap_or(rest.len());
+                        let cell_bytes = without_carriage_returns(&rest[..e_end]);
+                        leading_integer_bytes(cell_bytes).or_else(|| {
+                            let cow = String::from_utf8_lossy(cell_bytes);
+                            self.unread_end(start, &cow)
+                        })?
+                    }
+                }
+                _ => start,
+            };
+            let filed_at = if self.rows_as_tabix_indexes_them {
+                start.max(1)
+            } else {
+                start
+            };
+            let value = extract(start, end, trimmed)?;
+            Some((filed_at, value))
+        };
+
+        let mut all_keys = Vec::new();
+        let mut all_vals = Vec::new();
+        for &(span_start, span_end) in &spans {
+            let res = self.for_each_span_slice(
+                span_start,
+                span_end,
+                SLICE_BYTES,
+                true,
+                |slice, last_is_tail, file_ended| {
+                    if slice.blocks.is_empty() {
+                        return Ok(true);
+                    }
+                    let inflated: Result<Vec<Vec<u8>>, PluginError> =
+                        if slice.blocks.len() >= 8 && rayon::current_num_threads() > 1 {
+                            slice
+                                .blocks
+                                .par_iter()
+                                .map(|b| self.inflate_block(b))
+                                .collect()
+                        } else {
+                            slice.blocks.iter().map(|b| self.inflate_block(b)).collect()
+                        };
+                    let Ok(inflated) = inflated else {
+                        return Ok(false);
+                    };
+                    if !slice.open_line_before
+                        && inflated
+                            .first()
+                            .is_some_and(|text| slice.first_offset > text.len())
+                    {
+                        return Ok(false);
+                    }
+                    let (runs, incomplete, open_line) = block_line_runs(
+                        &inflated,
+                        slice.first_offset,
+                        slice.open_line_before,
+                        last_is_tail,
+                        file_ended,
+                    );
+                    if incomplete {
+                        return Ok(false);
+                    }
+                    let scan_run = |run: &LineRun<'_>| -> Vec<(u64, T)> {
+                        let mut out = Vec::new();
+                        let mut body = run.body;
+                        while !body.is_empty() {
+                            let line = take_line(&mut body);
+                            if let Some(pair) = parse_line_raw(line) {
+                                out.push(pair);
+                            }
+                        }
+                        if let Some(line) = run.straddle.as_deref() {
+                            if let Some(pair) = parse_line_raw(line) {
+                                out.push(pair);
+                            }
+                        }
+                        out
+                    };
+                    let per_run: Vec<Vec<(u64, T)>> =
+                        if runs.len() >= 8 && rayon::current_num_threads() > 1 {
+                            runs.par_iter().map(scan_run).collect()
+                        } else {
+                            runs.iter().map(scan_run).collect()
+                        };
+                    for group in per_run {
+                        for (k, v) in group {
+                            all_keys.push(k);
+                            all_vals.push(v);
+                        }
+                    }
+                    if last_is_tail && slice.blocks.len() > 1 {
+                        slice.open_line_before = open_line;
+                        slice.first_offset = 0;
+                        slice.blocks.drain(..slice.blocks.len() - 1);
+                    } else {
+                        slice.blocks.clear();
+                    }
+                    Ok(true)
+                },
+            );
+            match res {
+                Ok(Some(())) => {}
+                Ok(None) | Err(_) => return Ok(None),
+            }
+        }
+        // Sort by filed_at key (stable, preserving file order within each key)
+        // only when out-of-order.
+        if all_keys.windows(2).any(|w| w[0] > w[1]) {
+            let mut pairs: Vec<(u64, T)> = all_keys.into_iter().zip(all_vals).collect();
+            pairs.sort_by_key(|(k, _)| *k);
+            let mut sorted_keys = Vec::with_capacity(pairs.len());
+            let mut sorted_vals = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                sorted_keys.push(k);
+                sorted_vals.push(v);
+            }
+            Ok(Some((sorted_keys, sorted_vals)))
+        } else {
+            Ok(Some((all_keys, all_vals)))
+        }
+    }
+
+    fn query_windows_in_slices_map<T: Send>(
+        &self,
+        chr: &str,
+        windows: &[(u64, u64)],
+        slice_bytes: usize,
+        parse_row: &(impl Fn(&[u8], u64, &bstr::BString) -> Option<T> + Sync),
+    ) -> Result<Option<Vec<T>>, PluginError> {
+        let start_is_span = self
+            .config
+            .end_col
+            .is_none_or(|end_col| end_col == self.config.start_col);
+        if !start_is_span {
+            return Ok(None);
+        }
+        let Some((ref_seq_id, file_chr)) = self.resolve(chr)? else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut chunks = Vec::new();
+        let min_shift = u32::from(self.index.min_shift());
+        let mut first = 0;
+        while first < windows.len() {
+            let past = cluster_end_for_shift(windows, first, Some(min_shift));
+            let (start, end) = (windows[first].0, windows[past - 1].1);
+            first = past;
+            let start_pos = Position::try_from(start.max(1) as usize)
+                .map_err(|e| PluginError::Run(format!("invalid start position: {e}")))?;
+            let end_pos = Position::try_from(end.max(1) as usize)
+                .map_err(|e| PluginError::Run(format!("invalid end position: {e}")))?;
+            if self
+                .index
+                .query_unoptimized_into(ref_seq_id, start_pos, end_pos, &mut chunks)
+                .is_err()
+            {
+                // The index refuses a span that ends past its last addressable
+                // position, though the windows short of it may hold records.
+                return Ok(None);
+            }
+        }
+        let spans = merge_chunks(&chunks);
+        let read = |&(span_start, span_end): &(bgzf::VirtualPosition, bgzf::VirtualPosition)| {
+            self.span_records_by_block_map(
+                span_start,
+                span_end,
+                slice_bytes,
+                windows,
+                file_chr,
+                parse_row,
+            )
+        };
+        // Collect short-span indices first so rayon never schedules long spans
+        // as no-op tasks; keep default dynamic work-stealing because short
+        // spans vary widely in compressed byte length.
+        let short_indices: Vec<usize> = spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| {
+                span.1.compressed().saturating_sub(span.0.compressed()) < slice_bytes as u64
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let short_results: Vec<Result<Option<Vec<T>>, PluginError>> =
+            if short_indices.len() >= 2 && rayon::current_num_threads() > 1 {
+                short_indices
+                    .par_iter()
+                    .map(|&idx| read(&spans[idx]))
+                    .collect()
+            } else {
+                short_indices.iter().map(|&idx| read(&spans[idx])).collect()
+            };
+        let mut short_iter = short_indices.into_iter().zip(short_results).peekable();
+        let mut records = Vec::new();
+        for (idx, span) in spans.iter().enumerate() {
+            let result = if short_iter.peek().is_some_and(|&(si, _)| si == idx) {
+                short_iter.next().unwrap().1
+            } else {
+                read(span)
+            };
+            match result? {
+                Some(found) => records.extend(found),
+                None => return Ok(None),
+            }
+        }
         Ok(Some(records))
+    }
+
+    /// The records of one merged span of
+    /// [`query_windows_parallel`](Self::query_windows_parallel) whose start
+    /// lies in a window, or `None` when the span is to be read line by line
+    /// instead: the blocks read leave a line open, or a block does not inflate
+    /// (the line-by-line read reaches a damaged block only when a window needs
+    /// it, and raises its own error there).
+    ///
+    /// The span's blocks, the one past its end included, are read in order in
+    /// slices of about `slice_bytes` compressed bytes, each inflated and
+    /// scanned side by side before the next is read, so a span of any length
+    /// holds one slice at a time. The last block of a slice is read for the
+    /// line that ends in it alone and opens the next slice, which begins after
+    /// that line when the block before it ends inside one.
+    fn span_records_by_block_map<T: Send>(
+        &self,
+        span_start: bgzf::VirtualPosition,
+        span_end: bgzf::VirtualPosition,
+        slice_bytes: usize,
+        windows: &[(u64, u64)],
+        file_chr: &bstr::BString,
+        parse_row: &(impl Fn(&[u8], u64, &bstr::BString) -> Option<T> + Sync),
+    ) -> Result<Option<Vec<T>>, PluginError> {
+        let mut records = Vec::new();
+        let done = self.for_each_span_slice(
+            span_start,
+            span_end,
+            slice_bytes,
+            false,
+            |slice, last_is_tail, file_ended| {
+                let Some(found) = self.scan_slice_map(
+                    slice,
+                    last_is_tail,
+                    file_ended,
+                    windows,
+                    file_chr,
+                    parse_row,
+                )?
+                else {
+                    return Ok(false);
+                };
+                records.extend(found);
+                Ok(true)
+            },
+        )?;
+        Ok(done.map(|()| records))
     }
 
     /// The records of one slice whose start lies in a window, or `None` when a
@@ -1490,15 +1889,17 @@ impl TabixAnnotator {
     /// ([`block_line_runs`]), and each block's lines are placed and parsed side
     /// by side. A slice that is not the span's last keeps its last block, read
     /// for the line that ends in it alone, as the first block of the next slice.
-    fn scan_slice(
+    fn scan_slice_map<T: Send>(
         &self,
         slice: &mut Slice,
         last_is_tail: bool,
         file_ended: bool,
         windows: &[(u64, u64)],
         file_chr: &bstr::BString,
-    ) -> Result<Option<Vec<TabixRecord>>, PluginError> {
-        let Ok((inflated, read)) = self.inflate_blocks_near_windows(slice, windows, file_chr)
+        parse_row: &(impl Fn(&[u8], u64, &bstr::BString) -> Option<T> + Sync),
+    ) -> Result<Option<Vec<T>>, PluginError> {
+        let Ok((inflated, read)) =
+            self.inflate_blocks_near_windows(slice, last_is_tail, windows, file_chr)
         else {
             return Ok(None);
         };
@@ -1520,6 +1921,12 @@ impl TabixAnnotator {
         // first line end and the run before it drops the line it leaves open.
         let mut runs = Vec::new();
         let (mut incomplete, mut open_line_before_tail) = (false, slice.open_line_before);
+        let tail_skipped = last_is_tail && inflated.len() >= 2 && !read[inflated.len() - 1];
+        if tail_skipped {
+            // If the block before the skipped tail was also skipped, its end is
+            // unknown so the next slice starts past its first line end.
+            open_line_before_tail = !read[inflated.len() - 2];
+        }
         let mut at = 0;
         while at < inflated.len() {
             let past = at + read[at..].iter().take_while(|&&read| read).count();
@@ -1538,6 +1945,8 @@ impl TabixAnnotator {
             runs.extend(found);
             if last {
                 (incomplete, open_line_before_tail) = (left_open, open_line);
+            } else if tail_skipped && past == inflated.len() - 1 {
+                open_line_before_tail = open_line;
             }
             at = past;
         }
@@ -1545,13 +1954,17 @@ impl TabixAnnotator {
             return Ok(None);
         }
         let last_held = self.last_held();
-        let per_run: Vec<Vec<TabixRecord>> = if runs.len() >= 8 {
+        let per_run: Vec<Vec<T>> = if runs.len() >= 8 && rayon::current_num_threads() > 1 {
             runs.par_iter()
-                .map(|run| self.run_records_sorted(run, windows, last_held, file_chr))
+                .map(|run| {
+                    self.run_records_sorted_map(run, windows, last_held, file_chr, parse_row)
+                })
                 .collect()
         } else {
             runs.iter()
-                .map(|run| self.run_records_sorted(run, windows, last_held, file_chr))
+                .map(|run| {
+                    self.run_records_sorted_map(run, windows, last_held, file_chr, parse_row)
+                })
                 .collect()
         };
         if last_is_tail && slice.blocks.len() > 1 {
@@ -1567,13 +1980,14 @@ impl TabixAnnotator {
     /// The records of one run whose start lies in a window. The lines of a run
     /// come sorted by start, so one cursor over the sorted windows, set by a
     /// binary search for the first line, places every line.
-    fn run_records(
+    fn run_records_map<T>(
         &self,
         run: &LineRun<'_>,
         windows: &[(u64, u64)],
         last_held: u64,
         file_chr: &bstr::BString,
-    ) -> Vec<TabixRecord> {
+        parse_row: &impl Fn(&[u8], u64, &bstr::BString) -> Option<T>,
+    ) -> Vec<T> {
         let mut found = Vec::new();
         let mut window = None;
         let mut body = run.body;
@@ -1609,13 +2023,38 @@ impl TabixAnnotator {
                 break;
             };
             if window_start <= line_start {
-                let (text, bytes) = self.line_parts(line);
-                if let Some(record) = self.record_on(&text, bytes, file_chr) {
+                if let Some(record) = parse_row(line, line_start, file_chr) {
                     found.push(record);
                 }
             }
         }
         found
+    }
+
+    #[cfg(test)]
+    fn run_records(
+        &self,
+        run: &LineRun<'_>,
+        windows: &[(u64, u64)],
+        last_held: u64,
+        file_chr: &bstr::BString,
+    ) -> Vec<TabixRecord> {
+        self.run_records_map(run, windows, last_held, file_chr, &|line, start, chr| {
+            self.record_on_raw_with_start(line, start, chr)
+        })
+    }
+
+    #[cfg(test)]
+    fn run_records_sorted(
+        &self,
+        run: &LineRun<'_>,
+        windows: &[(u64, u64)],
+        last_held: u64,
+        file_chr: &bstr::BString,
+    ) -> Vec<TabixRecord> {
+        self.run_records_sorted_map(run, windows, last_held, file_chr, &|line, start, chr| {
+            self.record_on_raw_with_start(line, start, chr)
+        })
     }
 
     /// Extract the chromosome column bytes (trailing `\r` stripped) from a raw
@@ -1686,33 +2125,46 @@ impl TabixAnnotator {
         None
     }
 
-    /// Sorted fast path for [`Self::run_records`] called from `scan_slice` on
+    /// Sorted fast path for [`Self::run_records_map`] called from `scan_slice_map` on
     /// tabix-indexed start-column files: skips non-overlapping blocks in two
     /// line parses and gallops/bisects to each overlapping window, falling back
-    /// to [`Self::run_records`] if the block spans chromosomes or is non-monotonic.
-    fn run_records_sorted(
+    /// to [`Self::run_records_map`] if the block spans chromosomes or is non-monotonic.
+    fn run_records_sorted_map<T>(
         &self,
         run: &LineRun<'_>,
         windows: &[(u64, u64)],
         last_held: u64,
         file_chr: &bstr::BString,
-    ) -> Vec<TabixRecord> {
+        parse_row: &impl Fn(&[u8], u64, &bstr::BString) -> Option<T>,
+    ) -> Vec<T> {
         let body = run.body;
         if body.len() <= 1024 || windows.is_empty() {
-            return self.run_records(run, windows, last_held, file_chr);
+            return self.run_records_map(run, windows, last_held, file_chr, parse_row);
         }
         let target_chr: &[u8] = file_chr.as_ref();
         let Some((first_off, _, first_chr, first_start)) =
             self.next_valid_line(body, 0, body.len(), last_held)
         else {
             // No valid line in `body`; check `straddle` alone.
-            return self.straddle_record(run.straddle.as_deref(), windows, last_held, file_chr);
+            return self.straddle_record_map(
+                run.straddle.as_deref(),
+                windows,
+                last_held,
+                file_chr,
+                parse_row,
+            );
         };
         let Some((last_chr, last_start)) = self.last_valid_line(body, last_held) else {
-            return self.straddle_record(run.straddle.as_deref(), windows, last_held, file_chr);
+            return self.straddle_record_map(
+                run.straddle.as_deref(),
+                windows,
+                last_held,
+                file_chr,
+                parse_row,
+            );
         };
         if first_chr != target_chr || last_chr != target_chr || first_start > last_start {
-            return self.run_records(run, windows, last_held, file_chr);
+            return self.run_records_map(run, windows, last_held, file_chr, parse_row);
         }
         let mut found = Vec::new();
         let win_idx = windows.partition_point(|&(_, end)| end < first_start);
@@ -1744,7 +2196,8 @@ impl TabixAnnotator {
                             break;
                         };
                         if p_chr != target_chr || p_start < lo_start || p_start > last_start {
-                            return self.run_records(run, windows, last_held, file_chr);
+                            return self
+                                .run_records_map(run, windows, last_held, file_chr, parse_row);
                         }
                         if p_start < w_start {
                             lo = next_off;
@@ -1771,7 +2224,8 @@ impl TabixAnnotator {
                             continue;
                         };
                         if p_chr != target_chr || p_start < lo_start || p_start > last_start {
-                            return self.run_records(run, windows, last_held, file_chr);
+                            return self
+                                .run_records_map(run, windows, last_held, file_chr, parse_row);
                         }
                         if p_start < w_start {
                             lo = next_off;
@@ -1806,8 +2260,7 @@ impl TabixAnnotator {
                         pos_start = line_start;
                         break;
                     }
-                    let (text, bytes) = self.line_parts(line);
-                    if let Some(record) = self.record_on(&text, bytes, file_chr) {
+                    if let Some(record) = parse_row(line, line_start, file_chr) {
                         found.push(record);
                     }
                     pos_start = line_start;
@@ -1815,25 +2268,31 @@ impl TabixAnnotator {
                 }
             }
         }
-        found.extend(self.straddle_record(run.straddle.as_deref(), windows, last_held, file_chr));
+        found.extend(self.straddle_record_map(
+            run.straddle.as_deref(),
+            windows,
+            last_held,
+            file_chr,
+            parse_row,
+        ));
         found
     }
 
-    fn straddle_record(
+    fn straddle_record_map<T>(
         &self,
         straddle: Option<&[u8]>,
         windows: &[(u64, u64)],
         last_held: u64,
         file_chr: &bstr::BString,
-    ) -> Vec<TabixRecord> {
+        parse_row: &impl Fn(&[u8], u64, &bstr::BString) -> Option<T>,
+    ) -> Vec<T> {
         let mut found = Vec::new();
         if let Some(line) = straddle {
             if !line.is_empty() && !line.starts_with(b"#") {
                 if let Some(line_start) = self.line_start_bytes(line).filter(|&s| s <= last_held) {
                     let at = windows.partition_point(|&(_, end)| end < line_start);
                     if windows.get(at).is_some_and(|&(ws, _)| ws <= line_start) {
-                        let (text, bytes) = self.line_parts(line);
-                        if let Some(record) = self.record_on(&text, bytes, file_chr) {
+                        if let Some(record) = parse_row(line, line_start, file_chr) {
                             found.push(record);
                         }
                     }
@@ -1877,14 +2336,21 @@ impl TabixAnnotator {
     fn inflate_blocks_near_windows(
         &self,
         slice: &Slice,
+        last_is_tail: bool,
         windows: &[(u64, u64)],
         file_chr: &bstr::BString,
     ) -> Result<(Vec<Vec<u8>>, Vec<bool>), PluginError> {
         let count = slice.blocks.len();
+        if count == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let last_held = self.last_held();
+        let target_chr: &[u8] = file_chr.as_ref();
         let start_of = |line: &[u8]| {
-            let chr = line.split(|&b| b == b'\t').nth(self.config.chr_col)?;
-            if chr != file_chr.as_slice() || line.starts_with(b"#") {
+            if line.is_empty() || line.starts_with(b"#") {
+                return None;
+            }
+            if self.line_chr_bytes(line) != Some(target_chr) {
                 return None;
             }
             self.line_start_bytes(line)
@@ -1898,11 +2364,9 @@ impl TabixAnnotator {
             let begin = if i == 0 && !slice.open_line_before {
                 slice.first_offset.min(text.len())
             } else {
-                text.iter()
-                    .position(|&b| b == b'\n')
-                    .map_or(text.len(), |at| at + 1)
+                text.find_byte(b'\n').map_or(text.len(), |at| at + 1)
             };
-            let whole = text[begin..].iter().rposition(|&b| b == b'\n').unwrap_or(0);
+            let whole = text[begin..].rfind_byte(b'\n').unwrap_or(0);
             let mut lines = text[begin..begin + whole].split(|&b| b == b'\n');
             let bounds = match lines.by_ref().find_map(start_of) {
                 Some(first) => (first, lines.rev().find_map(start_of).unwrap_or(first)),
@@ -1913,7 +2377,17 @@ impl TabixAnnotator {
         let mut texts = vec![Vec::new(); count];
         let mut read = vec![false; count];
         let mut bounds = vec![(u64::MAX, 0); count];
-        let mut probes: Vec<usize> = (0..count).filter(|&i| i == 0 || i + 1 == count).collect();
+        // When `last_is_tail` and `count >= 2`, block `count - 1` only finishes
+        // a line straddling out of `count - 2`; defer inflating it until we know
+        // `count - 2` actually left a window-matching line open.
+        let span_count = if last_is_tail && count >= 2 {
+            count - 1
+        } else {
+            count
+        };
+        let mut probes: Vec<usize> = (0..span_count)
+            .filter(|&i| i == 0 || i + 1 == span_count)
+            .collect();
         while !probes.is_empty() {
             let inflated = if probes.len() >= 8 {
                 probes
@@ -1931,13 +2405,71 @@ impl TabixAnnotator {
             }
             probes.clear();
             let mut before = 0;
-            for after in (1..count).filter(|&i| read[i]) {
-                let (from, to) = (bounds[before].1, bounds[after].0);
-                let at = windows.partition_point(|&(_, end)| end < from);
-                if after - before > 1 && (to < from || windows.get(at).is_some_and(|w| w.0 <= to)) {
-                    probes.push(before + (after - before) / 2);
+            let mut after = 1;
+            while after < span_count {
+                if !read[after] {
+                    after += 1;
+                    continue;
+                }
+                if after - before > 1 {
+                    let (from, to) = (bounds[before].1, bounds[after].0);
+                    let at = windows.partition_point(|&(_, end)| end < from);
+                    if to < from || windows.get(at).is_some_and(|w| w.0 <= to) {
+                        probes.push(before + (after - before) / 2);
+                    }
                 }
                 before = after;
+                after += 1;
+            }
+        }
+        if last_is_tail && count >= 2 {
+            let prev = count - 2;
+            let need_tail = if !read[prev] {
+                false
+            } else {
+                let text = &texts[prev];
+                if text.ends_with(b"\n") {
+                    false
+                } else {
+                    let open_start = if prev == 0 && !slice.open_line_before {
+                        slice.first_offset.min(text.len())
+                    } else {
+                        text.find_byte(b'\n').map_or(text.len(), |at| at + 1)
+                    };
+                    if open_start >= text.len() {
+                        // No line started in `prev` (entire block was continuation
+                        // of a prior open line); inflate tail only if `prev == 0`
+                        // wasn't already inside an open line or if a multi-block
+                        // line needs closing.
+                        prev > 0 || !slice.open_line_before
+                    } else {
+                        let rest = &text[open_start..];
+                        let tail_off = rest.rfind_byte(b'\n').map_or(0, |at| at + 1);
+                        let partial = &rest[tail_off..];
+                        let max_col = self.config.chr_col.max(self.config.start_col);
+                        if has_tab_after_col(partial, max_col) {
+                            if partial.starts_with(b"#")
+                                || self.line_chr_bytes(partial) != Some(target_chr)
+                            {
+                                false
+                            } else if let Some(s) =
+                                self.line_start_bytes(partial).filter(|&s| s <= last_held)
+                            {
+                                let at = windows.partition_point(|&(_, end)| end < s);
+                                windows.get(at).is_some_and(|&(ws, _)| ws <= s)
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                }
+            };
+            if need_tail {
+                let tail = count - 1;
+                let (text, block_bounds) = inflate(&tail)?;
+                (texts[tail], bounds[tail], read[tail]) = (text, block_bounds, true);
             }
         }
         Ok((texts, read))
@@ -2274,17 +2806,48 @@ impl TabixAnnotator {
     /// strips the `\r`) would otherwise weld a carriage return onto the last
     /// column's value, corrupting the score that plugins read by name.
     fn parse_line(&self, line: &str, bytes: &[u8]) -> Option<TabixRecord> {
+        self.parse_line_with_start(line, bytes, None)
+    }
+
+    fn parse_line_with_start(
+        &self,
+        line: &str,
+        bytes: &[u8],
+        known_start: Option<u64>,
+    ) -> Option<TabixRecord> {
         if line.starts_with('#') {
             return None;
         }
 
-        let cells = line.split('\t').map(|s| s.trim_end_matches('\r'));
+        let line_bytes = line.as_bytes();
+        let chr_col = self.config.chr_col;
+        let mut chr_slice: Option<&str> = None;
         let mut columns: Vec<String> = if self.byte_columns.is_empty() {
-            // A row has its header's cells, so the vector is allocated once.
+            // A row has its header's cells, so the vector is allocated once,
+            // using SIMD `find_byte(b'\t')` instead of scalar `str::split`.
             let mut columns = Vec::with_capacity(self.header.as_ref().map_or(0, |h| h.len()));
-            columns.extend(cells.map(str::to_string));
+            let mut pos = 0usize;
+            let mut col_idx = 0usize;
+            loop {
+                let end = line_bytes[pos..]
+                    .find_byte(b'\t')
+                    .map_or(line_bytes.len(), |i| pos + i);
+                let cell = line[pos..end].trim_end_matches('\r');
+                if col_idx == chr_col {
+                    chr_slice = Some(cell);
+                    columns.push(String::new());
+                } else {
+                    columns.push(cell.to_string());
+                }
+                if end == line_bytes.len() {
+                    break;
+                }
+                pos = end + 1;
+                col_idx += 1;
+            }
             columns
         } else {
+            let cells = line.split('\t').map(|s| s.trim_end_matches('\r'));
             // A tab is ASCII, so the bytes split into the text's cells.
             cells
                 .zip(bytes.split(|&byte| byte == b'\t'))
@@ -2297,12 +2860,18 @@ impl TabixAnnotator {
                 })
                 .collect()
         };
-        if columns.len() <= self.config.chr_col || columns.len() <= self.config.start_col {
+        if columns.len() <= chr_col || columns.len() <= self.config.start_col {
             return None;
         }
 
-        let chr = std::mem::take(&mut columns[self.config.chr_col]);
-        let start = self.line_start(line)?;
+        let chr = match chr_slice {
+            Some(c) => c.to_string(),
+            None => std::mem::take(&mut columns[chr_col]),
+        };
+        let start = match known_start {
+            Some(s) => s,
+            None => self.line_start(line)?,
+        };
         let end = self
             .config
             .end_or(start, &columns, |cell| self.unread_end(start, cell))?;
@@ -2319,7 +2888,29 @@ impl TabixAnnotator {
     /// The record of `line` when it lies on `file_chr`: a chunk's bounds alone
     /// do not keep another chromosome's lines out of a read.
     fn record_on(&self, line: &str, bytes: &[u8], file_chr: &bstr::BString) -> Option<TabixRecord> {
+        if self.byte_columns.is_empty() && self.line_chr_bytes(bytes) != Some(file_chr.as_slice()) {
+            return None;
+        }
         self.parse_line(line, bytes)
+            .filter(|record| record.chr.as_bytes() == file_chr.as_slice())
+    }
+
+    /// Raw-byte fast path of [`Self::record_on`] when `line_start` was already
+    /// parsed: rejects wrong-chromosome lines before UTF-8 validation and reuses
+    /// `line_start` without re-splitting the start column.
+    fn record_on_raw_with_start(
+        &self,
+        raw_line: &[u8],
+        line_start: u64,
+        file_chr: &bstr::BString,
+    ) -> Option<TabixRecord> {
+        if self.byte_columns.is_empty()
+            && self.line_chr_bytes(self.trim_raw_line(raw_line)) != Some(file_chr.as_slice())
+        {
+            return None;
+        }
+        let (text, bytes) = self.line_parts(raw_line);
+        self.parse_line_with_start(&text, bytes, Some(line_start))
             .filter(|record| record.chr.as_bytes() == file_chr.as_slice())
     }
 
@@ -2378,9 +2969,24 @@ fn cluster_end(windows: &[(u64, u64)], first: usize) -> usize {
     cluster_end_for_shift(windows, first, None)
 }
 
+/// Whether `line` contains a tab delimiter after 0-based column `col`, proving
+/// every column `0..=col` is complete and not cut by a BGZF block boundary.
+#[inline]
+fn has_tab_after_col(line: &[u8], col: usize) -> bool {
+    let mut rest = line;
+    for _ in 0..=col {
+        let Some(tab) = rest.find_byte(b'\t') else {
+            return false;
+        };
+        rest = &rest[tab + 1..];
+    }
+    true
+}
+
 /// [`cluster_end`], optionally also bridging windows that fall in the same
 /// index leaf bin (`1 << min_shift`) so one index lookup serves them together.
 fn cluster_end_for_shift(windows: &[(u64, u64)], first: usize, min_shift: Option<u32>) -> usize {
+    let min_shift = min_shift.filter(|&shift| shift < u64::BITS);
     let mut past = first + 1;
     while past < windows.len() {
         let prev_end = windows[past - 1].1;
@@ -2497,7 +3103,7 @@ struct PreadBlockReader<'a> {
 impl Drop for PreadBlockReader<'_> {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.buf);
-        if buf.capacity() <= (2 << 20) {
+        if buf.capacity() <= (1 << 20) {
             let _ = PREAD_BUF.try_with(|cell| {
                 if let Ok(mut slot) = cell.try_borrow_mut() {
                     if buf.capacity() > slot.capacity() {
@@ -2709,7 +3315,7 @@ fn block_line_runs(
             break;
         }
         let begin = if open_line {
-            match block.iter().position(|&b| b == b'\n') {
+            match block.find_byte(b'\n') {
                 Some(at) => at + 1,
                 None => continue,
             }
@@ -2722,16 +3328,13 @@ fn block_line_runs(
             open_line = last != b'\n';
         }
         let rest = &block[begin..];
-        let body_end = rest
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |at| at + 1);
+        let body_end = rest.rfind_byte(b'\n').map_or(0, |at| at + 1);
         let mut straddle = None;
         if body_end < rest.len() {
             let mut line = rest[body_end..].to_vec();
             let mut ended = false;
             for next in blocks.iter().skip(i + 1) {
-                match next.iter().position(|&b| b == b'\n') {
+                match next.find_byte(b'\n') {
                     Some(at) => {
                         line.extend_from_slice(&next[..=at]);
                         ended = true;
@@ -7054,7 +7657,7 @@ mod tests {
         let chr = bstr::BString::from("21");
         let inflated = |windows: &[(u64, u64)]| {
             let (_, read) = ann
-                .inflate_blocks_near_windows(&slice, windows, &chr)
+                .inflate_blocks_near_windows(&slice, false, windows, &chr)
                 .unwrap();
             read.iter().filter(|&&read| read).count()
         };
@@ -7063,6 +7666,80 @@ mod tests {
         assert_eq!(inflated(&[(1, 9000)]), all);
         assert!(inflated(&[(2500, 2500)]) <= 12);
         assert!(inflated(&[(1, 999)]) <= 8);
+
+        // `last_is_tail = true` skips inflating the trailing tail block when
+        // the preceding block ends on a newline.
+        let (_, read_tail) = ann
+            .inflate_blocks_near_windows(&slice, true, &[(1, 9000)], &chr)
+            .unwrap();
+        assert!(!read_tail[all - 1], "tail block should stay skipped");
+    }
+
+    #[test]
+    fn scan_chr_raw_and_aggregate_spans_f64_handle_straddles_and_edge_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        // Multi-block BGZF where rows straddle block boundaries, end in CRLF,
+        // omit `end_col`, or hold non-UTF-8 bytes after digits in `end_col`.
+        let data = dir.path().join("raw-straddle.tsv.gz");
+        let b0 = b"21\t100\t120\tG1\r\n21\t200\t220\tG2".to_vec();
+        let mut b1 = b"_tail\r\n21\t300\n21\t400\t450".to_vec();
+        b1.push(0xff);
+        b1.extend_from_slice(b"\tG4\n");
+        let offsets = write_blocks(&data, &[&b0, &b1]);
+        let position = |block: usize| bgzf::VirtualPosition::try_from((offsets[block], 0)).unwrap();
+        write_tbi(&data, vec![Chunk::new(position(0), position(2))]);
+        let config = TabixConfig {
+            file_path: data,
+            chr_col: 0,
+            start_col: 1,
+            end_col: Some(2),
+            ref_col: None,
+            alt_col: None,
+            zero_based: false,
+        };
+        let ann = TabixAnnotator::open(config)
+            .unwrap()
+            .keeping_trailing_whitespace();
+        let (keys, vals) = ann
+            .scan_chr_raw("21", &|start, end, line| {
+                assert!(!line.ends_with(b"\n") && !line.ends_with(b"\r"));
+                Some((start, end, line.to_vec()))
+            })
+            .unwrap()
+            .expect("scan_chr_raw should succeed");
+        assert_eq!(keys, [100, 200, 300, 400]);
+        assert_eq!(vals[0].0, 100);
+        assert_eq!(vals[0].1, 120);
+        assert_eq!(vals[1].2, b"21\t200\t220\tG2_tail");
+        assert_eq!((vals[2].0, vals[2].1), (300, 300));
+        assert_eq!((vals[3].0, vals[3].1), (400, 450));
+
+        // `aggregate_spans_f64` with `chr_col` in the last column across a
+        // straddling line and duplicate query spans.
+        let agg_path = dir.path().join("agg-last-chr.tsv.gz");
+        let a0 = b"10\t2.5\t21\n20\t3.5\t2".to_vec();
+        let a1 = b"1\n30\t4.0\t21  \n".to_vec();
+        let a_off = write_blocks(&agg_path, &[&a0, &a1]);
+        let a_pos = |block: usize| bgzf::VirtualPosition::try_from((a_off[block], 0)).unwrap();
+        write_tbi(&agg_path, vec![Chunk::new(a_pos(0), a_pos(2))]);
+        let agg_ann = TabixAnnotator::open(TabixConfig {
+            file_path: agg_path,
+            chr_col: 2,
+            start_col: 0,
+            end_col: None,
+            ref_col: None,
+            alt_col: None,
+            zero_based: false,
+        })
+        .unwrap();
+        let mut spans = vec![(10, 30, 0), (10, 30, 1), (20, 20, 2)];
+        let got = agg_ann
+            .aggregate_spans_f64::<1>("21", &mut spans, 1, 1, |b| {
+                std::str::from_utf8(b).unwrap().parse::<f64>().unwrap()
+            })
+            .unwrap()
+            .expect("aggregate_spans_f64 should succeed");
+        assert_eq!(got, vec![(0, [10.0], 3), (1, [10.0], 3), (2, [3.5], 1)]);
     }
 
     /// A block whose deflate body is damaged is not read when it lies between
@@ -9408,5 +10085,15 @@ mod key_position_tests {
         ] {
             assert_eq!(allele_match::perl_increment(cell), incremented, "{cell:?}");
         }
+    }
+
+    #[test]
+    fn cluster_end_for_shift_guards_large_csi_min_shift() {
+        let windows = [(10, 10), (5_000, 5_000)];
+        // A malformed CSI `min_shift >= 64` must fall back to gap-bridging
+        // without shift overflow.
+        assert_eq!(super::cluster_end_for_shift(&windows, 0, Some(64)), 1);
+        assert_eq!(super::cluster_end_for_shift(&windows, 0, Some(100)), 1);
+        assert_eq!(super::cluster_end_for_shift(&windows, 0, Some(14)), 2);
     }
 }

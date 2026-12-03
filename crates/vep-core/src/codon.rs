@@ -13,9 +13,6 @@
 //! under, [`complement_base`] / [`reverse_complement`] for strand
 //! conversion, and [`aa_three_letter`] for IUPAC three-letter amino acid names.
 
-use std::collections::HashMap;
-use std::sync::LazyLock;
-
 /// One genetic code as `Bio::Tools::CodonTable` holds one: the amino acid of
 /// each codon and the start marks (`M` at a start codon, `-` elsewhere), both
 /// in the module's codon order `TTT TTC TTA TTG TCT ... GGG`, the first base
@@ -381,37 +378,33 @@ pub fn is_ter_codon(codon: &[u8], table: u8) -> bool {
     genetic_code(table).is_some_and(|code| every_reading_marked(codon, code.amino_acids, b'*'))
 }
 
-/// Three-letter amino acid codes.
-static AA_THREE_LETTER: LazyLock<HashMap<u8, &'static str>> = LazyLock::new(|| {
-    let mut m = HashMap::new();
-    m.insert(b'A', "Ala");
-    m.insert(b'R', "Arg");
-    m.insert(b'N', "Asn");
-    m.insert(b'D', "Asp");
-    m.insert(b'C', "Cys");
-    m.insert(b'E', "Glu");
-    m.insert(b'Q', "Gln");
-    m.insert(b'G', "Gly");
-    m.insert(b'H', "His");
-    m.insert(b'I', "Ile");
-    m.insert(b'L', "Leu");
-    m.insert(b'K', "Lys");
-    m.insert(b'M', "Met");
-    m.insert(b'F', "Phe");
-    m.insert(b'P', "Pro");
-    m.insert(b'S', "Ser");
-    m.insert(b'T', "Thr");
-    m.insert(b'W', "Trp");
-    m.insert(b'Y', "Tyr");
-    m.insert(b'V', "Val");
-    m.insert(b'*', "Ter");
-    m.insert(b'X', "Xaa");
-    m
-});
-
 /// Get three-letter amino acid code from single-letter code.
+#[inline]
 pub fn aa_three_letter(aa: u8) -> &'static str {
-    AA_THREE_LETTER.get(&aa).unwrap_or(&"Xaa")
+    match aa {
+        b'A' => "Ala",
+        b'R' => "Arg",
+        b'N' => "Asn",
+        b'D' => "Asp",
+        b'C' => "Cys",
+        b'E' => "Glu",
+        b'Q' => "Gln",
+        b'G' => "Gly",
+        b'H' => "His",
+        b'I' => "Ile",
+        b'L' => "Leu",
+        b'K' => "Lys",
+        b'M' => "Met",
+        b'F' => "Phe",
+        b'P' => "Pro",
+        b'S' => "Ser",
+        b'T' => "Thr",
+        b'W' => "Trp",
+        b'Y' => "Tyr",
+        b'V' => "Val",
+        b'*' => "Ter",
+        _ => "Xaa",
+    }
 }
 
 /// Reverse complement a DNA sequence, as Ensembl's `reverse_comp` does

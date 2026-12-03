@@ -447,31 +447,11 @@ impl LofteePlugin {
         }
     }
 
-    /// NON_CAN_SPLICE: intron does not start with GT and end with AG (on the
-    /// transcript strand). Returns `None` when the motif can't be read (no FASTA).
-    fn non_canonical_intron(
-        &self,
-        ctx: &LofteeContext,
-        chr: &str,
-        intron_rank: u32,
-    ) -> Option<bool> {
-        let (donor, acceptor) = self.intron_motif(ctx, chr, intron_rank)?;
-        Some(&donor != b"GT" || &acceptor != b"AG")
-    }
-
-    /// GC_TO_GT_DONOR: a donor SNV where the intron starts with GC and the
-    /// variant changes C->T, making the donor more canonical (GT). LoFTEE checks
-    /// `feature_seq` ref C -> alt T against a GC intron start: the alleles on the
-    /// transcript's strand, so a record given on the reverse strand is read on the
-    /// forward strand first.
-    fn gc_to_gt_donor(
-        &self,
+    fn gc_to_gt_donor_with_motif(
         ctx: &LofteeContext,
         variant: &InputVariant,
-        chr: &str,
-        intron_rank: u32,
+        donor: [u8; 2],
     ) -> Option<bool> {
-        let (donor, _) = self.intron_motif(ctx, chr, intron_rank)?;
         if &donor != b"GC" {
             return Some(false);
         }
@@ -488,6 +468,23 @@ impl LofteePlugin {
             a = complement(a);
         }
         Some(r == b'C' && a == b'T')
+    }
+
+    /// GC_TO_GT_DONOR: a donor SNV where the intron starts with GC and the
+    /// variant changes C->T, making the donor more canonical (GT). LoFTEE checks
+    /// `feature_seq` ref C -> alt T against a GC intron start: the alleles on the
+    /// transcript's strand, so a record given on the reverse strand is read on the
+    /// forward strand first.
+    #[cfg(test)]
+    fn gc_to_gt_donor(
+        &self,
+        ctx: &LofteeContext,
+        variant: &InputVariant,
+        chr: &str,
+        intron_rank: u32,
+    ) -> Option<bool> {
+        let (donor, _) = self.intron_motif(ctx, chr, intron_rank)?;
+        Self::gc_to_gt_donor_with_motif(ctx, variant, donor)
     }
 
     /// The GERP source Ensembl VEP's LoF plugin reads when none is named: on
@@ -1235,14 +1232,16 @@ impl LofteePlugin {
                         filters.push("SMALL_INTRON");
                     }
                     if vep_splice_lof {
-                        if has_consequence(tc, &[Consequence::SpliceDonorVariant]) {
-                            if let Some(true) = self.gc_to_gt_donor(ctx, variant, chr, intron_rank)
+                        if let Some((donor, acceptor)) = self.intron_motif(ctx, chr, intron_rank) {
+                            if has_consequence(tc, &[Consequence::SpliceDonorVariant])
+                                && Self::gc_to_gt_donor_with_motif(ctx, variant, donor)
+                                    == Some(true)
                             {
                                 filters.push("GC_TO_GT_DONOR");
                             }
-                        }
-                        if let Some(true) = self.non_canonical_intron(ctx, chr, intron_rank) {
-                            flags.push("NON_CAN_SPLICE");
+                            if &donor != b"GT" || &acceptor != b"AG" {
+                                flags.push("NON_CAN_SPLICE");
+                            }
                         }
                         if is_utr_splice(ctx, variant, true) {
                             filters.push("5UTR_SPLICE");

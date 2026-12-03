@@ -86,17 +86,19 @@ pub struct ConservationPlugin {
     source: Option<Source>,
 }
 
-/// An opened bigWig with its chromosome names.
+/// An opened bigWig with its chromosome names and a pool of reopened readers.
 struct Source {
     file: String,
-    /// The reader the batch's own readers are reopened from: `get_interval`
-    /// takes `&mut self`, so each pool thread reads through its own.
+    /// The reader new pooled readers are reopened from when the pool is empty.
     reader: Mutex<BigWigRead<ReopenableFile>>,
+    /// Idle reopened readers reused across batches so we avoid per-batch
+    /// `File::open` and bigWig index/header re-parsing on every worker thread.
+    pool: Mutex<Vec<BigWigRead<ReopenableFile>>>,
     /// The file's chromosome names by the name a record reaches them under:
     /// the file's own name with a leading `chr` removed, a later chromosome
     /// of the file winning a shared key, as the hash of
     /// `BigFileParser.pm:104-109` has it.
-    chromosomes: HashMap<String, String>,
+    chromosomes: rustc_hash::FxHashMap<String, String>,
 }
 
 impl Source {
@@ -118,8 +120,32 @@ impl Source {
         Ok(Self {
             file: file.to_string(),
             reader: Mutex::new(reader),
+            pool: Mutex::new(Vec::new()),
             chromosomes,
         })
+    }
+
+    fn checkout_reader(&self) -> Result<BigWigRead<ReopenableFile>, PluginError> {
+        if let Some(reader) = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+        {
+            return Ok(reader);
+        }
+        self.reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reopen()
+            .map_err(|error| self.read_error(&error))
+    }
+
+    fn return_reader(&self, reader: BigWigRead<ReopenableFile>) {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(reader);
     }
 
     /// The file's chromosome a record's name reaches: the name less a leading
@@ -178,42 +204,60 @@ impl Source {
                 first = past;
             }
         }
-        let read = clusters
-            .par_iter()
-            .map_init(
-                || {
-                    self.reader
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .reopen()
-                },
-                |reader, &(chromosome, cluster_start, cluster_end, windows)| {
-                    let reader = reader.as_mut().map_err(|error| self.read_error(&*error))?;
-                    let intervals: Vec<Value> = reader
-                        .get_interval(chromosome, cluster_start, cluster_end)
-                        .map_err(|error| self.read_error(&error))?
-                        .collect::<Result<_, _>>()
-                        .map_err(|error| self.read_error(&error))?;
-                    let mut scores = Vec::new();
-                    for &(index, start, end) in windows {
-                        let from = intervals.partition_point(|interval| interval.end <= start);
-                        let in_window = intervals[from..]
-                            .iter()
-                            .take_while(|interval| interval.start < end)
-                            .map(|interval| Value {
-                                start: interval.start.max(start),
-                                end: interval.end.min(end),
-                                value: interval.value,
-                            });
-                        if let Some(score) = score(in_window, method) {
-                            scores.push((index, score));
-                        }
+        let run_chunk = |chunk: &[(&str, u32, u32, &[Window])]| -> Result<Scores, PluginError> {
+            let mut reader = self.checkout_reader()?;
+            let mut scores = Vec::new();
+            let mut res = Ok(());
+            for &(chromosome, cluster_start, cluster_end, windows) in chunk {
+                let intervals: Vec<Value> = match reader
+                    .get_interval(chromosome, cluster_start, cluster_end)
+                    .map_err(|error| self.read_error(&error))
+                    .and_then(|iter| {
+                        iter.collect::<Result<_, _>>()
+                            .map_err(|error| self.read_error(&error))
+                    }) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
                     }
-                    Ok(scores)
-                },
-            )
-            .collect::<Result<Vec<Scores>, PluginError>>()?;
-        let mut scores: Scores = read.into_iter().flatten().collect();
+                };
+                for &(index, start, end) in windows {
+                    let from = intervals.partition_point(|interval| interval.end <= start);
+                    let in_window = intervals[from..]
+                        .iter()
+                        .take_while(|interval| interval.start < end)
+                        .map(|interval| Value {
+                            start: interval.start.max(start),
+                            end: interval.end.min(end),
+                            value: interval.value,
+                        });
+                    if let Some(score) = score(in_window, method) {
+                        scores.push((index, score));
+                    }
+                }
+            }
+            if res.is_ok() {
+                self.return_reader(reader);
+            }
+            res.map(|()| scores)
+        };
+        if clusters.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut scores: Scores = if clusters.len() >= 16 && rayon::current_num_threads() > 1 {
+            let chunk_len = clusters
+                .len()
+                .div_ceil(rayon::current_num_threads().min(16))
+                .max(8);
+            let read = clusters
+                .par_chunks(chunk_len)
+                .map(run_chunk)
+                .collect::<Result<Vec<Scores>, PluginError>>()?;
+            read.into_iter().flatten().collect()
+        } else {
+            run_chunk(&clusters)?
+        };
         scores.sort_unstable_by_key(|(index, _)| *index);
         Ok(scores)
     }
