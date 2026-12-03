@@ -207,7 +207,7 @@ impl Source {
         }
         let run_chunk = |chunk: &[(&str, u32, u32, &[Window])]| -> Result<Scores, PluginError> {
             let mut reader = self.checkout_reader()?;
-            let mut scores = Vec::new();
+            let mut scores: Scores = Vec::new();
             let mut intervals: Vec<Value> = Vec::new();
             let mut res = Ok(());
             for &(chromosome, cluster_start, cluster_end, windows) in chunk {
@@ -235,13 +235,14 @@ impl Source {
                         break;
                     }
                 }
-                let mut prev_window: Option<(u32, u32, Option<String>)> = None;
+                let mut prev_window: Option<(u32, u32, bool)> = None;
                 let mut cursor = 0usize;
                 for &(index, start, end) in windows {
-                    if let Some((ps, pe, ref cached)) = prev_window {
+                    if let Some((ps, pe, has_score)) = prev_window {
                         if ps == start && pe == end {
-                            if let Some(score) = cached {
-                                scores.push((index, score.clone()));
+                            if has_score {
+                                let last = scores.last().unwrap().1.clone();
+                                scores.push((index, last));
                             }
                             continue;
                         }
@@ -257,11 +258,13 @@ impl Source {
                             end: interval.end.min(end),
                             value: interval.value,
                         });
-                    let computed = score(in_window, method);
-                    if let Some(ref s) = computed {
-                        scores.push((index, s.clone()));
-                    }
-                    prev_window = Some((start, end, computed));
+                    let has_score = if let Some(s) = score(in_window, method) {
+                        scores.push((index, s));
+                        true
+                    } else {
+                        false
+                    };
+                    prev_window = Some((start, end, has_score));
                 }
             }
             if res.is_ok() {

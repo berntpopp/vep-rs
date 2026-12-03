@@ -418,6 +418,7 @@ impl<'a> GziScanReader<'a> {
             .min(self.buf.len());
         let mut file = self.file;
         file.seek(SeekFrom::Start(at)).ok()?;
+        self.win_len = 0;
         let mut filled = 0;
         while filled < want {
             match file.read(&mut self.buf[filled..want]) {

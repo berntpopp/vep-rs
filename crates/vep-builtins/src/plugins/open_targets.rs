@@ -33,11 +33,11 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use tracing::debug;
 
-use crate::annotation_store::{open_backend, AnnotationStore, Backend};
+use crate::annotation_store::{open_best_store_with, AnnotationStore};
 use crate::params::PluginParams;
 use crate::tabix::allele_match::{self, KeyPosition};
 use crate::tabix::{
-    merge_intervals, normalize_range_bounds, split_field_count, table_contig,
+    merge_intervals, normalize_range_bounds, overlaps_sorted, split_field_count, table_contig,
     without_carriage_returns, BatchQueryResult, TabixAnnotator, TabixConfig, TabixRecord,
 };
 use crate::traits::{BuiltinPlugin, PluginError, PrefetchData};
@@ -401,15 +401,6 @@ fn bytes_to_boxed_str(bytes: &[u8]) -> Box<str> {
     }
 }
 
-#[inline]
-fn overlaps_sorted(windows: &[(u64, u64)], pos: u64) -> bool {
-    if windows.is_empty() {
-        return false;
-    }
-    let idx = windows.partition_point(|&(s, _)| s <= pos);
-    idx > 0 && pos <= windows[idx - 1].1
-}
-
 /// Compact row retained from raw BGZF bytes on the zero-`TabixRecord` fast path:
 /// stores only the position, alleles, and the selected output columns for rows
 /// that already passed the `isLead` and `study_types` filters.
@@ -423,7 +414,7 @@ struct CompactOpenTargetsRow {
 
 enum OpenTargetsRow {
     Compact(CompactOpenTargetsRow),
-    Full(TabixRecord),
+    Undefined { chr: Box<str>, start: u64 },
 }
 
 impl OpenTargetsRow {
@@ -431,7 +422,7 @@ impl OpenTargetsRow {
     fn start(&self) -> u64 {
         match self {
             Self::Compact(r) => r.start,
-            Self::Full(r) => r.start,
+            Self::Undefined { start, .. } => *start,
         }
     }
 }
@@ -452,7 +443,7 @@ enum OpenTargetsPrefetch {
 /// Open Targets Platform association plugin.
 pub struct OpenTargetsPlugin {
     /// The export, opened by `init`.
-    store: Option<Backend>,
+    store: Option<Box<dyn AnnotationStore>>,
     /// The export's path as given, which a failure on one of its rows names.
     file: String,
     /// The file's name, which every field description cites.
@@ -619,15 +610,19 @@ impl OpenTargetsPlugin {
     /// `,`-joined in file order for the text formats, `NA` for a record without
     /// one, and one record object per match for the JSON format
     /// (`_join_results`, OpenTargets.pm:322-343).
-    fn write(&self, variant: &mut InputVariant, matched: &[&TabixRecord]) {
+    fn write<'a, R>(
+        &self,
+        variant: &mut InputVariant,
+        matched: &'a [R],
+        mut value_at: impl FnMut(&'a R, usize, usize) -> Option<&'a str>,
+    ) {
         let selected = &self.selected_indices;
         let mut joined: Vec<String> = vec![String::new(); selected.len()];
         let mut records: Vec<PluginRecord> = Vec::with_capacity(matched.len());
-        for (n, record) in matched.iter().enumerate() {
-            let present = split_field_count(&record.columns);
+        for (n, row) in matched.iter().enumerate() {
             let mut object = PluginRecord::with_capacity(selected.len());
             for (slot, &index) in selected.iter().enumerate() {
-                let value = cell(record, present, index);
+                let value = value_at(row, slot, index);
                 if n > 0 {
                     joined[slot].push(',');
                 }
@@ -647,6 +642,25 @@ impl OpenTargetsPlugin {
         variant
             .plugin_records
             .insert(PLUGIN_NAME.to_string(), records);
+    }
+
+    fn annotate_from_batch(
+        &self,
+        variant: &mut InputVariant,
+        batch: &BatchQueryResult,
+    ) -> Result<(), PluginError> {
+        let (chr, start, end) = query_region(variant, self.assembly);
+        let candidates = batch.lookup(chr, start, end);
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let matched = self.matched(variant, candidates)?;
+        if !matched.is_empty() {
+            self.write(variant, &matched, |record, _, index| {
+                cell(record, split_field_count(&record.columns), index)
+            });
+        }
+        Ok(())
     }
 
     /// Parses one raw BGZF line directly into a compact row, rejecting rows
@@ -714,9 +728,10 @@ impl OpenTargetsPlugin {
                 Err(_) => perl_true(&String::from_utf8_lossy(pos_bytes)),
             };
             if pos_true {
-                return table
-                    .record_on_raw_with_start(line, line_start, file_chr)
-                    .map(OpenTargetsRow::Full);
+                return Some(OpenTargetsRow::Undefined {
+                    chr: bytes_to_boxed_str(file_chr.as_slice()),
+                    start: line_start,
+                });
             }
             return None;
         }
@@ -726,7 +741,7 @@ impl OpenTargetsPlugin {
             if let Some(code) = allele_match::snv_code(ref_b[0], alt_b[0]) {
                 let has_snv =
                     (snv_mask.get(&line_start).copied().unwrap_or(0) & (1u16 << code)) != 0;
-                if !has_snv && !overlaps_sorted(non_snv_windows, line_start) {
+                if !has_snv && !overlaps_sorted(line_start, non_snv_windows) {
                     return None;
                 }
             }
@@ -753,7 +768,7 @@ impl OpenTargetsPlugin {
         &self,
         variant: &InputVariant,
         candidates: &'a [OpenTargetsRow],
-    ) -> Result<Vec<&'a OpenTargetsRow>, PluginError> {
+    ) -> Result<Vec<&'a CompactOpenTargetsRow>, PluginError> {
         let alternates = record_alternate_alleles(variant);
         let mut matched = Vec::new();
         for row in candidates {
@@ -766,72 +781,20 @@ impl OpenTargetsPlugin {
                         &c.ref_allele,
                         &c.alt_allele,
                     ) {
-                        matched.push(row);
+                        matched.push(c);
                     }
                 }
-                OpenTargetsRow::Full(record) => {
-                    if !self.keeps(record) {
-                        continue;
-                    }
-                    match alleles_match(variant, &alternates, record) {
-                        Some(true) => matched.push(row),
-                        Some(false) => {}
-                        None => {
-                            return Err(allele_match::undefined_allele_row(
-                                PLUGIN_NAME,
-                                &self.file,
-                                record,
-                            ))
-                        }
-                    }
+                OpenTargetsRow::Undefined { chr, start } => {
+                    return Err(allele_match::undefined_allele_row_at(
+                        PLUGIN_NAME,
+                        &self.file,
+                        chr,
+                        *start,
+                    ));
                 }
             }
         }
         Ok(matched)
-    }
-
-    fn write_rows(&self, variant: &mut InputVariant, matched: &[&OpenTargetsRow]) {
-        let selected = &self.selected_indices;
-        let mut joined: Vec<String> = vec![String::new(); selected.len()];
-        let mut records: Vec<PluginRecord> = Vec::with_capacity(matched.len());
-        for (n, row) in matched.iter().enumerate() {
-            let mut object = PluginRecord::with_capacity(selected.len());
-            match row {
-                OpenTargetsRow::Compact(c) => {
-                    for (slot, &index) in selected.iter().enumerate() {
-                        let value = c.values[slot].as_deref();
-                        if n > 0 {
-                            joined[slot].push(',');
-                        }
-                        joined[slot].push_str(value.filter(|v| !v.is_empty()).unwrap_or(MISSING));
-                        object.insert(self.record_keys[index].clone(), value.map(str::to_string));
-                    }
-                }
-                OpenTargetsRow::Full(record) => {
-                    let present = split_field_count(&record.columns);
-                    for (slot, &index) in selected.iter().enumerate() {
-                        let value = cell(record, present, index);
-                        if n > 0 {
-                            joined[slot].push(',');
-                        }
-                        joined[slot].push_str(value.filter(|v| !v.is_empty()).unwrap_or(MISSING));
-                        object.insert(self.record_keys[index].clone(), value.map(str::to_string));
-                    }
-                }
-            }
-            records.push(object);
-        }
-        for (slot, &index) in selected.iter().enumerate() {
-            variant.set_plugin_value(
-                self.record_keys[index].clone(),
-                std::mem::take(&mut joined[slot]),
-                false,
-                self.feature_types(),
-            );
-        }
-        variant
-            .plugin_records
-            .insert(PLUGIN_NAME.to_string(), records);
     }
 }
 
@@ -872,10 +835,8 @@ impl BuiltinPlugin for OpenTargetsPlugin {
     }
 
     fn set_reference_fasta(&mut self, fasta: Option<std::sync::Arc<vep_fasta::IndexedFasta>>) {
-        match self.store.as_mut() {
-            Some(Backend::Table(table)) => table.set_reference_fasta(fasta),
-            Some(Backend::Store(store)) => store.set_reference_fasta(fasta),
-            None => {}
+        if let Some(store) = self.store.as_mut() {
+            store.set_reference_fasta(fasta);
         }
     }
 
@@ -912,7 +873,7 @@ impl BuiltinPlugin for OpenTargetsPlugin {
         // A row keeps the whitespace before its line end, which Ensembl VEP's
         // `split /\t/` leaves on the line's last cell (`parse_data`,
         // OpenTargets.pm:396), so a whitespace-only last cell is a value.
-        let mut store = open_backend(
+        let mut store = open_best_store_with(
             Path::new(file),
             config,
             self.assembly,
@@ -922,23 +883,10 @@ impl BuiltinPlugin for OpenTargetsPlugin {
             PluginError::Init(message) => PluginError::Init(format!("{PLUGIN_NAME}: {message}")),
             other => other,
         })?;
-        match &mut store {
-            Backend::Table(table) => {
-                if let Some(frame) = table.mitochondrial_frame_mut() {
-                    frame.set_allele_column(Some(REF_COLUMN));
-                }
-            }
-            Backend::Store(binary) => {
-                if let Some(frame) = binary.mitochondrial_frame_mut() {
-                    frame.set_allele_column(Some(REF_COLUMN));
-                }
-            }
+        if let Some(frame) = store.mitochondrial_frame_mut() {
+            frame.set_allele_column(Some(REF_COLUMN));
         }
-        let header = match &store {
-            Backend::Table(table) => table.header(),
-            Backend::Store(binary) => binary.header(),
-        }
-        .ok_or_else(|| {
+        let header = store.header().ok_or_else(|| {
             PluginError::Init(format!("{PLUGIN_NAME}: no header line found in {file}"))
         })?;
         let columns: Vec<String> = header.iter().skip(VARIANT_COLUMNS).cloned().collect();
@@ -1012,95 +960,89 @@ impl BuiltinPlugin for OpenTargetsPlugin {
         if variants.is_empty() {
             return Ok(None);
         }
-        match store {
-            Backend::Store(binary) => {
-                let regions: Vec<(&str, u64, u64)> = variants
-                    .iter()
-                    .filter(|v| self.annotates_variant(v))
-                    .map(|v| query_region(v, self.assembly))
-                    .collect();
-                Ok(Some(PrefetchData::new(OpenTargetsPrefetch::Batch(
-                    binary.query_batch(&regions)?,
-                ))))
+        let Some(table) = store.as_tabix() else {
+            let regions: Vec<(&str, u64, u64)> = variants
+                .iter()
+                .filter(|v| self.annotates_variant(v))
+                .map(|v| query_region(v, self.assembly))
+                .collect();
+            return Ok(Some(PrefetchData::new(OpenTargetsPrefetch::Batch(
+                store.query_batch(&regions)?,
+            ))));
+        };
+
+        type ChrAcc = (Vec<(u64, u64)>, FxHashMap<u64, u16>, Vec<(u64, u64)>);
+        let mut by_chr: HashMap<&str, ChrAcc> = HashMap::new();
+        for v in variants {
+            if !self.annotates_variant(v) {
+                continue;
             }
-            Backend::Table(table) => {
-                type ChrAcc = (Vec<(u64, u64)>, FxHashMap<u64, u16>, Vec<(u64, u64)>);
-                let mut by_chr: HashMap<&str, ChrAcc> = HashMap::new();
-                for v in variants {
-                    if !self.annotates_variant(v) {
-                        continue;
-                    }
-                    let (contig, raw_start, raw_end) = query_region(v, self.assembly);
-                    let (s, e) = normalize_range_bounds(raw_start, raw_end);
-                    let entry = by_chr.entry(contig).or_default();
-                    entry.0.push((s, e));
-                    let (variant_ref, _) = v.forward_strand_alleles();
-                    let alternates = record_alternate_alleles(v);
-                    let mut all_snv =
-                        v.start == v.end && variant_ref.len() == 1 && !alternates.is_empty();
-                    if all_snv {
-                        let mut bits = 0u16;
-                        for alt in &alternates {
-                            if alt.len() == 1 {
-                                if let Some(code) = allele_match::snv_code(variant_ref[0], alt[0]) {
-                                    bits |= 1u16 << code;
-                                    continue;
-                                }
-                            }
-                            all_snv = false;
-                            break;
-                        }
-                        if all_snv {
-                            *entry.1.entry(v.start).or_insert(0) |= bits;
+            let (contig, raw_start, raw_end) = query_region(v, self.assembly);
+            let (s, e) = normalize_range_bounds(raw_start, raw_end);
+            let entry = by_chr.entry(contig).or_default();
+            entry.0.push((s, e));
+            let (variant_ref, _) = v.forward_strand_alleles();
+            let alternates = record_alternate_alleles(v);
+            let mut all_snv = v.start == v.end && variant_ref.len() == 1 && !alternates.is_empty();
+            if all_snv {
+                let mut bits = 0u16;
+                for alt in &alternates {
+                    if alt.len() == 1 {
+                        if let Some(code) = allele_match::snv_code(variant_ref[0], alt[0]) {
+                            bits |= 1u16 << code;
                             continue;
                         }
                     }
-                    entry.2.push((s, e));
+                    all_snv = false;
+                    break;
                 }
-                let mut chr_map: FxHashMap<String, OpenTargetsChrData> = FxHashMap::default();
-                for (chr, (mut intervals, snv_mask, mut non_snv)) in by_chr {
-                    intervals.sort_unstable_by_key(|&(s, _)| s);
-                    let windows = merge_intervals(&intervals, 1);
-                    non_snv.sort_unstable_by_key(|&(s, _)| s);
-                    let non_snv_windows = merge_intervals(&non_snv, 1);
-                    let mapped =
-                        table.query_windows_map(chr, &windows, &|line, line_start, file_chr| {
-                            self.parse_raw_row(
-                                table,
-                                line,
-                                line_start,
-                                file_chr,
-                                &snv_mask,
-                                &non_snv_windows,
-                            )
-                        })?;
-                    match mapped {
-                        Some(mut rows) => {
-                            if !rows.is_empty() {
-                                if rows.windows(2).any(|w| w[0].start() > w[1].start()) {
-                                    rows.sort_by_key(OpenTargetsRow::start);
-                                }
-                                let keys: Vec<u64> =
-                                    rows.iter().map(OpenTargetsRow::start).collect();
-                                chr_map.insert(
-                                    chr.to_string(),
-                                    OpenTargetsChrData::Compact { keys, rows },
-                                );
-                            }
+                if all_snv {
+                    *entry.1.entry(v.start).or_insert(0) |= bits;
+                    continue;
+                }
+            }
+            entry.2.push((s, e));
+        }
+        let mut chr_map: FxHashMap<String, OpenTargetsChrData> = FxHashMap::default();
+        for (chr, (mut intervals, snv_mask, mut non_snv)) in by_chr {
+            intervals.sort_unstable_by_key(|&(s, _)| s);
+            let windows = merge_intervals(&intervals, 1);
+            non_snv.sort_unstable_by_key(|&(s, _)| s);
+            let non_snv_windows = merge_intervals(&non_snv, 1);
+            let mapped =
+                table.query_windows_map(chr, &windows, &|line, line_start, file_chr| {
+                    self.parse_raw_row(
+                        table,
+                        line,
+                        line_start,
+                        file_chr,
+                        &snv_mask,
+                        &non_snv_windows,
+                    )
+                })?;
+            match mapped {
+                Some(mut rows) => {
+                    if !rows.is_empty() {
+                        if rows.windows(2).any(|w| w[0].start() > w[1].start()) {
+                            rows.sort_by_key(OpenTargetsRow::start);
                         }
-                        None => {
-                            let chr_regions: Vec<(&str, u64, u64)> =
-                                windows.iter().map(|&(s, e)| (chr, s, e)).collect();
-                            let batch = table.query_batch(&chr_regions)?;
-                            if !batch.is_empty() {
-                                chr_map.insert(chr.to_string(), OpenTargetsChrData::Full(batch));
-                            }
-                        }
+                        let keys: Vec<u64> = rows.iter().map(OpenTargetsRow::start).collect();
+                        chr_map.insert(chr.to_string(), OpenTargetsChrData::Compact { keys, rows });
                     }
                 }
-                Ok(Some(PrefetchData::new(OpenTargetsPrefetch::Fast(chr_map))))
+                None => {
+                    let records = table.query_windows(chr, &windows)?;
+                    if !records.is_empty() {
+                        let batch = BatchQueryResult::from_sorted_records(HashMap::from([(
+                            chr.to_string(),
+                            records,
+                        )]));
+                        chr_map.insert(chr.to_string(), OpenTargetsChrData::Full(batch));
+                    }
+                }
             }
         }
+        Ok(Some(PrefetchData::new(OpenTargetsPrefetch::Fast(chr_map))))
     }
 
     fn supports_chunk_execution(&self) -> bool {
@@ -1124,20 +1066,8 @@ impl BuiltinPlugin for OpenTargetsPlugin {
                     if !self.annotates_variant(variant) {
                         continue;
                     }
-                    let (chr, start, end) = query_region(variant, self.assembly);
-                    let candidates = batch.lookup(chr, start, end);
-                    if candidates.is_empty() {
-                        continue;
-                    }
-                    match self.matched(variant, candidates) {
-                        Ok(matched) => {
-                            if !matched.is_empty() {
-                                self.write(variant, &matched);
-                            }
-                        }
-                        Err(error) => {
-                            first_error.get_or_insert(error);
-                        }
+                    if let Err(error) = self.annotate_from_batch(variant, batch) {
+                        first_error.get_or_insert(error);
                     }
                 }
                 first_error.map_or(Ok(()), Err)
@@ -1151,45 +1081,34 @@ impl BuiltinPlugin for OpenTargetsPlugin {
                     if !self.annotates_variant(variant) {
                         continue;
                     }
-                    let (chr, raw_start, raw_end) = query_region(variant, self.assembly);
-                    let Some(chr_data) = chr_map.get(chr) else {
-                        continue;
+                    let (raw_start, raw_end, chr_data) = {
+                        let (chr, raw_start, raw_end) = query_region(variant, self.assembly);
+                        let Some(chr_data) = chr_map.get(chr) else {
+                            continue;
+                        };
+                        (raw_start, raw_end, chr_data)
                     };
-                    match chr_data {
+                    let res = match chr_data {
                         OpenTargetsChrData::Compact { keys, rows } => {
                             let (start, end) = normalize_range_bounds(raw_start, raw_end);
                             let lo = keys.partition_point(|&k| k < start);
                             let hi = keys.partition_point(|&k| k <= end);
                             if lo >= hi {
-                                continue;
-                            }
-                            match self.matched_rows(variant, &rows[lo..hi]) {
-                                Ok(matched) => {
+                                Ok(())
+                            } else {
+                                self.matched_rows(variant, &rows[lo..hi]).map(|matched| {
                                     if !matched.is_empty() {
-                                        self.write_rows(variant, &matched);
+                                        self.write(variant, &matched, |row, slot, _| {
+                                            row.values[slot].as_deref()
+                                        });
                                     }
-                                }
-                                Err(error) => {
-                                    first_error.get_or_insert(error);
-                                }
+                                })
                             }
                         }
-                        OpenTargetsChrData::Full(batch) => {
-                            let candidates = batch.lookup(chr, raw_start, raw_end);
-                            if candidates.is_empty() {
-                                continue;
-                            }
-                            match self.matched(variant, candidates) {
-                                Ok(matched) => {
-                                    if !matched.is_empty() {
-                                        self.write(variant, &matched);
-                                    }
-                                }
-                                Err(error) => {
-                                    first_error.get_or_insert(error);
-                                }
-                            }
-                        }
+                        OpenTargetsChrData::Full(batch) => self.annotate_from_batch(variant, batch),
+                    };
+                    if let Err(error) = res {
+                        first_error.get_or_insert(error);
                     }
                 }
                 first_error.map_or(Ok(()), Err)
@@ -2378,5 +2297,43 @@ mod tests {
                 .map(String::as_str),
             Some("ENSG4")
         );
+    }
+
+    #[test]
+    fn query_windows_map_fallback_matches_compact_fast_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = loaded(&export(dir.path()), &[]);
+        let base_variants = vec![
+            snv("21", 5030000, "A", "G"),
+            snv("21", 5030001, "C", "T"),
+            InputVariant::new("21".into(), 5030011, 5030011, b"T".to_vec(), b"-".to_vec()),
+        ];
+
+        let mut fast = base_variants.clone();
+        let fast_data = plugin.prefetch(&fast).unwrap().unwrap();
+        assert!(matches!(
+            fast_data.downcast_ref::<OpenTargetsPrefetch>().unwrap(),
+            OpenTargetsPrefetch::Fast(map) if matches!(map.get("21"), Some(OpenTargetsChrData::Compact { .. }))
+        ));
+        plugin.annotate(&mut fast, fast_data).unwrap();
+
+        // A coordinate past the tabix index's addressable range forces
+        // `query_windows_map` to return `Ok(None)`, falling back to
+        // `query_windows` -> `OpenTargetsChrData::Full`.
+        let mut fallback = base_variants;
+        fallback.push(snv("21", 600_000_000, "A", "G"));
+        let fallback_data = plugin.prefetch(&fallback).unwrap().unwrap();
+        assert!(matches!(
+            fallback_data.downcast_ref::<OpenTargetsPrefetch>().unwrap(),
+            OpenTargetsPrefetch::Fast(map) if matches!(map.get("21"), Some(OpenTargetsChrData::Full(_)))
+        ));
+        plugin.annotate(&mut fallback, fallback_data).unwrap();
+
+        for (i, (got, expected)) in fallback[..3].iter().zip(&fast).enumerate() {
+            assert_eq!(got.plugin_data, expected.plugin_data, "variant {i}");
+            assert_eq!(got.plugin_records, expected.plugin_records, "variant {i}");
+        }
+        assert!(fallback[3].plugin_data.is_empty());
+        assert!(fallback[3].plugin_records.is_empty());
     }
 }

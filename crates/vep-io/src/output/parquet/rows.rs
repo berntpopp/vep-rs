@@ -279,11 +279,7 @@ impl RowBatchBuilder {
                         self.scratch.extend_from_slice(value.as_bytes());
                     }
                 } else if matches!(spec.compiled, fields::CompiledField::PurePlugin) && no_custom {
-                    if fields::empty_value_is_written(name, variant, tc, &formatter.options) {
-                        cell.append_text("");
-                    } else {
-                        cell.append_null();
-                    }
+                    cell.append_null();
                     continue;
                 } else if !summary_row {
                     match spec.compiled {
@@ -905,26 +901,33 @@ mod tests {
     #[test]
     fn compiled_row_batch_builder_handles_plugins_overrides_and_empty_strings() {
         let mut opts = FieldOptions::default();
-        opts.set_plugin_fields(["MY_PLUG".to_string()]);
+        opts.set_plugin_fields(["MY_PLUG".to_string(), "ABSENT_PLUG".to_string()]);
         let f = Arc::new(ParquetOutputFormatter::new(
             opts,
-            vec!["MY_PLUG".to_string()],
+            vec!["MY_PLUG".to_string(), "ABSENT_PLUG".to_string()],
             vec!["21".to_string()],
         ));
         let mut v = variant();
+        let second_tc = v.transcript_consequences[0].clone();
+        v.transcript_consequences.push(second_tc);
         v.plugin_data.insert("MY_PLUG".into(), "var\tval".into());
         v.transcript_consequences[0]
             .plugin_data
             .insert("MY_PLUG".into(), "row_val".into());
         let batch = batch_of(&f, &v);
         assert_eq!(text_cell(&batch, "MY_PLUG", 0).as_deref(), Some("row_val"));
-
-        let mut v2 = variant();
-        v2.plugin_data.insert("MY_PLUG".into(), "var\tval".into());
-        let batch2 = batch_of(&f, &v2);
         assert_eq!(
-            text_cell(&batch2, "MY_PLUG", 0).as_deref(),
+            text_cell(&batch, "MY_PLUG", 1).as_deref(),
             Some("var%09val")
         );
+        assert_eq!(text_cell(&batch, "ABSENT_PLUG", 0), None);
+        assert_eq!(text_cell(&batch, "ABSENT_PLUG", 1), None);
+
+        let mut v2 = variant();
+        v2.plugin_data.insert("MY_PLUG".into(), String::new());
+        v2.plugin_empty_strings.push("MY_PLUG".into());
+        let batch2 = batch_of(&f, &v2);
+        assert_eq!(text_cell(&batch2, "MY_PLUG", 0).as_deref(), Some(""));
+        assert_eq!(text_cell(&batch2, "ABSENT_PLUG", 0), None);
     }
 }
