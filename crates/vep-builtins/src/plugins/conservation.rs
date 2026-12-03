@@ -38,14 +38,14 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use bigtools::utils::file::reopen::{Reopen, ReopenableFile};
+use bigtools::utils::file::reopen::Reopen;
 use bigtools::{BigWigRead, Value};
 use indexmap::IndexMap;
 use rayon::prelude::*;
 use vep_core::consequence::{RowKind, TranscriptConsequence};
 use vep_core::variant::InputVariant;
 
-use crate::bigwig::open_bigwig;
+use crate::bigwig::{open_bigwig, BigWigHandle};
 use crate::params::{warn_unread_parameters, Grammar, PluginParams};
 use crate::perl_format::fixed;
 use crate::traits::{BuiltinPlugin, PluginError, PrefetchData};
@@ -90,10 +90,10 @@ pub struct ConservationPlugin {
 struct Source {
     file: String,
     /// The reader new pooled readers are reopened from when the pool is empty.
-    reader: Mutex<BigWigRead<ReopenableFile>>,
+    reader: Mutex<BigWigRead<BigWigHandle>>,
     /// Idle reopened readers reused across batches so we avoid per-batch
-    /// `File::open` and bigWig index/header re-parsing on every worker thread.
-    pool: Mutex<Vec<BigWigRead<ReopenableFile>>>,
+    /// bigWig index/header re-parsing on every worker thread.
+    pool: Mutex<Vec<BigWigRead<BigWigHandle>>>,
     /// The file's chromosome names by the name a record reaches them under:
     /// the file's own name with a leading `chr` removed, a later chromosome
     /// of the file winning a shared key, as the hash of
@@ -125,7 +125,7 @@ impl Source {
         })
     }
 
-    fn checkout_reader(&self) -> Result<BigWigRead<ReopenableFile>, PluginError> {
+    fn checkout_reader(&self) -> Result<BigWigRead<BigWigHandle>, PluginError> {
         if let Some(reader) = self
             .pool
             .lock()
@@ -141,7 +141,7 @@ impl Source {
             .map_err(|error| self.read_error(&error))
     }
 
-    fn return_reader(&self, reader: BigWigRead<ReopenableFile>) {
+    fn return_reader(&self, reader: BigWigRead<BigWigHandle>) {
         self.pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -191,6 +191,7 @@ impl Source {
                 let mut past = first + 1;
                 while past < windows.len()
                     && windows[past].1 <= cluster_end.saturating_add(CLUSTER_GAP)
+                    && windows[past].2.saturating_sub(cluster_start) <= MAX_CLUSTER_SPAN
                 {
                     cluster_end = cluster_end.max(windows[past].2);
                     past += 1;
@@ -207,24 +208,48 @@ impl Source {
         let run_chunk = |chunk: &[(&str, u32, u32, &[Window])]| -> Result<Scores, PluginError> {
             let mut reader = self.checkout_reader()?;
             let mut scores = Vec::new();
+            let mut intervals: Vec<Value> = Vec::new();
             let mut res = Ok(());
             for &(chromosome, cluster_start, cluster_end, windows) in chunk {
-                let intervals: Vec<Value> = match reader
+                intervals.clear();
+                match reader
                     .get_interval(chromosome, cluster_start, cluster_end)
                     .map_err(|error| self.read_error(&error))
-                    .and_then(|iter| {
-                        iter.collect::<Result<_, _>>()
-                            .map_err(|error| self.read_error(&error))
-                    }) {
-                    Ok(v) => v,
+                {
+                    Ok(iter) => {
+                        for item in iter {
+                            match item {
+                                Ok(v) => intervals.push(v),
+                                Err(error) => {
+                                    res = Err(self.read_error(&error));
+                                    break;
+                                }
+                            }
+                        }
+                        if res.is_err() {
+                            break;
+                        }
+                    }
                     Err(e) => {
                         res = Err(e);
                         break;
                     }
-                };
+                }
+                let mut prev_window: Option<(u32, u32, Option<String>)> = None;
+                let mut cursor = 0usize;
                 for &(index, start, end) in windows {
-                    let from = intervals.partition_point(|interval| interval.end <= start);
-                    let in_window = intervals[from..]
+                    if let Some((ps, pe, ref cached)) = prev_window {
+                        if ps == start && pe == end {
+                            if let Some(score) = cached {
+                                scores.push((index, score.clone()));
+                            }
+                            continue;
+                        }
+                    }
+                    while cursor < intervals.len() && intervals[cursor].end <= start {
+                        cursor += 1;
+                    }
+                    let in_window = intervals[cursor..]
                         .iter()
                         .take_while(|interval| interval.start < end)
                         .map(|interval| Value {
@@ -232,9 +257,11 @@ impl Source {
                             end: interval.end.min(end),
                             value: interval.value,
                         });
-                    if let Some(score) = score(in_window, method) {
-                        scores.push((index, score));
+                    let computed = score(in_window, method);
+                    if let Some(ref s) = computed {
+                        scores.push((index, s.clone()));
                     }
+                    prev_window = Some((start, end, computed));
                 }
             }
             if res.is_ok() {
@@ -245,11 +272,9 @@ impl Source {
         if clusters.is_empty() {
             return Ok(Vec::new());
         }
-        let mut scores: Scores = if clusters.len() >= 16 && rayon::current_num_threads() > 1 {
-            let chunk_len = clusters
-                .len()
-                .div_ceil(rayon::current_num_threads().min(16))
-                .max(8);
+        let threads = rayon::current_num_threads();
+        let mut scores: Scores = if clusters.len() >= 2 && threads > 1 {
+            let chunk_len = clusters.len().div_ceil(threads * 2).max(1);
             let read = clusters
                 .par_chunks(chunk_len)
                 .map(run_chunk)
@@ -268,10 +293,11 @@ impl Source {
 }
 
 /// Two variants' windows this many bases apart or closer are read in one
-/// query: a bigWig data block holds about a thousand items and is inflated
-/// once per query, so the bases between two windows within one block cost
-/// less than a second walk of the file's index and a second inflation.
+/// query, up to [`MAX_CLUSTER_SPAN`]: bridging nearby windows reuses inflated
+/// data blocks without snowballing dense whole-genome runs into mega-clusters
+/// that starve rayon workers or materialize millions of intervening bases.
 const CLUSTER_GAP: u32 = 1_000;
+const MAX_CLUSTER_SPAN: u32 = 16_384;
 
 /// A variant's index in its batch with its 0-based half-open query window.
 type Window = (usize, u32, u32);
