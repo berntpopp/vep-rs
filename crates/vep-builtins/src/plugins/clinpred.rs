@@ -215,6 +215,24 @@ impl BuiltinPlugin for ClinPredPlugin {
         let Some(store) = &self.store else {
             return Ok(None);
         };
+        if let Some(tabix) = store.as_tabix() {
+            let batch = tabix.query_batch_snv_filtered(
+                variants
+                    .iter()
+                    .filter(|v| {
+                        self.annotates_variant(v)
+                            && Self::scorable_alt(v).is_some()
+                            && v.transcript_consequences
+                                .iter()
+                                .any(|tc| self.scores_row(tc))
+                    })
+                    .map(|v| (table_contig(v, self.assembly), v.start, v.start, v)),
+                None,
+                ALT_COL,
+                None,
+            )?;
+            return Ok(Some(PrefetchData::new(batch)));
+        }
         let regions: Vec<(&str, u64, u64)> = variants
             .iter()
             .filter(|v| {

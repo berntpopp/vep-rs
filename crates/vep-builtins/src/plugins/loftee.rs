@@ -110,13 +110,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use bigtools::utils::file::reopen::ReopenableFile;
 use bigtools::{BBIReadError, BigWigRead};
 use indexmap::IndexMap;
 use tracing::{info, warn};
 
 use super::parse_rank_of_total;
-use crate::bigwig::open_bigwig;
+use crate::bigwig::{open_bigwig, BigWigHandle};
 use crate::params::{perl_numeric, warn_unread_parameters};
 use crate::perl_format::perl_number;
 use crate::pool_pass::raise_again;
@@ -550,7 +549,7 @@ enum GerpData {
     /// through `&self` from several threads at once, so each walk checks out
     /// an idle reader, the one opened at `init` first, or opens the file again
     /// when none is idle, and returns it after.
-    BigWig(Mutex<Vec<BigWigRead<ReopenableFile>>>),
+    BigWig(Mutex<Vec<BigWigRead<BigWigHandle>>>),
     /// Queried through `&self`, as every tabix-backed plugin queries its file.
     TabixTsv(Box<TabixAnnotator>),
 }
@@ -1617,8 +1616,8 @@ fn database_read_failure(database: &SqliteFile, reason: &str) -> PluginError {
 /// borrowed.
 enum GerpSummer<'a> {
     BigWig {
-        reader: Option<BigWigRead<ReopenableFile>>,
-        idle: &'a Mutex<Vec<BigWigRead<ReopenableFile>>>,
+        reader: Option<BigWigRead<BigWigHandle>>,
+        idle: &'a Mutex<Vec<BigWigRead<BigWigHandle>>>,
         path: &'a str,
     },
     TabixTsv(&'a TabixAnnotator),

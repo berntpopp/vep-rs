@@ -27,8 +27,6 @@
 //!
 //! `AVI.pm` is the plugin's Ensembl VEP counterpart in Ensembl/VEP_plugins release/116.
 
-use std::collections::{BTreeMap, HashMap};
-
 use indexmap::IndexMap;
 use vep_core::assembly::Assembly;
 use vep_core::consequence::{RowKind, TranscriptConsequence};
@@ -114,31 +112,12 @@ impl ScoreTable {
                     .collect();
                 store.query_batch(&regions)
             }
-            Self::Tabix(tabix) => {
-                let mut windows_by_chr: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
-                for variant in substitutions {
-                    windows_by_chr
-                        .entry(table_contig(variant, assembly))
-                        .or_default()
-                        .push((variant.start, variant.start));
-                }
-                let mut records_by_pos = HashMap::new();
-                for (chr, mut windows) in windows_by_chr {
-                    windows.sort_unstable();
-                    windows.dedup();
-                    // The pipeline reads a batch ahead on one task per plugin, so
-                    // the batch's blocks are inflated side by side on the current
-                    // pool; the rows come back in file order.
-                    let mut by_start: BTreeMap<u64, Vec<TabixRecord>> = BTreeMap::new();
-                    for record in tabix.query_windows_parallel(chr, &windows)? {
-                        by_start.entry(record.start).or_default().push(record);
-                    }
-                    if !by_start.is_empty() {
-                        records_by_pos.insert(chr.to_string(), by_start);
-                    }
-                }
-                Ok(BatchQueryResult::from_records(records_by_pos))
-            }
+            Self::Tabix(tabix) => tabix.query_batch_snv_filtered(
+                substitutions.map(|v| (table_contig(v, assembly), v.start, v.start, v)),
+                Some(REF_COL),
+                ALT_COL,
+                None,
+            ),
         }
     }
 }

@@ -479,6 +479,18 @@ impl BuiltinPlugin for AlphaMissensePlugin {
         // regions, each a seek and a block inflated on its own. A structural
         // variant's alleles are class words no single-base row matches, so its
         // span, which can cover megabases of rows, is left out.
+        if let Some(tabix) = store.as_tabix() {
+            let batch = tabix.query_batch_snv_filtered(
+                variants.iter().filter(|v| !v.is_structural).map(|v| {
+                    let (start, end) = Self::window(v);
+                    (table_contig(v, self.assembly), start, end, v)
+                }),
+                Some(REF_COL),
+                ALT_COL,
+                None,
+            )?;
+            return Ok(Some(PrefetchData::new(batch)));
+        }
         let regions: Vec<(&str, u64, u64)> = variants
             .iter()
             .filter(|v| !v.is_structural)

@@ -14,12 +14,228 @@
 //! the library.
 
 use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
-use bigtools::utils::file::reopen::ReopenableFile;
+use bigtools::utils::file::reopen::Reopen;
 use bigtools::{BigWigRead, BigWigReadOpenError};
 
 use crate::PluginError;
+
+/// Buffer size per reopened bigWig handle: absorbs small R-tree header/node
+/// reads in a single `pread` syscall without inflating process RSS.
+const BIGWIG_BUF_BYTES: usize = 64 << 10;
+
+/// Buffered, independently seekable bigWig handle. On Unix, reopened handles
+/// share one `Arc<File>` via stateless `pread` (`FileExt::read_at`), avoiding
+/// per-thread `File::open` and `lseek` syscalls and keeping file descriptors
+/// constant across worker counts. Buffering is armed only after
+/// `BigWigRead::open` finishes so header parsing never prefetches data blocks
+/// ahead of time.
+#[cfg(unix)]
+pub(crate) struct BigWigHandle {
+    file: Arc<File>,
+    armed: Arc<AtomicBool>,
+    pos: u64,
+    buf: Box<[u8]>,
+    buf_start: u64,
+    buf_len: usize,
+}
+
+#[cfg(unix)]
+impl BigWigHandle {
+    fn open(path: &Path) -> io::Result<(Self, Arc<AtomicBool>)> {
+        let file = File::open(path)?;
+        let armed = Arc::new(AtomicBool::new(false));
+        Ok((
+            Self {
+                file: Arc::new(file),
+                armed: Arc::clone(&armed),
+                pos: 0,
+                buf: Box::new([]),
+                buf_start: 0,
+                buf_len: 0,
+            },
+            armed,
+        ))
+    }
+}
+
+#[cfg(unix)]
+impl Reopen for BigWigHandle {
+    fn reopen(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: Arc::clone(&self.file),
+            armed: Arc::clone(&self.armed),
+            pos: 0,
+            buf: vec![0u8; BIGWIG_BUF_BYTES].into_boxed_slice(),
+            buf_start: 0,
+            buf_len: 0,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Seek for BigWigHandle {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            SeekFrom::End(d) => self.file.metadata()?.len().checked_add_signed(d),
+        };
+        match next {
+            Some(n) => {
+                self.pos = n;
+                Ok(n)
+            }
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative or overflowing position",
+            )),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Read for BigWigHandle {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if !self.armed.load(Ordering::Acquire) {
+            loop {
+                match self.file.read_at(dst, self.pos) {
+                    Ok(n) => {
+                        self.pos += n as u64;
+                        return Ok(n);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if self.buf.is_empty() {
+            self.buf = vec![0u8; BIGWIG_BUF_BYTES].into_boxed_slice();
+        }
+        let buf_end = self.buf_start.saturating_add(self.buf_len as u64);
+        if self.pos >= self.buf_start && self.pos < buf_end {
+            let off = (self.pos - self.buf_start) as usize;
+            let n = (self.buf_len - off).min(dst.len());
+            dst[..n].copy_from_slice(&self.buf[off..off + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        if dst.len() >= self.buf.len() {
+            loop {
+                match self.file.read_at(dst, self.pos) {
+                    Ok(n) => {
+                        self.pos += n as u64;
+                        return Ok(n);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let n = loop {
+            match self.file.read_at(&mut self.buf, self.pos) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        };
+        self.buf_start = self.pos;
+        self.buf_len = n;
+        let copied = n.min(dst.len());
+        dst[..copied].copy_from_slice(&self.buf[..copied]);
+        self.pos += copied as u64;
+        Ok(copied)
+    }
+}
+
+#[cfg(not(unix))]
+enum NonUnixReader {
+    Unbuffered(File),
+    Buffered(io::BufReader<File>),
+}
+
+#[cfg(not(unix))]
+pub(crate) struct BigWigHandle {
+    path: std::path::PathBuf,
+    armed: Arc<AtomicBool>,
+    reader: Option<NonUnixReader>,
+}
+
+#[cfg(not(unix))]
+impl BigWigHandle {
+    fn open(path: &Path) -> io::Result<(Self, Arc<AtomicBool>)> {
+        let file = File::open(path)?;
+        let armed = Arc::new(AtomicBool::new(false));
+        Ok((
+            Self {
+                path: path.to_owned(),
+                armed: Arc::clone(&armed),
+                reader: Some(NonUnixReader::Unbuffered(file)),
+            },
+            armed,
+        ))
+    }
+
+    fn maybe_arm(&mut self) {
+        if self.armed.load(Ordering::Acquire) {
+            if let Some(NonUnixReader::Unbuffered(file)) = self.reader.take() {
+                self.reader = Some(NonUnixReader::Buffered(io::BufReader::with_capacity(
+                    BIGWIG_BUF_BYTES,
+                    file,
+                )));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Reopen for BigWigHandle {
+    fn reopen(&self) -> io::Result<Self> {
+        let file = File::open(&self.path)?;
+        let reader = if self.armed.load(Ordering::Acquire) {
+            NonUnixReader::Buffered(io::BufReader::with_capacity(BIGWIG_BUF_BYTES, file))
+        } else {
+            NonUnixReader::Unbuffered(file)
+        };
+        Ok(Self {
+            path: self.path.clone(),
+            armed: Arc::clone(&self.armed),
+            reader: Some(reader),
+        })
+    }
+}
+
+#[cfg(not(unix))]
+impl Seek for BigWigHandle {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.maybe_arm();
+        match self.reader.as_mut().expect("reader present") {
+            NonUnixReader::Unbuffered(f) => f.seek(pos),
+            NonUnixReader::Buffered(r) => r.seek(pos),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Read for BigWigHandle {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        self.maybe_arm();
+        match self.reader.as_mut().expect("reader present") {
+            NonUnixReader::Unbuffered(f) => f.read(dst),
+            NonUnixReader::Buffered(r) => r.read(dst),
+        }
+    }
+}
 
 /// Opens the bigWig at `path`, writing nothing to standard error. The error is
 /// the one `BigWigRead::open_file` returns for the same file, the open error
@@ -27,13 +243,11 @@ use crate::PluginError;
 /// bigWig, so a message built from it reads the same.
 pub(crate) fn open_bigwig(
     path: impl AsRef<Path>,
-) -> Result<BigWigRead<ReopenableFile>, BigWigReadOpenError> {
-    let path = path.as_ref();
-    let file = File::open(path)?;
-    BigWigRead::open(ReopenableFile {
-        path: path.to_owned(),
-        file,
-    })
+) -> Result<BigWigRead<BigWigHandle>, BigWigReadOpenError> {
+    let (handle, armed) = BigWigHandle::open(path.as_ref())?;
+    let reader = BigWigRead::open(handle)?;
+    armed.store(true, Ordering::Release);
+    Ok(reader)
 }
 
 /// A bigWig opened through `open_bigwig`. Each method returns what the
@@ -41,7 +255,7 @@ pub(crate) fn open_bigwig(
 /// reader's records into standard-library types and changed in nothing.
 #[doc(hidden)]
 pub struct BigWigFile {
-    reader: BigWigRead<ReopenableFile>,
+    reader: BigWigRead<BigWigHandle>,
 }
 
 impl BigWigFile {
@@ -254,5 +468,44 @@ mod tests {
             BigWigFile::open(&missing).err().unwrap().to_string(),
             PluginError::Init(no_file.to_string()).to_string()
         );
+    }
+
+    #[test]
+    fn bigwig_handle_reopen_buffers_independently_across_threads() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cons.bw");
+        let base = open_bigwig(&path).unwrap();
+        let expected: Vec<(u32, u32, f32)> = base
+            .reopen()
+            .unwrap()
+            .get_interval("chr21", 0, 46_709_983)
+            .unwrap()
+            .map(|r| {
+                let v = r.unwrap();
+                (v.start, v.end, v.value)
+            })
+            .collect();
+        let results: Vec<Vec<(u32, u32, f32)>> = (0..4)
+            .map(|_| base.reopen().unwrap())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|mut reader| {
+                std::thread::spawn(move || {
+                    reader
+                        .get_interval("chr21", 0, 46_709_983)
+                        .unwrap()
+                        .map(|r| {
+                            let v = r.unwrap();
+                            (v.start, v.end, v.value)
+                        })
+                        .collect()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        for got in results {
+            assert_eq!(got, expected);
+        }
     }
 }
