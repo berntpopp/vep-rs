@@ -140,12 +140,19 @@ for lineno, raw in enumerate(open(allow_path), 1):
 # and warnings are a dict of kind -> list. Both are walked: cargo audit files
 # an unsoundness advisory as a "warning", and one of those can be reachable
 # from vep-cli just as a vulnerability can.
-findings = []
+#
+# A warning can carry no advisory: cargo audit reports a crate version yanked
+# from the registry as kind "yanked" with a null advisory. A yank is not an
+# advisory, so such an entry is listed and takes no part in the verdict.
+findings, unadvised = [], []
 for item in (audit.get("vulnerabilities") or {}).get("list") or []:
     findings.append((item["advisory"]["id"], item["package"]["name"], "vulnerability"))
 warnings = audit.get("warnings") or {}
 for kind, items in warnings.items():
     for item in items or []:
+        if item.get("advisory") is None:
+            unadvised.append((kind, item["package"]["name"], item["package"]["version"]))
+            continue
         findings.append((item["advisory"]["id"], item["package"]["name"], kind))
 
 today = datetime.date.today()
@@ -190,6 +197,13 @@ if stale:
     print("WARNING: allowlist entries matching nothing (%d) -- delete them:" % len(stale))
     for rid in stale:
         print("  stale %s" % rid)
+
+if unadvised:
+    print()
+    print("Reported by cargo audit with no advisory (%d), listed for the record:"
+          % len(set(unadvised)))
+    for kind, crate, version in sorted(set(unadvised)):
+        print("  note  %-20s %-22s %s" % (kind, crate, version))
 
 if blocking:
     print(file=sys.stderr)

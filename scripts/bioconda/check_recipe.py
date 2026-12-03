@@ -51,11 +51,11 @@ RUN_KEY_RE = re.compile(r"""\s*["']?run["']?\s*:""")
 REQUIREMENTS_KEY_RE = re.compile(r"  [^\s#-]")
 
 # The newest published release: its version, the sha256 its SHA256SUMS states for
-# vep-rs-<version>.tar.gz, and what its binaries run. Under crates/ of the 1.0.0
+# vep-rs-<version>.tar.gz, and what its binaries run. Under crates/ of the 1.1.0
 # tarball a process is started only in test code and in bench_plugins, which the
 # recipe does not install, so its three binaries start no other program.
-PUBLISHED_VERSION = "1.0.0"
-PUBLISHED_SHA256 = "a216e0a9449801b18247764a004334f145b013113fca6ac3dbd2e6c2a2794d16"
+PUBLISHED_VERSION = "1.1.0"
+PUBLISHED_SHA256 = "7df5905be3d84b72c98dfa48966a22be00d40b29152d1695019963822d9428de"
 PUBLISHED_RUN: tuple[str, ...] = ()
 
 

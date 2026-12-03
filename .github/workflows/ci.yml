@@ -370,7 +370,7 @@ jobs:
             "scripts/ci/test_admission.py 560"
             "scripts/ci/test_changelog_entries.py 37"
             "scripts/docs/test_contributor_guide.py 20"
-            "scripts/bioconda/test_recipe.py 24"
+            "scripts/bioconda/test_recipe.py 25"
             "scripts/test_check_public_interface.py 34"
           )
           fail=0
@@ -484,6 +484,7 @@ jobs:
           check scripts/release/test_build_start.sh 28
           check scripts/release/test_train_profile.sh 118
           check scripts/test_check_api_docs.sh 20
+          check scripts/test_check_advisory_reachability.sh 22
 
   # A `cargo audit` advisory is a failure only when the advisory's crate is
   # reachable from the `vep` binary; scripts/check_advisory_reachability.sh makes

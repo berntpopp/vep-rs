@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -56,6 +57,13 @@ def test_the_source_tarball_digest_is_the_published_release_asset() -> None:
     meta, _, _ = shipped()
     assert recipe_version(meta) == check_recipe.PUBLISHED_VERSION
     assert f"  sha256: {check_recipe.PUBLISHED_SHA256}" in meta.splitlines()
+
+
+def test_the_recorded_release_has_a_dated_section_in_the_changelog() -> None:
+    """The check records a release `CHANGELOG.md` dates, never a version still under `Unreleased`."""
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    heading = rf"^## \[{re.escape(check_recipe.PUBLISHED_VERSION)}\] - \d{{4}}-\d{{2}}-\d{{2}}$"
+    assert re.search(heading, changelog, re.MULTILINE), f"CHANGELOG.md dates no {check_recipe.PUBLISHED_VERSION}"
 
 
 def test_a_workspace_at_or_above_the_published_release_is_accepted(tmp_path: Path) -> None:
