@@ -24,6 +24,7 @@
 //! `TranscriptVariation.pm`, `TranscriptVariationAllele.pm` and `VariationFeature.pm` are
 //! under `Bio/EnsEMBL/Variation/`, all in ensembl-variation.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Write};
@@ -33,7 +34,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use noodles::bgzf;
 use rayon::prelude::*;
 use rayon::ThreadPool;
 use tracing::{debug, info, warn};
@@ -295,87 +295,54 @@ pub(crate) fn bgzf_block_size(header: &[u8]) -> Option<usize> {
     None
 }
 
-/// The multithreaded BGZF reader with its end of input checked. `MultithreadedReader`
-/// reports a frame its reader thread cannot complete (a file cut inside a block)
-/// as the end of the stream and holds the error for `finish`, so a plain read
-/// takes a truncated file for a short one. The first empty fill finishes the
-/// reader, returns that error or keeps the reader it read through in
-/// `finished`; every later fill is empty, because the finished reader panics
-/// when read again.
-struct CheckedBgzfReader<R: Read + Send + 'static> {
-    inner: Option<bgzf::io::MultithreadedReader<R>>,
-    finished: Option<R>,
+/// Metadata for one validated raw BGZF block stored in a batch buffer.
+struct RawBlock {
+    raw_start: usize,
+    raw_end: usize,
+    /// Start offset of the raw deflate stream inside `raw_buf` for canonical
+    /// BGZF blocks (`FLG == 0x04`), or `None` when optional gzip header fields
+    /// are present and `flate2::bufread::GzDecoder` must parse the header.
+    canonical_payload_start: Option<usize>,
+    expected_crc: u32,
+    isize: usize,
+    out_start: usize,
+    out_end: usize,
 }
 
-impl<R: Read + Send + 'static> Read for CheckedBgzfReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut available = self.fill_buf()?;
-        let read = available.read(buf)?;
-        self.consume(read);
-        Ok(read)
-    }
+/// Outcome of scanning one BGZF block header and body from the input stream.
+enum BlockScan {
+    /// A complete validated BGZF block appended to `raw_buf`.
+    Block(RawBlock),
+    /// Clean end of BGZF blocks (EOF, non-gzip trailing bytes, or a non-BGZF
+    /// gzip member captured in `unread_member`).
+    End,
+    /// A BGZF block whose body ran out before its declared `BSIZE`.
+    Truncated,
 }
 
-impl<R: Read + Send + 'static> BufRead for CheckedBgzfReader<R> {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        let empty = match self.inner.as_mut() {
-            Some(inner) => inner.fill_buf()?.is_empty(),
-            None => return Ok(&[]),
-        };
-        if empty {
-            if let Some(mut finished) = self.inner.take() {
-                self.finished = Some(finished.finish()?);
-            }
-            return Ok(&[]);
-        }
-        match self.inner.as_mut() {
-            Some(inner) => inner.fill_buf(),
-            None => Ok(&[]),
-        }
-    }
-
-    fn consume(&mut self, amt: usize) {
-        if let Some(inner) = self.inner.as_mut() {
-            inner.consume(amt);
-        }
-    }
-}
-
-/// The raw bytes of a BGZF stream, handed to the block reader one whole block
-/// at a time with the block's header and trailer read first: a block whose
-/// declared size leaves no room for its trailer, or whose ISIZE is above the
-/// format's limit, is refused here, at its byte offset and under the input's
-/// name, where the block reader's own refusal of such a block names neither.
-/// The refusal is a [`CliError`] carried inside the `io::Error` the read
-/// returns, which the run prints as itself; every read after it returns the
-/// refusal again. A stream that ends inside a block header, its bytes so far
-/// a header's, is refused the same way, as the block reader reads a short
-/// header as a clean end of stream. Bytes after a complete block that open no
-/// gzip member end the stream, as `gzip -dc` ends it (Utils.pm:441 is how
-/// Ensembl VEP reads the file), so a file padded with zeros or followed by a
-/// text trailer is read whole; a gzip member that is not a BGZF block ends the
-/// blocks too, and the stream from its first byte is kept for a gunzip to read
-/// ([`BgzfBlockGuard::into_unread_member`]), as `gzip -dc` reads every member
-/// whatever its kind; a block the stream ends inside its data passes through
-/// unchanged to the block reader, which reports it in its own words.
+/// Scans raw BGZF blocks directly into a caller-owned batch buffer, validating
+/// each block's header and trailer before inflation.
+///
+/// A block whose declared size leaves no room for its trailer, whose ISIZE is
+/// above [`BGZF_MAX_ISIZE`], or whose header is cut short is refused at its
+/// byte offset and under the input's name as a [`CliError`] carried inside
+/// `io::Error`; every later scan repeats that refusal. Trailing bytes that open
+/// no gzip member end the stream as `gzip -dc` ends it (Utils.pm:441); a gzip
+/// member without a `BC` subfield ends the blocks and keeps its header bytes
+/// for [`BgzfBlockGuard::into_unread_member`].
 struct BgzfBlockGuard {
     inner: Box<dyn BufRead + Send>,
     source: String,
-    /// The bytes of the block being handed out, from `at`.
-    block: Vec<u8>,
-    at: usize,
-    /// The offset in the stream of the block in `block`.
+    /// Byte offset in the input stream of the next block to scan.
     offset: u64,
-    /// The rest of the stream is handed through unread, not as blocks.
-    passthrough: bool,
-    /// The stream ended at bytes that open no gzip member; the rest is unread.
+    /// The stream ended at EOF, trailing non-gzip bytes, or a truncated block.
     ended: bool,
-    /// The blocks ended at a gzip member that is not a BGZF block, whose header
-    /// bytes read so far are in `block`; no read hands them out.
+    /// The blocks ended at a non-BGZF gzip member whose header bytes so far are
+    /// held in `unread_member`.
     member_follows: bool,
-    /// The block in `block` was refused: its bytes stay there and no read hands
-    /// them out.
+    /// A block at `offset` was refused; every later scan repeats that refusal.
     refused: bool,
+    unread_member: Vec<u8>,
 }
 
 impl BgzfBlockGuard {
@@ -383,13 +350,11 @@ impl BgzfBlockGuard {
         Self {
             inner,
             source: source.to_string(),
-            block: Vec::new(),
-            at: 0,
             offset: 0,
-            passthrough: false,
             ended: false,
             member_follows: false,
             refused: false,
+            unread_member: Vec::new(),
         }
     }
 
@@ -399,7 +364,7 @@ impl BgzfBlockGuard {
         if !self.member_follows {
             return None;
         }
-        Some(Box::new(Cursor::new(self.block).chain(self.inner)))
+        Some(Box::new(Cursor::new(self.unread_member).chain(self.inner)))
     }
 
     fn malformed(&self) -> io::Error {
@@ -415,118 +380,207 @@ impl BgzfBlockGuard {
         )
     }
 
-    /// Marks the block in `block` refused and returns the refusal, which every
-    /// read from here on returns again.
+    /// Marks the block at `self.offset` refused and returns the refusal, which
+    /// every scan from here on returns again.
     fn refuse(&mut self) -> io::Error {
         self.refused = true;
         self.malformed()
     }
 
-    /// Extends `block` with bytes from the stream until it holds `len` bytes or
-    /// the stream ends. A read error other than `Interrupted`, which is retried,
-    /// is returned as it is, and the rest of the stream is passed through from
-    /// then on: the bytes read so far are handed out first, so a reader that
-    /// goes on after the error sees the stream whole, unchecked.
-    fn fill_to(&mut self, len: usize) -> io::Result<()> {
-        let mut have = self.block.len();
-        self.block.resize(len, 0);
-        while have < len {
-            match self.inner.read(&mut self.block[have..]) {
+    /// Extends `raw_buf` from `block_start` up to `target_len` bytes from
+    /// `self.inner`, retrying `Interrupted` and truncating back to
+    /// `block_start` on any other I/O error.
+    fn fill_to_into(
+        &mut self,
+        raw_buf: &mut Vec<u8>,
+        block_start: usize,
+        target_len: usize,
+    ) -> io::Result<usize> {
+        let mut have = raw_buf.len() - block_start;
+        if have >= target_len {
+            return Ok(have);
+        }
+        raw_buf.resize(block_start + target_len, 0);
+        while have < target_len {
+            match self.inner.read(&mut raw_buf[block_start + have..]) {
                 Ok(0) => break,
                 Ok(n) => have += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
-                    self.block.truncate(have);
-                    self.passthrough = true;
+                    raw_buf.truncate(block_start);
                     return Err(e);
                 }
             }
         }
-        self.block.truncate(have);
-        Ok(())
+        raw_buf.truncate(block_start + have);
+        Ok(have)
     }
 
-    /// Reads the next block into `block`, checked; ends the blocks at a gzip
-    /// member that is not one, or at bytes that open no member; or switches to
-    /// passing the stream through when a block's bytes run out before its end.
-    fn next_block(&mut self) -> io::Result<()> {
-        self.offset += self.block.len() as u64;
-        self.block.clear();
-        self.at = 0;
-        self.fill_to(GZIP_HEADER_BYTES)?;
-        if self.block.is_empty() {
-            self.passthrough = true;
-            return Ok(());
-        }
-        let seen = self.block.len().min(GZIP_MAGIC.len());
-        if self.block[..seen] != GZIP_MAGIC[..seen] {
-            self.block.clear();
-            self.ended = true;
-            return Ok(());
-        }
-        let opens_a_block = self
-            .block
-            .get(3)
-            .is_none_or(|flags| flags & GZIP_FEXTRA != 0);
-        if !opens_a_block {
-            self.member_follows = true;
-            return Ok(());
-        }
-        // The block reader reads a header cut short as the end of the stream, so
-        // a file cut inside a block header is refused here.
-        if self.block.len() < GZIP_HEADER_BYTES {
-            return Err(self.refuse());
-        }
-        let extra_len = u16::from_le_bytes([self.block[10], self.block[11]]) as usize;
-        self.fill_to(GZIP_HEADER_BYTES + extra_len)?;
-        if self.block.len() < GZIP_HEADER_BYTES + extra_len {
-            return Err(self.refuse());
-        }
-        let Some(block_size) = bgzf_block_size(&self.block) else {
-            self.member_follows = true;
-            return Ok(());
-        };
-        if block_size < self.block.len() + GZIP_TRAILER_BYTES {
-            return Err(self.refuse());
-        }
-        self.fill_to(block_size)?;
-        if self.block.len() < block_size {
-            self.passthrough = true;
-            return Ok(());
-        }
-        let tail = &self.block[block_size - 4..];
-        let declared_isize = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
-        if declared_isize > BGZF_MAX_ISIZE {
-            return Err(self.refuse());
-        }
-        Ok(())
-    }
-}
-
-impl Read for BgzfBlockGuard {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    /// Reads the next BGZF block directly into `raw_buf`, checked; ends the
+    /// blocks at a non-BGZF gzip member or at bytes that open no member; or
+    /// reports truncation when a block's bytes run out before its declared end.
+    fn next_block(&mut self, raw_buf: &mut Vec<u8>) -> io::Result<BlockScan> {
         if self.refused {
             return Err(self.malformed());
         }
-        if self.member_follows {
-            return Ok(0);
+        if self.ended || self.member_follows {
+            return Ok(BlockScan::End);
         }
-        if self.at == self.block.len() {
-            if self.ended {
-                return Ok(0);
-            }
-            if self.passthrough {
-                return self.inner.read(buf);
-            }
-            self.next_block()?;
-            if self.member_follows {
-                return Ok(0);
-            }
+        let block_start = raw_buf.len();
+        let read_hdr = self.fill_to_into(raw_buf, block_start, GZIP_HEADER_BYTES)?;
+        if read_hdr == 0 {
+            self.ended = true;
+            return Ok(BlockScan::End);
         }
-        let n = (self.block.len() - self.at).min(buf.len());
-        buf[..n].copy_from_slice(&self.block[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
+        let seen = read_hdr.min(GZIP_MAGIC.len());
+        if raw_buf[block_start..block_start + seen] != GZIP_MAGIC[..seen] {
+            raw_buf.truncate(block_start);
+            self.ended = true;
+            return Ok(BlockScan::End);
+        }
+        let opens_a_block = raw_buf
+            .get(block_start + 3)
+            .is_none_or(|flags| flags & GZIP_FEXTRA != 0);
+        if !opens_a_block {
+            self.unread_member.clear();
+            self.unread_member
+                .extend_from_slice(&raw_buf[block_start..]);
+            raw_buf.truncate(block_start);
+            self.member_follows = true;
+            return Ok(BlockScan::End);
+        }
+        // A file cut inside a block header is refused at its block offset.
+        if read_hdr < GZIP_HEADER_BYTES {
+            raw_buf.truncate(block_start);
+            return Err(self.refuse());
+        }
+        let extra_len =
+            u16::from_le_bytes([raw_buf[block_start + 10], raw_buf[block_start + 11]]) as usize;
+        let header_len = GZIP_HEADER_BYTES + extra_len;
+        let read_extra = self.fill_to_into(raw_buf, block_start, header_len)?;
+        if read_extra < header_len {
+            raw_buf.truncate(block_start);
+            return Err(self.refuse());
+        }
+        let Some(block_size) = bgzf_block_size(&raw_buf[block_start..]) else {
+            self.unread_member.clear();
+            self.unread_member
+                .extend_from_slice(&raw_buf[block_start..]);
+            raw_buf.truncate(block_start);
+            self.member_follows = true;
+            return Ok(BlockScan::End);
+        };
+        if block_size < header_len + GZIP_TRAILER_BYTES {
+            raw_buf.truncate(block_start);
+            return Err(self.refuse());
+        }
+        let read_block = self.fill_to_into(raw_buf, block_start, block_size)?;
+        if read_block < block_size {
+            raw_buf.truncate(block_start);
+            self.ended = true;
+            return Ok(BlockScan::Truncated);
+        }
+        let block_end = block_start + block_size;
+        let trailer = &raw_buf[block_end - GZIP_TRAILER_BYTES..block_end];
+        let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let declared_isize = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+        if declared_isize > BGZF_MAX_ISIZE {
+            raw_buf.truncate(block_start);
+            return Err(self.refuse());
+        }
+        let canonical_payload_start =
+            (raw_buf[block_start + 3] == GZIP_FEXTRA).then_some(block_start + header_len);
+        self.offset += block_size as u64;
+        Ok(BlockScan::Block(RawBlock {
+            raw_start: block_start,
+            raw_end: block_end,
+            canonical_payload_start,
+            expected_crc,
+            isize: declared_isize as usize,
+            out_start: 0,
+            out_end: 0,
+        }))
+    }
+}
+
+thread_local! {
+    /// Per-thread reusable libdeflate decompressor for batched BGZF inflation,
+    /// avoiding a ~32 KiB decompressor allocation on every block.
+    static BGZF_DECOMPRESSOR: RefCell<libdeflater::Decompressor> =
+        RefCell::new(libdeflater::Decompressor::new());
+}
+
+/// Inflates one validated raw BGZF block from `raw` into `dst` (whose length
+/// equals `blk.isize`), verifying both `ISIZE` and `CRC32`.
+fn inflate_raw_block(raw: &[u8], blk: &RawBlock, dst: &mut [u8]) -> io::Result<()> {
+    if let Some(payload_start) = blk.canonical_payload_start {
+        let payload = &raw[payload_start..blk.raw_end - GZIP_TRAILER_BYTES];
+        let actual = BGZF_DECOMPRESSOR
+            .with(|cell| {
+                let mut decomp = cell.borrow_mut();
+                if dst.is_empty() {
+                    let mut one = [0u8; 1];
+                    decomp.deflate_decompress(payload, &mut one)
+                } else {
+                    decomp.deflate_decompress(payload, dst)
+                }
+            })
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("BGZF deflate error: {e}"),
+                )
+            })?;
+        if actual != blk.isize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BGZF block ISIZE mismatch: declared {}, inflated {actual}",
+                    blk.isize
+                ),
+            ));
+        }
+        let mut crc = libdeflater::Crc::new();
+        crc.update(dst);
+        let actual_crc = crc.sum();
+        if actual_crc != blk.expected_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BGZF block CRC32 mismatch: expected {:#010x}, got {:#010x}",
+                    blk.expected_crc, actual_crc
+                ),
+            ));
+        }
+        Ok(())
+    } else {
+        let block_bytes = &raw[blk.raw_start..blk.raw_end];
+        let mut decoder = flate2::bufread::GzDecoder::new(block_bytes);
+        let mut filled = 0;
+        while filled < dst.len() {
+            let n = decoder.read(&mut dst[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled != blk.isize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BGZF block ISIZE mismatch: declared {}, inflated {filled}",
+                    blk.isize
+                ),
+            ));
+        }
+        let mut extra = [0u8; 1];
+        if decoder.read(&mut extra)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BGZF block inflated past declared ISIZE",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -712,65 +766,183 @@ fn gunzip_members(reader: Box<dyn BufRead + Send>) -> BufReader<MemberwiseGunzip
     BufReader::with_capacity(INPUT_BUFFER_BYTES, gunzip)
 }
 
-/// The dependency's BGZF block reader: the single-threaded one, or the
-/// multithreaded one with its end of input checked ([`CheckedBgzfReader`]).
-enum BlockReader<R: Read + Send + 'static> {
-    Single(bgzf::io::Reader<R>),
-    Multi(CheckedBgzfReader<R>),
+/// Batched BGZF input reader: scans up to `batch_blocks` raw BGZF blocks into a
+/// reusable buffer and inflates them in parallel on a private Rayon pool using
+/// thread-local `libdeflater::Decompressor` instances, preserving exact stream
+/// ordering of valid bytes and deferred errors.
+struct BatchedBgzfReader {
+    guard: BgzfBlockGuard,
+    pool: Option<ThreadPool>,
+    batch_blocks: usize,
+    raw_buf: Vec<u8>,
+    blocks: Vec<RawBlock>,
+    out_buf: Vec<u8>,
+    out_pos: usize,
+    out_len: usize,
+    pending_error: Option<io::Error>,
+    eof: bool,
 }
 
-impl<R: Read + Send + 'static> BlockReader<R> {
-    /// The block reader over `reader`: with `threads` above one the
-    /// multithreaded reader with that many inflate workers; else the
-    /// single-threaded one.
-    fn new(reader: R, threads: usize) -> Self {
-        match std::num::NonZeroUsize::new(threads) {
-            // The multithreaded reader builds its inflate workers when it is
-            // built, so they carry the Linux thread name of the thread that opens
-            // the input, and starts its frame reader at the first read, so that
-            // one carries the name of whichever thread reads first.
-            Some(workers) if workers.get() > 1 => BlockReader::Multi(CheckedBgzfReader {
-                inner: Some(bgzf::io::MultithreadedReader::with_worker_count(
-                    workers, reader,
-                )),
-                finished: None,
-            }),
-            _ => BlockReader::Single(bgzf::io::Reader::new(reader)),
+impl BatchedBgzfReader {
+    fn new(inner: Box<dyn BufRead + Send>, threads: usize, source: &str) -> Self {
+        let workers = threads.max(1);
+        let pool = if workers > 1 {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .thread_name(|i| format!("vep-bgzf-in-{i}"))
+                .build()
+                .ok()
+        } else {
+            None
+        };
+        let batch_blocks = if pool.is_some() {
+            (workers * 16).clamp(16, 128)
+        } else {
+            1
+        };
+        Self {
+            guard: BgzfBlockGuard::new(inner, source),
+            pool,
+            batch_blocks,
+            raw_buf: Vec::new(),
+            blocks: Vec::with_capacity(batch_blocks),
+            out_buf: Vec::new(),
+            out_pos: 0,
+            out_len: 0,
+            pending_error: None,
+            eof: false,
         }
     }
 
-    /// The reader the blocks were read through, once the stream of blocks has
-    /// ended: `None` for the multithreaded reader before its first empty fill.
-    fn into_inner(self) -> Option<R> {
-        match self {
-            BlockReader::Single(reader) => Some(reader.into_inner()),
-            BlockReader::Multi(checked) => checked.finished,
+    fn into_unread_member(self) -> Option<Box<dyn BufRead + Send>> {
+        self.guard.into_unread_member()
+    }
+
+    /// Scans up to `batch_blocks` raw BGZF blocks and inflates them into
+    /// `self.out_buf`, deferring any scan or inflate error until every earlier
+    /// valid block's bytes have been consumed.
+    fn fill_batch(&mut self) {
+        self.raw_buf.clear();
+        self.blocks.clear();
+        self.out_pos = 0;
+        self.out_len = 0;
+
+        let mut total_out = 0usize;
+        for _ in 0..self.batch_blocks {
+            match self.guard.next_block(&mut self.raw_buf) {
+                Ok(BlockScan::Block(mut blk)) => {
+                    blk.out_start = total_out;
+                    total_out += blk.isize;
+                    blk.out_end = total_out;
+                    self.blocks.push(blk);
+                }
+                Ok(BlockScan::End) => break,
+                Ok(BlockScan::Truncated) => {
+                    self.pending_error = Some(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected end of BGZF block",
+                    ));
+                    self.eof = true;
+                    break;
+                }
+                Err(err) => {
+                    self.pending_error = Some(err);
+                    if !self.guard.refused {
+                        self.eof = true;
+                    }
+                    break;
+                }
+            }
         }
+
+        if self.blocks.is_empty() {
+            return;
+        }
+
+        if total_out > self.out_buf.len() {
+            self.out_buf.resize(total_out, 0);
+        }
+
+        let raw = self.raw_buf.as_slice();
+        if self.blocks.len() == 1 {
+            let blk = &self.blocks[0];
+            match inflate_raw_block(raw, blk, &mut self.out_buf[..blk.isize]) {
+                Ok(()) => self.out_len = blk.out_end,
+                Err(err) => {
+                    self.out_len = 0;
+                    self.pending_error = Some(err);
+                    self.eof = true;
+                }
+            }
+            return;
+        }
+
+        let mut slices: Vec<&mut [u8]> = Vec::with_capacity(self.blocks.len());
+        let mut rest = &mut self.out_buf[..total_out];
+        for blk in &self.blocks {
+            let (head, tail) = rest.split_at_mut(blk.isize);
+            slices.push(head);
+            rest = tail;
+        }
+
+        let results: Vec<io::Result<()>> = if let Some(pool) = self.pool.as_ref() {
+            pool.install(|| {
+                self.blocks
+                    .par_iter()
+                    .zip(slices.into_par_iter())
+                    .map(|(blk, dst)| inflate_raw_block(raw, blk, dst))
+                    .collect()
+            })
+        } else {
+            self.blocks
+                .iter()
+                .zip(slices)
+                .map(|(blk, dst)| inflate_raw_block(raw, blk, dst))
+                .collect()
+        };
+
+        let mut valid_end = 0usize;
+        for (blk, res) in self.blocks.iter().zip(results) {
+            match res {
+                Ok(()) => valid_end = blk.out_end,
+                Err(err) => {
+                    self.pending_error = Some(err);
+                    self.eof = true;
+                    break;
+                }
+            }
+        }
+        self.out_len = valid_end;
     }
 }
 
-impl<R: Read + Send + 'static> Read for BlockReader<R> {
+impl Read for BatchedBgzfReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            BlockReader::Single(reader) => reader.read(buf),
-            BlockReader::Multi(checked) => checked.read(buf),
-        }
+        let mut available = self.fill_buf()?;
+        let read = available.read(buf)?;
+        self.consume(read);
+        Ok(read)
     }
 }
 
-impl<R: Read + Send + 'static> BufRead for BlockReader<R> {
+impl BufRead for BatchedBgzfReader {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        match self {
-            BlockReader::Single(reader) => reader.fill_buf(),
-            BlockReader::Multi(checked) => checked.fill_buf(),
+        loop {
+            if self.out_pos < self.out_len {
+                return Ok(&self.out_buf[self.out_pos..self.out_len]);
+            }
+            if let Some(err) = self.pending_error.take() {
+                return Err(err);
+            }
+            if self.eof || self.guard.ended || self.guard.member_follows {
+                return Ok(&[]);
+            }
+            self.fill_batch();
         }
     }
 
     fn consume(&mut self, amt: usize) {
-        match self {
-            BlockReader::Single(reader) => reader.consume(amt),
-            BlockReader::Multi(checked) => checked.consume(amt),
-        }
+        self.out_pos = (self.out_pos + amt).min(self.out_len);
     }
 }
 
@@ -780,7 +952,7 @@ impl<R: Read + Send + 'static> BufRead for BlockReader<R> {
 /// whole, as `gzip -dc` reads it (Utils.pm:441).
 struct BlocksThenMembers {
     /// The blocks, until they end; `None` from then on.
-    blocks: Option<BlockReader<BgzfBlockGuard>>,
+    blocks: Option<BatchedBgzfReader>,
     /// The members after the blocks, once the blocks ended at one.
     members: Option<BufReader<MemberwiseGunzip>>,
 }
@@ -790,10 +962,7 @@ impl BlocksThenMembers {
     /// guard the blocks were read through holds the member they ended at, if any.
     fn end_the_blocks(&mut self) {
         if let Some(blocks) = self.blocks.take() {
-            self.members = blocks
-                .into_inner()
-                .and_then(BgzfBlockGuard::into_unread_member)
-                .map(gunzip_members);
+            self.members = blocks.into_unread_member().map(gunzip_members);
         }
     }
 }
@@ -832,14 +1001,14 @@ impl BufRead for BlocksThenMembers {
 }
 
 /// The input's text: `reader` itself when it does not open with the gzip magic,
-/// else its decompressed stream, through the BGZF block reader when the first
-/// member carries the BGZF subfield (`MultithreadedReader` with `threads` workers
-/// above one: block decompression is the largest single wall-time lever on
-/// compressed input), else through a gunzip over every member. The flag says
-/// which: a BGZF file may have a tabix index beside it. Both bgzf readers are
-/// `BufRead` over their decompressed block and read the stream through the
-/// [`BgzfBlockGuard`], whose refusals name `source`, and hand a gzip member
-/// that is not a block, with the rest of the stream, to the gunzip
+/// else its decompressed stream, through [`BatchedBgzfReader`] when the first
+/// member carries the BGZF subfield (inflating batches in parallel on `threads`
+/// workers above one: block decompression is the largest single wall-time lever
+/// on compressed input), else through a gunzip over every member. The flag says
+/// which: a BGZF file may have a tabix index beside it. [`BatchedBgzfReader`]
+/// is `BufRead` over its decompressed output and reads the stream through
+/// [`BgzfBlockGuard`], whose refusals name `source`, handing a gzip member that
+/// is not a block, with the rest of the stream, to the gunzip
 /// ([`BlocksThenMembers`]); the gunzip is buffered ([`gunzip_members`]).
 fn decompressed<R: BufRead + Send + 'static>(
     reader: R,
@@ -860,9 +1029,8 @@ fn decompressed<R: BufRead + Send + 'static>(
     if !bgzf {
         return Ok((Box::new(gunzip_members(reader)), false));
     }
-    let guarded = BgzfBlockGuard::new(reader, source);
     let text = BlocksThenMembers {
-        blocks: Some(BlockReader::new(guarded, threads)),
+        blocks: Some(BatchedBgzfReader::new(reader, threads, source)),
         members: None,
     };
     Ok((Box::new(text), true))
@@ -6068,6 +6236,7 @@ pub(crate) fn make_runner_test_transcript(
 mod tests {
     use super::*;
     use crate::vcf_parser::parse_vcf_line;
+    use noodles::bgzf;
     use std::collections::HashMap;
     use vep_core::transcript::Transcript;
     use vep_core::variation::CachedVariation;
@@ -6507,24 +6676,27 @@ mod tests {
             "ERROR: [input] malformed BGZF block at offset 0 in in.vcf.gz",
         );
         // A read after a refusal returns the refusal again, never the refused
-        // block's bytes, which the block reader would refuse in its own words.
-        for (bytes, offset) in [
-            (with_isize(first.clone(), 131072), 0),
-            (short.clone(), 0),
-            (later.clone(), first.len()),
+        // block's bytes.
+        for (bytes, offset, expected_prefix) in [
+            (with_isize(first.clone(), 131072), 0, &b""[..]),
+            (short.clone(), 0, &b""[..]),
+            (later.clone(), first.len(), &b"first block\n"[..]),
         ] {
             let expected =
                 format!("ERROR: [input] malformed BGZF block at offset {offset} in in.vcf.gz");
-            let mut guard = BgzfBlockGuard::new(Box::new(Cursor::new(bytes)), "in.vcf.gz");
-            let mut raw = Vec::new();
-            let on_first_read = guard.read_to_end(&mut raw).unwrap_err();
-            let on_second_read = guard.read(&mut [0u8; 64]).unwrap_err();
+            let (mut reader, _) = decompressed(Cursor::new(bytes), 4, "in.vcf.gz").unwrap();
+            let mut text = Vec::new();
+            let on_first_read = reader.read_to_end(&mut text).unwrap_err();
+            let on_second_read = reader.read(&mut [0u8; 64]).unwrap_err();
             for (read, error) in [("first", on_first_read), ("second", on_second_read)] {
                 let refusal = reader_refusal(&error)
                     .unwrap_or_else(|| panic!("{read} read at offset {offset}: {error}"));
                 assert_eq!(refusal.to_string(), expected, "{read} read");
             }
-            assert_eq!(raw.len(), offset, "bytes handed out before the refusal");
+            assert_eq!(
+                text, expected_prefix,
+                "valid bytes handed out before the refusal"
+            );
         }
         let (mut reader, _) = decompressed(
             Cursor::new(with_isize(first.clone(), 65536)),
@@ -6654,12 +6826,10 @@ mod tests {
         }
     }
 
-    /// A stream whose read fails once, inside the second block's header, hands
-    /// the failure to the caller and then the rest of the stream unchecked: the
-    /// header bytes read before the failure come out first, so the block reader
-    /// that goes on after it inflates the second block whole.
+    /// A stream whose read fails inside the second block's header yields every
+    /// valid block before the failure and then returns the I/O error.
     #[test]
-    fn a_read_error_inside_a_block_header_is_returned_and_the_rest_passed_through() {
+    fn a_read_error_inside_a_block_header_is_returned_and_stops_the_stream() {
         struct FailsOnce {
             bytes: Cursor<Vec<u8>>,
             fail_at: u64,
@@ -6684,31 +6854,25 @@ mod tests {
         let mut writer = bgzf::io::Writer::new(Vec::new());
         writer.write_all(b"second block\n").unwrap();
         bytes.extend(writer.finish().unwrap());
-        let failing = FailsOnce {
-            bytes: Cursor::new(bytes),
-            fail_at: (first_len + 7) as u64,
-            failed: false,
-        };
-        let mut guard = BgzfBlockGuard::new(Box::new(BufReader::new(failing)), "in.vcf.gz");
-        let mut raw = Vec::new();
-        let error = guard.read_to_end(&mut raw).unwrap_err();
-        assert_eq!(error.to_string(), "the disk went away");
-        assert_eq!(raw.len(), first_len, "the first block came out whole");
-        guard.read_to_end(&mut raw).unwrap();
-        let mut text = Vec::new();
-        bgzf::io::Reader::new(&raw[..])
-            .read_to_end(&mut text)
-            .unwrap();
-        assert_eq!(text, b"first block\nsecond block\n");
+        for threads in [1, 4] {
+            let failing = FailsOnce {
+                bytes: Cursor::new(bytes.clone()),
+                fail_at: (first_len + 7) as u64,
+                failed: false,
+            };
+            let mut reader =
+                BatchedBgzfReader::new(Box::new(BufReader::new(failing)), threads, "in.vcf.gz");
+            let mut text = Vec::new();
+            let error = reader.read_to_end(&mut text).unwrap_err();
+            assert_eq!(error.to_string(), "the disk went away", "{threads} threads");
+            assert_eq!(text, b"first block\n", "{threads} threads");
+        }
     }
 
     /// A BGZF block whose trailer declares more uncompressed bytes than a block
     /// can hold (ISIZE above 65536, SAM specification section 4.1) is an invalid
-    /// data error from the single-threaded block reader and the multithreaded
-    /// one alike, before any of its bytes are delivered. The readers are built
-    /// through [`BlockReader::new`] rather than `decompressed`, so no check
-    /// placed ahead of them can satisfy the test: it pins the dependency's own
-    /// check, the one the workspace manifest's `noodles-bgzf` floor was chosen for.
+    /// data error under one decompression thread and several, before any of its
+    /// bytes are delivered.
     #[test]
     fn bgzf_block_declaring_more_than_a_block_holds_is_a_read_error() {
         let mut writer = bgzf::io::Writer::new(Vec::new());
@@ -6719,7 +6883,8 @@ mod tests {
         let block_size = bgzf_block_size(&bytes).unwrap();
         bytes[block_size - 4..block_size].copy_from_slice(&65_537u32.to_le_bytes());
         for threads in [1, 4] {
-            let mut reader = BlockReader::new(Cursor::new(bytes.clone()), threads);
+            let mut reader =
+                BatchedBgzfReader::new(Box::new(Cursor::new(bytes.clone())), threads, "in.vcf.gz");
             let mut text = Vec::new();
             let error = reader.read_to_end(&mut text).unwrap_err();
             assert_eq!(
@@ -6728,6 +6893,298 @@ mod tests {
                 "{threads} threads: {error}"
             );
             assert!(text.is_empty(), "{threads} threads: {text:?}");
+        }
+    }
+
+    /// Batched BGZF decompression handles mid-stream empty blocks (including a
+    /// run longer than one batch), non-canonical BGZF blocks (`FLG != 0x04`
+    /// carrying `FNAME`), deferred error ordering on mid-batch corrupt or
+    /// malformed blocks, and handoff to `MemberwiseGunzip` for trailing
+    /// non-BGZF gzip members under both single- and multi-threaded settings.
+    #[test]
+    fn batched_bgzf_handles_empty_noncanonical_deferred_errors_and_member_handoff() {
+        let b1 = bgzf_block(b"alpha\n");
+        let b2 = bgzf_block(b"beta\n");
+        let b3 = bgzf_block(b"gamma\n");
+        let empty = crate::output_compress::BGZF_EOF;
+
+        // 1. Mid-stream empty blocks, including >128 consecutive empty blocks
+        // spanning more than one full batch.
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&b1);
+        for _ in 0..140 {
+            stream.extend_from_slice(&empty);
+        }
+        stream.extend_from_slice(&b2);
+        stream.extend_from_slice(&empty);
+        for threads in [1, 4] {
+            let (mut reader, bgzf) =
+                decompressed(Cursor::new(stream.clone()), threads, "in.vcf.gz").unwrap();
+            assert!(bgzf);
+            let mut out = String::new();
+            reader.read_to_string(&mut out).unwrap();
+            assert_eq!(out, "alpha\nbeta\n", "empty mid-stream, {threads} threads");
+        }
+
+        // 2. Non-canonical BGZF block: FEXTRA | FNAME (FLG = 0x0c) with a
+        // NUL-terminated filename after the `BC` extra field and BSIZE updated
+        // to include those extra header bytes.
+        let fname = b"sample.vcf\0";
+        let mut noncanonical = b2.clone();
+        noncanonical[3] = GZIP_FEXTRA | 0x08;
+        noncanonical.splice(18..18, fname.iter().copied());
+        let new_bsize = (noncanonical.len() - 1) as u16;
+        noncanonical[16..18].copy_from_slice(&new_bsize.to_le_bytes());
+
+        let mut nc_stream = Vec::new();
+        nc_stream.extend_from_slice(&b1);
+        nc_stream.extend_from_slice(&noncanonical);
+        nc_stream.extend_from_slice(&b3);
+        nc_stream.extend_from_slice(&empty);
+        for threads in [1, 4] {
+            let (mut reader, bgzf) =
+                decompressed(Cursor::new(nc_stream.clone()), threads, "in.vcf.gz").unwrap();
+            assert!(bgzf);
+            let mut out = String::new();
+            reader.read_to_string(&mut out).unwrap();
+            assert_eq!(
+                out, "alpha\nbeta\ngamma\n",
+                "non-canonical BGZF, {threads} threads"
+            );
+        }
+
+        // 3. Deferred error ordering within a batch: corrupt CRC on block 3 of
+        // a 5-block batch yields blocks 1..=2 first, then fails with
+        // InvalidData without exposing blocks 4..=5.
+        let mut bad_crc = b3.clone();
+        let bad_pos = bad_crc.len() - 8;
+        bad_crc[bad_pos] ^= 0xff;
+        let mut crc_stream = Vec::new();
+        crc_stream.extend_from_slice(&b1);
+        crc_stream.extend_from_slice(&b2);
+        crc_stream.extend_from_slice(&bad_crc);
+        crc_stream.extend_from_slice(&b1);
+        crc_stream.extend_from_slice(&b2);
+        crc_stream.extend_from_slice(&empty);
+        for threads in [1, 4] {
+            let (mut reader, _) =
+                decompressed(Cursor::new(crc_stream.clone()), threads, "in.vcf.gz").unwrap();
+            let mut out = Vec::new();
+            let err = reader.read_to_end(&mut out).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{threads} threads");
+            assert_eq!(
+                out, b"alpha\nbeta\n",
+                "deferred CRC error, {threads} threads"
+            );
+        }
+
+        // 4. Deferred malformed-block refusal after multiple valid blocks in
+        // the same batch, and handoff to plain gzip member after valid blocks.
+        let mut plain_enc =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        plain_enc.write_all(b"plain-tail\n").unwrap();
+        let plain_member = plain_enc.finish().unwrap();
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(&b1);
+        mixed.extend_from_slice(&empty);
+        mixed.extend_from_slice(&b2);
+        mixed.extend_from_slice(&plain_member);
+        for threads in [1, 4] {
+            let (mut reader, bgzf) =
+                decompressed(Cursor::new(mixed.clone()), threads, "in.vcf.gz").unwrap();
+            assert!(bgzf);
+            let mut out = String::new();
+            reader.read_to_string(&mut out).unwrap();
+            assert_eq!(
+                out, "alpha\nbeta\nplain-tail\n",
+                "member handoff, {threads} threads"
+            );
+        }
+    }
+
+    /// Single-byte `read()` calls traverse multiple `BatchedBgzfReader` batches
+    /// (reusing `out_buf` across batches with varying lengths) and cross the
+    /// BGZF-to-non-BGZF gzip member handoff cleanly under both single- and
+    /// multi-threaded decompression.
+    #[test]
+    fn batched_bgzf_single_byte_reads_across_batches_and_member_handoff() {
+        let mut stream = Vec::new();
+        let mut expected = Vec::new();
+        // 140 blocks cross >2 full 64-block batches at `threads = 4` and 140
+        // single-block batches at `threads = 1`, with varying block lengths.
+        for i in 0..140usize {
+            let line = format!("block-{i:03}-{}\n", "x".repeat(i % 23));
+            stream.extend_from_slice(&bgzf_block(line.as_bytes()));
+            expected.extend_from_slice(line.as_bytes());
+        }
+        let mut plain_enc =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        plain_enc.write_all(b"plain-member-tail\n").unwrap();
+        let plain_member = plain_enc.finish().unwrap();
+        expected.extend_from_slice(b"plain-member-tail\n");
+
+        for with_eof in [false, true] {
+            let mut full = stream.clone();
+            if with_eof {
+                full.extend_from_slice(&crate::output_compress::BGZF_EOF);
+            }
+            full.extend_from_slice(&plain_member);
+            for threads in [1, 4] {
+                let (mut reader, bgzf) =
+                    decompressed(Cursor::new(full.clone()), threads, "in.vcf.gz").unwrap();
+                assert!(bgzf);
+                let mut out = Vec::with_capacity(expected.len());
+                let mut byte = [0u8; 1];
+                loop {
+                    let n = reader.read(&mut byte).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    assert_eq!(n, 1);
+                    out.push(byte[0]);
+                }
+                assert_eq!(
+                    out, expected,
+                    "single-byte read, with_eof={with_eof}, {threads} threads"
+                );
+            }
+        }
+    }
+
+    /// Non-canonical BGZF blocks (`FLG != 0x04`, carrying `FCOMMENT`, `FHCRC`,
+    /// or `FNAME`) succeed when valid and return an invalid-data/input error on
+    /// `ISIZE` mismatch (too small or too large), corrupt `CRC32`, or corrupt
+    /// `FHCRC`.
+    #[test]
+    fn batched_bgzf_noncanonical_flags_and_error_branches() {
+        let b1 = bgzf_block(b"alpha\n");
+        let base = bgzf_block(b"beta\n");
+
+        // Valid FCOMMENT (FLG = FEXTRA | FCOMMENT = 0x14).
+        let mut with_comment = base.clone();
+        with_comment[3] = GZIP_FEXTRA | 0x10;
+        let comment = b"bgzf-comment\0";
+        with_comment.splice(18..18, comment.iter().copied());
+        let bsize = (with_comment.len() - 1) as u16;
+        with_comment[16..18].copy_from_slice(&bsize.to_le_bytes());
+
+        // Valid FHCRC (FLG = FEXTRA | FHCRC = 0x06): CRC16 covers bytes 0..18
+        // with the final BSIZE already written into bytes 16..18.
+        let mut with_fhcrc = base.clone();
+        with_fhcrc[3] = GZIP_FEXTRA | 0x02;
+        let fhcrc_bsize = (with_fhcrc.len() + 2 - 1) as u16;
+        with_fhcrc[16..18].copy_from_slice(&fhcrc_bsize.to_le_bytes());
+        let mut crc = libdeflater::Crc::new();
+        crc.update(&with_fhcrc[..18]);
+        let crc16 = (crc.sum() as u16).to_le_bytes();
+        with_fhcrc.splice(18..18, crc16);
+
+        for (label, block) in [("FCOMMENT", &with_comment), ("FHCRC", &with_fhcrc)] {
+            let mut stream = Vec::new();
+            stream.extend_from_slice(&b1);
+            stream.extend_from_slice(block);
+            stream.extend_from_slice(&crate::output_compress::BGZF_EOF);
+            for threads in [1, 4] {
+                let (mut reader, bgzf) =
+                    decompressed(Cursor::new(stream.clone()), threads, "in.vcf.gz").unwrap();
+                assert!(bgzf);
+                let mut out = String::new();
+                reader.read_to_string(&mut out).unwrap();
+                assert_eq!(out, "alpha\nbeta\n", "{label}, {threads} threads");
+            }
+        }
+
+        // Corrupt FHCRC: flip a bit in the 2-byte header CRC16.
+        let mut bad_fhcrc = with_fhcrc.clone();
+        bad_fhcrc[18] ^= 0xff;
+
+        // Non-canonical FCOMMENT with ISIZE too small (3 instead of 5).
+        let mut isize_too_small = with_comment.clone();
+        let tail = isize_too_small.len();
+        isize_too_small[tail - 4..tail].copy_from_slice(&3u32.to_le_bytes());
+
+        // Non-canonical FCOMMENT with ISIZE too large (8 instead of 5).
+        let mut isize_too_large = with_comment.clone();
+        let tail = isize_too_large.len();
+        isize_too_large[tail - 4..tail].copy_from_slice(&8u32.to_le_bytes());
+
+        // Non-canonical FCOMMENT with corrupt CRC32.
+        let mut bad_crc = with_comment.clone();
+        let tail = bad_crc.len();
+        bad_crc[tail - 8] ^= 0xff;
+
+        for (label, bad_block) in [
+            ("corrupt FHCRC", bad_fhcrc),
+            ("ISIZE too small", isize_too_small),
+            ("ISIZE too large", isize_too_large),
+            ("corrupt CRC32", bad_crc),
+        ] {
+            let mut stream = Vec::new();
+            stream.extend_from_slice(&b1);
+            stream.extend_from_slice(&bad_block);
+            stream.extend_from_slice(&crate::output_compress::BGZF_EOF);
+            for threads in [1, 4] {
+                let (mut reader, _) =
+                    decompressed(Cursor::new(stream.clone()), threads, "in.vcf.gz").unwrap();
+                let mut out = Vec::new();
+                let err = reader.read_to_end(&mut out).unwrap_err();
+                assert!(
+                    matches!(
+                        err.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+                    ),
+                    "{label}, {threads} threads: {err}"
+                );
+                assert_eq!(out, b"alpha\n", "{label}, {threads} threads");
+            }
+        }
+    }
+
+    /// A canonical empty BGZF block (`ISIZE == 0`) with a corrupt `CRC32` or a
+    /// non-empty deflate payload fails with `InvalidData` under both single-
+    /// and multi-threaded decompression.
+    #[test]
+    fn batched_bgzf_canonical_empty_block_errors() {
+        let b1 = bgzf_block(b"alpha\n");
+
+        // Canonical empty block (BGZF_EOF) with corrupt CRC32.
+        let mut bad_empty_crc = crate::output_compress::BGZF_EOF.to_vec();
+        bad_empty_crc[20] ^= 0x01;
+
+        // Canonical block whose deflate payload inflates to 1 byte but declares ISIZE == 0.
+        let mut one_byte_payload_zero_isize = bgzf_block(b"x");
+        let tail = one_byte_payload_zero_isize.len();
+        one_byte_payload_zero_isize[tail - 4..tail].copy_from_slice(&0u32.to_le_bytes());
+
+        // Canonical block whose deflate payload inflates to >1 byte but declares ISIZE == 0.
+        let mut multi_byte_payload_zero_isize = bgzf_block(b"hello");
+        let tail = multi_byte_payload_zero_isize.len();
+        multi_byte_payload_zero_isize[tail - 4..tail].copy_from_slice(&0u32.to_le_bytes());
+
+        for (label, bad_block) in [
+            ("empty block corrupt CRC32", bad_empty_crc),
+            ("1-byte payload with ISIZE=0", one_byte_payload_zero_isize),
+            (
+                "multi-byte payload with ISIZE=0",
+                multi_byte_payload_zero_isize,
+            ),
+        ] {
+            let mut stream = Vec::new();
+            stream.extend_from_slice(&b1);
+            stream.extend_from_slice(&bad_block);
+            stream.extend_from_slice(&crate::output_compress::BGZF_EOF);
+            for threads in [1, 4] {
+                let (mut reader, _) =
+                    decompressed(Cursor::new(stream.clone()), threads, "in.vcf.gz").unwrap();
+                let mut out = Vec::new();
+                let err = reader.read_to_end(&mut out).unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData,
+                    "{label}, {threads} threads: {err}"
+                );
+                assert_eq!(out, b"alpha\n", "{label}, {threads} threads");
+            }
         }
     }
 

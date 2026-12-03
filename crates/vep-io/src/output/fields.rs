@@ -1868,8 +1868,22 @@ pub fn field_value_without_custom_pushes(
     list_sep: &str,
 ) -> String {
     let mut out = Vec::new();
+    write_field_value_without_custom_pushes(&mut out, field, variant, tc, options, list_sep);
+    written_text(out)
+}
+
+/// Appends [`field_value_without_custom_pushes`] to `out`, nothing when the
+/// field is absent on this row.
+pub(crate) fn write_field_value_without_custom_pushes(
+    out: &mut Vec<u8>,
+    field: &str,
+    variant: &InputVariant,
+    tc: Option<&TranscriptConsequence>,
+    options: &FieldOptions,
+    list_sep: &str,
+) {
     write_field_value_with(
-        &mut out,
+        out,
         field,
         variant,
         tc,
@@ -1877,7 +1891,6 @@ pub fn field_value_without_custom_pushes(
         list_sep,
         CustomPushes::LeftOut,
     );
-    written_text(out)
 }
 
 /// Appends [`field_value`] to `out`, nothing when the field is absent on this

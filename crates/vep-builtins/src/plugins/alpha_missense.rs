@@ -511,6 +511,13 @@ impl BuiltinPlugin for AlphaMissensePlugin {
             if variant.is_structural {
                 continue;
             }
+            if !variant
+                .transcript_consequences
+                .iter()
+                .any(|row| self.annotates_row(row) && Self::is_missense(row))
+            {
+                continue;
+            }
             let records = self.matching_records(batch, variant);
             if records.is_empty() {
                 continue;
