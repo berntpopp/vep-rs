@@ -11,12 +11,92 @@
 //! (`--compression_threads`); the gzip encoder, one member, runs on the thread
 //! that writes.
 
+use std::cell::RefCell;
 use std::io::{self, Write};
-use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 
 use flate2::write::GzEncoder;
-use noodles::bgzf;
+use rayon::prelude::*;
+
+/// The 28-byte empty BGZF member (`bgzip`'s end-of-file marker).
+pub(crate) const BGZF_EOF: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
+    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Uncompressed bytes per BGZF block (`BGZF_MAX_BLOCK_SIZE - 256`, SAMv1 §4.1).
+const BGZF_BLOCK_SIZE: usize = 65_280;
+
+/// Maximum encoded BGZF block size in bytes (`u16::MAX + 1`).
+const BGZF_MAX_BLOCK_SIZE: usize = 65_536;
+
+/// Canonical BGZF header size: 10-byte gzip header, 2-byte XLEN, 6-byte `BC` subfield.
+const BGZF_HEADER_LEN: usize = 18;
+
+/// Gzip member trailer size: 4-byte CRC32 and 4-byte ISIZE.
+const BGZF_TRAILER_LEN: usize = 8;
+
+/// Maximum compressed deflate payload bytes inside one BGZF block.
+const BGZF_MAX_CDATA: usize = BGZF_MAX_BLOCK_SIZE - BGZF_HEADER_LEN - BGZF_TRAILER_LEN;
+
+/// Maximum BGZF blocks buffered in one parallel batch (~2 MiB uncompressed).
+const MAX_BATCH_BLOCKS: usize = 32;
+
+/// Maximum completed batches queued ahead of the background BGZF writer thread.
+const ASYNC_QUEUE_DEPTH: usize = 2;
+
+thread_local! {
+    /// Per-thread reusable libdeflate compressor and 64 KiB scratch buffer so
+    /// BGZF encoding avoids allocating a ~320 KiB compressor per block.
+    static BGZF_COMPRESSOR: RefCell<(libdeflater::Compressor, Box<[u8; BGZF_MAX_BLOCK_SIZE]>)> =
+        RefCell::new((
+            libdeflater::Compressor::new(libdeflater::CompressionLvl::default()),
+            Box::new([0u8; BGZF_MAX_BLOCK_SIZE]),
+        ));
+}
+
+/// Encodes one non-empty slice of at most [`BGZF_BLOCK_SIZE`] bytes as a
+/// canonical BGZF block and appends it to `dst`.
+fn compress_one_block(chunk: &[u8], dst: &mut Vec<u8>) {
+    debug_assert!(!chunk.is_empty() && chunk.len() <= BGZF_BLOCK_SIZE);
+    BGZF_COMPRESSOR.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let (compressor, scratch) = &mut *state;
+        let cdata_len = match compressor.deflate_compress(chunk, &mut scratch[..BGZF_MAX_CDATA]) {
+            Ok(n) => n,
+            Err(_) => {
+                let mut stored = libdeflater::Compressor::new(
+                    libdeflater::CompressionLvl::new(0).expect("level 0 is valid"),
+                );
+                stored
+                    .deflate_compress(chunk, &mut scratch[..BGZF_MAX_CDATA])
+                    .expect("stored deflate of <= 65280 bytes fits in a 64 KiB BGZF block")
+            }
+        };
+        let bsize = (BGZF_HEADER_LEN + cdata_len + BGZF_TRAILER_LEN - 1) as u16;
+        let [bsize_lo, bsize_hi] = bsize.to_le_bytes();
+        let header: [u8; BGZF_HEADER_LEN] = [
+            0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, b'B', b'C',
+            0x02, 0x00, bsize_lo, bsize_hi,
+        ];
+        let mut crc = libdeflater::Crc::new();
+        crc.update(chunk);
+        dst.reserve(BGZF_HEADER_LEN + cdata_len + BGZF_TRAILER_LEN);
+        dst.extend_from_slice(&header);
+        dst.extend_from_slice(&scratch[..cdata_len]);
+        dst.extend_from_slice(&crc.sum().to_le_bytes());
+        dst.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+    });
+}
+
+/// Compresses `src` into one or more canonical BGZF blocks appended to `dst`.
+/// Emits nothing when `src` is empty.
+fn compress_bgzf_into(src: &[u8], dst: &mut Vec<u8>) {
+    for chunk in src.chunks(BGZF_BLOCK_SIZE) {
+        compress_one_block(chunk, dst);
+    }
+}
 
 /// The encoders `--compress_output` names (`Config.pm` `%VALID`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,8 +126,8 @@ impl OutputCompression {
     /// stream, without reporting a failure.
     ///
     /// `workers` is the BGZF encoder's deflate thread count: above one, the
-    /// blocks are deflated on that many worker threads and written in order by
-    /// one more; at one (or zero), on the thread that writes. Both cut the text
+    /// blocks are deflated in parallel on that many worker threads and written
+    /// in order; at one (or zero), on the thread that writes. Both cut the text
     /// into blocks at the same fill and deflate each block with the same call,
     /// so every count writes the same bytes. The gzip encoder is one member and
     /// runs on the writing thread whatever the count.
@@ -56,32 +136,365 @@ impl OutputCompression {
         inner: Box<dyn Write + Send>,
         workers: usize,
     ) -> (Box<dyn Write + Send>, CompressedOutput) {
-        let encoder = match (self, NonZeroUsize::new(workers)) {
-            (OutputCompression::Gzip, _) => {
+        let encoder = match self {
+            OutputCompression::Gzip => {
                 Encoder::Gzip(GzEncoder::new(inner, flate2::Compression::default()))
             }
-            (OutputCompression::Bgzip, Some(workers)) if workers.get() > 1 => {
-                Encoder::BgzipWorkers(bgzf::io::MultithreadedWriter::with_worker_count(
-                    workers, inner,
-                ))
-            }
-            (OutputCompression::Bgzip, _) => Encoder::Bgzip(bgzf::io::Writer::new(inner)),
+            OutputCompression::Bgzip => Encoder::Bgzip(FastBgzfWriter::new(inner, workers)),
         };
-        let shared = Arc::new(Mutex::new(Some(encoder)));
-        (
-            Box::new(CompressedWriter {
-                shared: Arc::clone(&shared),
-                failure: None,
-            }),
-            CompressedOutput(shared),
-        )
+        wrap_encoder(encoder)
+    }
+}
+
+fn wrap_encoder(encoder: Encoder) -> (Box<dyn Write + Send>, CompressedOutput) {
+    let shared = Arc::new(Mutex::new(Some(encoder)));
+    (
+        Box::new(CompressedWriter {
+            shared: Arc::clone(&shared),
+            failure: None,
+        }),
+        CompressedOutput(shared),
+    )
+}
+
+/// Message sent from [`FastBgzfWriter`] to its background deflate-and-write thread.
+enum BgMsg {
+    Batch(Vec<u8>),
+    Flush(mpsc::Sender<io::Result<()>>),
+    Finish,
+}
+
+enum BgzfBackend {
+    Sync {
+        inner: Option<Box<dyn Write + Send>>,
+        compressed: Vec<u8>,
+    },
+    Async {
+        tx: Option<mpsc::SyncSender<BgMsg>>,
+        free_rx: mpsc::Receiver<Vec<u8>>,
+        err_rx: mpsc::Receiver<io::Error>,
+        handle: Option<thread::JoinHandle<io::Result<Box<dyn Write + Send>>>>,
+    },
+}
+
+fn write_batch_parallel(
+    pool: &rayon::ThreadPool,
+    buf: &[u8],
+    block_bufs: &mut Vec<Vec<u8>>,
+    compressed: &mut Vec<u8>,
+    inner: &mut dyn Write,
+) -> io::Result<()> {
+    let block_count = buf.len().div_ceil(BGZF_BLOCK_SIZE);
+    compressed.clear();
+    if block_count <= 1 {
+        compress_bgzf_into(buf, compressed);
+        return inner.write_all(compressed);
+    }
+    block_bufs.resize_with(block_count, Vec::new);
+    let dsts = &mut block_bufs[..block_count];
+    pool.install(|| {
+        buf.par_chunks(BGZF_BLOCK_SIZE)
+            .zip(dsts.par_iter_mut())
+            .for_each(|(chunk, out)| {
+                out.clear();
+                compress_one_block(chunk, out);
+            });
+    });
+    let total_compressed: usize = block_bufs[..block_count].iter().map(Vec::len).sum();
+    compressed.reserve(total_compressed);
+    for block in &block_bufs[..block_count] {
+        compressed.extend_from_slice(block);
+    }
+    inner.write_all(compressed)
+}
+
+/// Batched BGZF writer backed by thread-local `libdeflater::Compressor` state.
+///
+/// Accumulates full 65,280-byte blocks up to a batch cap, deflating each block
+/// identically whether `workers` is one or greater so output bytes are
+/// invariant across worker counts and write chunk sizes. When `workers > 1`, a
+/// dedicated background thread compresses and writes batches so the caller's
+/// `write()` returns as soon as the batch is handed off.
+struct FastBgzfWriter {
+    backend: BgzfBackend,
+    buf: Vec<u8>,
+    batch_bytes: usize,
+    finished: bool,
+}
+
+impl FastBgzfWriter {
+    fn new(inner: Box<dyn Write + Send>, workers: usize) -> Self {
+        let workers = workers.max(1);
+        if workers > 1 {
+            if let Ok(pool) = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .thread_name(|i| format!("vep-bgzf-out-{i}"))
+                .build()
+            {
+                let (tx, rx) = mpsc::sync_channel::<BgMsg>(ASYNC_QUEUE_DEPTH);
+                let (free_tx, free_rx) = mpsc::channel::<Vec<u8>>();
+                let (err_tx, err_rx) = mpsc::channel::<io::Error>();
+                let (init_tx, init_rx) = mpsc::sync_channel::<Box<dyn Write + Send>>(1);
+                let batch_blocks = (workers * 2).min(MAX_BATCH_BLOCKS);
+                let batch_bytes = batch_blocks * BGZF_BLOCK_SIZE;
+                if let Ok(handle) = thread::Builder::new()
+                    .name("vep-bgzf-io".to_string())
+                    .spawn(move || {
+                        let Ok(mut inner) = init_rx.recv() else {
+                            return Err(io::Error::other("BGZF writer closed before start"));
+                        };
+                        let mut block_bufs: Vec<Vec<u8>> = Vec::new();
+                        let mut compressed: Vec<u8> = Vec::new();
+                        let mut first_err: Option<io::Error> = None;
+                        let mut explicit_finish = false;
+                        while let Ok(msg) = rx.recv() {
+                            match msg {
+                                BgMsg::Batch(mut batch) => {
+                                    if first_err.is_none() && !batch.is_empty() {
+                                        if let Err(err) = write_batch_parallel(
+                                            &pool,
+                                            &batch,
+                                            &mut block_bufs,
+                                            &mut compressed,
+                                            &mut *inner,
+                                        ) {
+                                            let _ = err_tx
+                                                .send(io::Error::new(err.kind(), err.to_string()));
+                                            first_err = Some(err);
+                                        }
+                                    }
+                                    batch.clear();
+                                    let _ = free_tx.send(batch);
+                                }
+                                BgMsg::Flush(ack) => {
+                                    let res = if let Some(err) = &first_err {
+                                        Err(io::Error::new(err.kind(), err.to_string()))
+                                    } else {
+                                        match inner.flush() {
+                                            Ok(()) => Ok(()),
+                                            Err(err) => {
+                                                let copy =
+                                                    io::Error::new(err.kind(), err.to_string());
+                                                let _ = err_tx.send(io::Error::new(
+                                                    err.kind(),
+                                                    err.to_string(),
+                                                ));
+                                                first_err = Some(err);
+                                                Err(copy)
+                                            }
+                                        }
+                                    };
+                                    let _ = ack.send(res);
+                                }
+                                BgMsg::Finish => {
+                                    explicit_finish = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(err) = first_err {
+                            return Err(err);
+                        }
+                        inner.write_all(&BGZF_EOF)?;
+                        if !explicit_finish {
+                            let _ = inner.flush();
+                        }
+                        Ok(inner)
+                    })
+                {
+                    let _ = init_tx.send(inner);
+                    return Self {
+                        backend: BgzfBackend::Async {
+                            tx: Some(tx),
+                            free_rx,
+                            err_rx,
+                            handle: Some(handle),
+                        },
+                        buf: Vec::new(),
+                        batch_bytes,
+                        finished: false,
+                    };
+                }
+            }
+        }
+        Self {
+            backend: BgzfBackend::Sync {
+                inner: Some(inner),
+                compressed: Vec::new(),
+            },
+            buf: Vec::new(),
+            batch_bytes: BGZF_BLOCK_SIZE,
+            finished: false,
+        }
+    }
+
+    /// Submits (async) or writes (sync) every byte currently buffered.
+    fn flush_buffered(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            if let BgzfBackend::Async { err_rx, .. } = &self.backend {
+                if let Ok(err) = err_rx.try_recv() {
+                    self.finished = true;
+                    return Err(err);
+                }
+            }
+            return Ok(());
+        }
+        match &mut self.backend {
+            BgzfBackend::Sync { inner, compressed } => {
+                let Some(inner) = inner.as_mut() else {
+                    self.buf.clear();
+                    return Ok(());
+                };
+                compressed.clear();
+                compress_bgzf_into(&self.buf, compressed);
+                self.buf.clear();
+                let res = inner.write_all(compressed);
+                if res.is_err() {
+                    self.finished = true;
+                }
+                res
+            }
+            BgzfBackend::Async {
+                tx,
+                free_rx,
+                err_rx,
+                ..
+            } => {
+                if let Ok(err) = err_rx.try_recv() {
+                    self.buf.clear();
+                    self.finished = true;
+                    return Err(err);
+                }
+                let next_buf = free_rx.try_recv().unwrap_or_default();
+                let batch = std::mem::replace(&mut self.buf, next_buf);
+                let Some(sender) = tx.as_ref() else {
+                    return Ok(());
+                };
+                if sender.send(BgMsg::Batch(batch)).is_err() {
+                    self.finished = true;
+                    return Err(err_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| io::Error::other("BGZF writer thread stopped")));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(mut self) -> io::Result<Box<dyn Write + Send>> {
+        self.finished = true;
+        self.flush_buffered()?;
+        match &mut self.backend {
+            BgzfBackend::Sync { inner, .. } => {
+                let mut inner = inner
+                    .take()
+                    .ok_or_else(|| io::Error::other("the compressed output is finished"))?;
+                inner.write_all(&BGZF_EOF)?;
+                Ok(inner)
+            }
+            BgzfBackend::Async { tx, handle, .. } => {
+                if let Some(sender) = tx.take() {
+                    let _ = sender.send(BgMsg::Finish);
+                }
+                let handle = handle
+                    .take()
+                    .ok_or_else(|| io::Error::other("the compressed output is finished"))?;
+                match handle.join() {
+                    Ok(res) => res,
+                    Err(_) => Err(io::Error::other("BGZF writer thread panicked")),
+                }
+            }
+        }
+    }
+}
+
+impl Write for FastBgzfWriter {
+    fn write(&mut self, mut src: &[u8]) -> io::Result<usize> {
+        let total = src.len();
+        while !src.is_empty() {
+            let space = self.batch_bytes - self.buf.len();
+            let take = src.len().min(space);
+            if self.buf.len() + take > self.buf.capacity() {
+                let target = self
+                    .buf
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(self.buf.len() + take)
+                    .min(self.batch_bytes);
+                self.buf.reserve_exact(target - self.buf.len());
+            }
+            self.buf.extend_from_slice(&src[..take]);
+            src = &src[take..];
+            if self.buf.len() == self.batch_bytes {
+                self.flush_buffered()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_buffered()?;
+        match &mut self.backend {
+            BgzfBackend::Sync { inner, .. } => {
+                let Some(inner) = inner.as_mut() else {
+                    return Ok(());
+                };
+                let res = inner.flush();
+                if res.is_err() {
+                    self.finished = true;
+                }
+                res
+            }
+            BgzfBackend::Async { tx, err_rx, .. } => {
+                let Some(sender) = tx.as_ref() else {
+                    return Ok(());
+                };
+                let (ack_tx, ack_rx) = mpsc::channel();
+                if sender.send(BgMsg::Flush(ack_tx)).is_err() {
+                    self.finished = true;
+                    return Err(err_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| io::Error::other("BGZF writer thread stopped")));
+                }
+                let res = ack_rx.recv().unwrap_or_else(|_| {
+                    Err(err_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| io::Error::other("BGZF writer thread stopped")))
+                });
+                if res.is_err() {
+                    self.finished = true;
+                }
+                res
+            }
+        }
+    }
+}
+
+impl Drop for FastBgzfWriter {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            if self.flush_buffered().is_ok() {
+                if let BgzfBackend::Sync { inner, .. } = &mut self.backend {
+                    if let Some(mut inner) = inner.take() {
+                        let _ = inner.write_all(&BGZF_EOF);
+                        let _ = inner.flush();
+                    }
+                }
+            }
+        }
+        if let BgzfBackend::Async { tx, handle, .. } = &mut self.backend {
+            drop(tx.take());
+            if let Some(handle) = handle.take() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
 enum Encoder {
     Gzip(GzEncoder<Box<dyn Write + Send>>),
-    Bgzip(bgzf::io::Writer<Box<dyn Write + Send>>),
-    BgzipWorkers(bgzf::io::MultithreadedWriter<Box<dyn Write + Send>>),
+    Bgzip(FastBgzfWriter),
 }
 
 impl Write for Encoder {
@@ -89,7 +502,6 @@ impl Write for Encoder {
         match self {
             Encoder::Gzip(e) => e.write(buf),
             Encoder::Bgzip(e) => e.write(buf),
-            Encoder::BgzipWorkers(e) => e.write(buf),
         }
     }
 
@@ -97,7 +509,6 @@ impl Write for Encoder {
         match self {
             Encoder::Gzip(e) => e.flush(),
             Encoder::Bgzip(e) => e.flush(),
-            Encoder::BgzipWorkers(e) => e.flush(),
         }
     }
 }
@@ -108,7 +519,6 @@ impl Encoder {
         match self {
             Encoder::Gzip(e) => e.finish(),
             Encoder::Bgzip(e) => e.finish(),
-            Encoder::BgzipWorkers(mut e) => e.finish(),
         }
     }
 }
@@ -133,9 +543,9 @@ struct CompressedWriter {
 
 /// Drops the encoder after `error` and hands back the record of it.
 fn close(encoder: &mut Option<Encoder>, error: &io::Error) -> (io::ErrorKind, String) {
-    // The worker-thread encoder has joined its frame writer by the time it
-    // reports an error and panics on a later flush or finish, so it is dropped
-    // here and never called again.
+    // Drop the failed encoder immediately so later writes repeat the stored
+    // failure and `finish` or `Drop` cannot emit a trailing EOF member after
+    // an error.
     *encoder = None;
     (error.kind(), error.to_string())
 }
@@ -194,6 +604,7 @@ impl CompressedOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noodles::bgzf;
     use std::io::Read;
 
     /// A writer whose bytes the test reads back after the pipeline is done with it.
@@ -254,12 +665,6 @@ mod tests {
             })
             .collect()
     }
-
-    /// The 28-byte empty BGZF member (`bgzip`'s end-of-file marker).
-    const BGZF_EOF: [u8; 28] = [
-        0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02,
-        0x00, 0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
 
     /// Every worker count writes a BGZF stream (gzip members carrying the `BC`
     /// extra subfield, RFC 1952 `FEXTRA` with subfield id `B` `C`) that a BGZF
@@ -553,16 +958,20 @@ mod tests {
         }
     }
 
-    /// A writer that fails after `limit` bytes.
+    /// A writer that fails after `limit` bytes, optionally recording accepted bytes.
     struct Failing {
         written: usize,
         limit: usize,
+        sink: Option<Sink>,
     }
 
     impl Write for Failing {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if self.written + buf.len() > self.limit {
                 return Err(io::Error::new(io::ErrorKind::StorageFull, "no space left"));
+            }
+            if let Some(sink) = &self.sink {
+                sink.0.lock().unwrap().extend_from_slice(buf);
             }
             self.written += buf.len();
             Ok(buf.len())
@@ -577,7 +986,7 @@ mod tests {
     /// writer that meets it, and every later write repeats that failure, kind and
     /// text, while a flush and the finish report nothing further: the pipeline
     /// completes its output after a failed write, retrying the bytes its buffer
-    /// holds, and the worker-thread encoder has shut down by then.
+    /// holds, and the encoder has been closed by then.
     #[test]
     fn a_failed_write_closes_the_encoder_and_later_writes_repeat_it() {
         let text = rows(20_000);
@@ -589,6 +998,7 @@ mod tests {
             let failing = Failing {
                 written: 0,
                 limit: 1_000,
+                sink: None,
             };
             let (mut writer, output) = kind.open(Box::new(failing), workers);
             let failed = text
@@ -626,5 +1036,128 @@ mod tests {
             Some(OutputCompression::Bgzip)
         );
         assert_eq!(OutputCompression::parse("zip"), None);
+    }
+
+    /// `FastBgzfWriter` produces byte-identical BGZF streams across single- and
+    /// multi-threaded worker counts (spanning multiple parallel batches) and
+    /// across small, medium, and single-shot write sizes; dropping an
+    /// unfinished handle still flushes buffered bytes and writes `BGZF_EOF`.
+    #[test]
+    fn fast_bgzf_writer_is_byte_identical_across_workers_and_write_sizes() {
+        // ~2.6 MiB of text spans multiple 16-block (`workers = 4`) and 32-block
+        // (`workers = 8`) parallel batches as well as ~40 single-block batches.
+        let text = rows(35_000);
+        let reference = compress(OutputCompression::Bgzip, 1, &text);
+        let mut back = Vec::new();
+        bgzf::io::Reader::new(&reference[..])
+            .read_to_end(&mut back)
+            .unwrap();
+        assert_eq!(back, text);
+
+        for workers in [1, 4, 8] {
+            for chunk in [13, 100 * 1024, text.len()] {
+                let bgzip = compress_in_chunks(OutputCompression::Bgzip, workers, &text, chunk);
+                assert!(
+                    bgzip == reference,
+                    "{workers} workers, {chunk}-byte writes: compressed bytes differ"
+                );
+            }
+        }
+
+        // Dropping an unfinished handle flushes buffered bytes and appends BGZF_EOF.
+        for workers in [1, 4] {
+            let drop_sink = Sink::default();
+            {
+                let (mut w, _h) =
+                    OutputCompression::Bgzip.open(Box::new(drop_sink.clone()), workers);
+                w.write_all(b"dropped cleanly\n").unwrap();
+            }
+            let dropped = drop_sink.0.lock().unwrap().clone();
+            assert_eq!(&dropped[dropped.len() - 28..], &BGZF_EOF);
+            let mut back = Vec::new();
+            bgzf::io::Reader::new(&dropped[..])
+                .read_to_end(&mut back)
+                .unwrap();
+            assert_eq!(back, b"dropped cleanly\n", "{workers} workers");
+        }
+    }
+
+    /// `compress_bgzf_into` and `FastBgzfWriter` handle empty inputs and
+    /// incompressible 65,280-byte payloads (exercising the level-0 stored
+    /// deflate fallback).
+    #[test]
+    fn compress_bgzf_into_handles_empty_and_incompressible_payloads() {
+        let mut empty_dst = Vec::new();
+        compress_bgzf_into(b"", &mut empty_dst);
+        assert!(empty_dst.is_empty());
+
+        // Incompressible 65,280-byte payload exercises the level-0 fallback.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let incompressible: Vec<u8> = (0..BGZF_BLOCK_SIZE)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let mut encoded = Vec::new();
+        compress_bgzf_into(&incompressible, &mut encoded);
+        encoded.extend_from_slice(&BGZF_EOF);
+        let mut back = Vec::new();
+        bgzf::io::Reader::new(&encoded[..])
+            .read_to_end(&mut back)
+            .unwrap();
+        assert_eq!(back, incompressible);
+
+        for workers in [1, 4] {
+            let stream = compress(OutputCompression::Bgzip, workers, &incompressible);
+            assert_eq!(stream, encoded, "{workers} workers");
+        }
+    }
+
+    /// Deferred `finish()` errors are returned to the caller, and neither
+    /// `finish()` nor an unfinished `Drop` appends `BGZF_EOF` when a buffered
+    /// block fails with `StorageFull` (even when 28 bytes would still fit).
+    #[test]
+    fn failed_bgzf_block_reports_on_finish_and_omits_eof_on_finish_and_drop() {
+        // ~20 KiB compresses to > 200 bytes: fits inside one BGZF block so
+        // `write_all` buffers it without flushing, and fails under `limit = 50`
+        // even though the 28-byte `BGZF_EOF` trailer alone would fit.
+        let payload = rows(400);
+        for workers in [1, 4] {
+            let finish_sink = Sink::default();
+            let failing = Failing {
+                written: 0,
+                limit: 50,
+                sink: Some(finish_sink.clone()),
+            };
+            let (mut writer, output) = OutputCompression::Bgzip.open(Box::new(failing), workers);
+            writer.write_all(&payload).unwrap();
+            let err = output
+                .finish()
+                .expect_err("deferred block write error must surface on finish");
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull, "{workers} workers");
+            assert!(
+                finish_sink.0.lock().unwrap().is_empty(),
+                "{workers} workers: finish must not append BGZF_EOF after failed block"
+            );
+
+            let drop_sink = Sink::default();
+            let failing = Failing {
+                written: 0,
+                limit: 50,
+                sink: Some(drop_sink.clone()),
+            };
+            {
+                let (mut writer, _output) =
+                    OutputCompression::Bgzip.open(Box::new(failing), workers);
+                writer.write_all(&payload).unwrap();
+            }
+            assert!(
+                drop_sink.0.lock().unwrap().is_empty(),
+                "{workers} workers: drop must not append BGZF_EOF after failed block"
+            );
+        }
     }
 }

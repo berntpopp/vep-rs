@@ -497,6 +497,13 @@ impl BuiltinPlugin for RevelPlugin {
             if variant.is_structural {
                 continue;
             }
+            if !variant
+                .transcript_consequences
+                .iter()
+                .any(Self::is_missense)
+            {
+                continue;
+            }
             let records = self.candidate_records(batch, variant);
             if records.is_empty() {
                 continue;

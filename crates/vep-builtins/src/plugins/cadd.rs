@@ -20,18 +20,22 @@
 //! with more than 100,000 rows unless it is (CADD.pm:230).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
+use bstr::ByteSlice;
 use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 use tracing::{debug, warn};
 
-use crate::annotation_store::{check_table_or_store, open_best_store_with, AnnotationStore};
+use crate::annotation_store::{check_table_or_store, open_backend, AnnotationStore, Backend};
 use crate::custom::grammar::truthy;
 use crate::params::{Grammar, PluginParams};
 use crate::pool_pass::map_in_order;
-use crate::tabix::allele_match::{self, KeyPosition};
+use crate::tabix::allele_match::{self, acgt_idx, snv_code, KeyPosition};
 use crate::tabix::{
-    find_index_path, header_lines, indexed_table_config, split_field_count, table_contig,
-    BatchQueryResult, TabixAnnotator, TabixConfig, TabixRecord,
+    find_index_path, header_lines, indexed_table_config, merge_intervals, normalize_range_bounds,
+    split_field_count, table_contig, without_carriage_returns, BatchQueryResult, TabixAnnotator,
+    TabixConfig, TabixRecord,
 };
 use crate::traits::{BuiltinPlugin, PluginError, PrefetchData};
 use vep_core::allele_trim::{strip_shared_first_base, trim_directions, trim_sequences, CaseRule};
@@ -73,7 +77,7 @@ const FORCE_ANNOTATE_WARNING: &str =
 /// A score file with the columns `parse_data` reads by name (CADD.pm:265-268),
 /// resolved from its header once.
 struct CaddSource {
-    store: Box<dyn AnnotationStore>,
+    store: Backend,
     /// The file as given, named in the error for a row the match dies on.
     path: String,
     /// `Pos`, or `Start` where the header has no `Pos`: the row's own position, matched as
@@ -98,6 +102,289 @@ struct CaddSource {
     phred_col: Option<usize>,
     /// The raw score column, when the file has one.
     raw_col: Option<usize>,
+}
+
+impl CaddSource {
+    /// Returns the underlying `TabixAnnotator` when this source is eligible for
+    /// the zero-`TabixRecord` SNV fast path.
+    fn fast_table(&self) -> Option<&TabixAnnotator> {
+        let Backend::Table(table) = &self.store else {
+            return None;
+        };
+        let cfg = table.config();
+        let end_col_is_start = cfg.end_col.is_none_or(|ec| ec == cfg.start_col);
+        (cfg.chr_col == 0
+            && self.position_col == cfg.start_col
+            && !cfg.zero_based
+            && end_col_is_start
+            && self.end_col.is_none()
+            && self.type_col.is_none()
+            && self.ref_col.is_some()
+            && self.alt_col.is_some())
+        .then_some(table)
+    }
+
+    fn query_batch(&self, regions: &[(&str, u64, u64)]) -> Result<BatchQueryResult, PluginError> {
+        match &self.store {
+            Backend::Table(table) => table.query_batch(regions),
+            Backend::Store(store) => store.query_batch(regions),
+        }
+    }
+}
+
+/// Compact CADD score cell holding up to 22 ASCII bytes inline with zero heap
+/// allocation while preserving the undefined vs defined-empty distinction of
+/// `split_field_count`.
+enum ScoreCell {
+    Undefined,
+    Inline { len: u8, buf: [u8; 22] },
+    Heap(Box<str>),
+}
+
+impl ScoreCell {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        if bytes.len() <= 22 && bytes.is_ascii() {
+            let mut buf = [0u8; 22];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(match std::str::from_utf8(bytes) {
+                Ok(s) => s.into(),
+                Err(_) => String::from_utf8_lossy(bytes).into_owned().into_boxed_str(),
+            })
+        }
+    }
+
+    #[inline]
+    fn as_value(&self) -> (&str, bool) {
+        match self {
+            Self::Undefined => ("", false),
+            Self::Inline { len, buf } => (
+                std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""),
+                true,
+            ),
+            Self::Heap(s) => (s, true),
+        }
+    }
+}
+
+enum CaddHitRow {
+    Snv {
+        pos: u64,
+        ref_alt: u8,
+        raw: ScoreCell,
+        phred: ScoreCell,
+    },
+    Full(TabixRecord),
+}
+
+impl CaddHitRow {
+    #[inline]
+    fn pos(&self) -> u64 {
+        match self {
+            Self::Snv { pos, .. } => *pos,
+            Self::Full(r) => r.start,
+        }
+    }
+}
+
+struct CaddOverflow {
+    /// Sorted, disjoint windows whose combined row count across all sources
+    /// exceeded [`RECORD_CAP`].
+    windows: Vec<(u64, u64)>,
+    batch: BatchQueryResult,
+}
+
+impl CaddOverflow {
+    #[inline]
+    fn covers(&self, q_start: u64, q_end: u64) -> bool {
+        let idx = self.windows.partition_point(|&(_, we)| we < q_start);
+        self.windows.get(idx).is_some_and(|&(ws, _)| ws <= q_end)
+    }
+}
+
+enum CaddChrData {
+    Compact {
+        keys: Vec<u64>,
+        rows: Vec<CaddHitRow>,
+        overflow: Option<CaddOverflow>,
+    },
+    Full(BatchQueryResult),
+}
+
+enum CaddSourceData {
+    Fast(FxHashMap<String, CaddChrData>),
+    Batch(BatchQueryResult),
+}
+
+enum CaddLookup<'a> {
+    Compact {
+        keys: &'a [u64],
+        rows: &'a [CaddHitRow],
+    },
+    Batch(&'a BatchQueryResult),
+    Empty,
+}
+
+impl CaddSourceData {
+    #[inline]
+    fn lookup(&self, contig: &str, q_start: u64, q_end: u64) -> CaddLookup<'_> {
+        match self {
+            Self::Batch(batch) => CaddLookup::Batch(batch),
+            Self::Fast(m) => match m.get(contig) {
+                Some(CaddChrData::Full(batch)) => CaddLookup::Batch(batch),
+                Some(CaddChrData::Compact {
+                    overflow: Some(ov), ..
+                }) if ov.covers(q_start, q_end) => CaddLookup::Batch(&ov.batch),
+                Some(CaddChrData::Compact { keys, rows, .. }) => CaddLookup::Compact { keys, rows },
+                None => CaddLookup::Empty,
+            },
+        }
+    }
+}
+
+struct CaddPrefetch {
+    sources: Vec<CaddSourceData>,
+}
+
+fn parse_cadd_row(
+    table: &TabixAnnotator,
+    source: &CaddSource,
+    snv_mask_by_pos: &FxHashMap<u64, u16>,
+    line: &[u8],
+    line_start: u64,
+    file_chr: &bstr::BString,
+) -> Option<CaddHitRow> {
+    let trimmed = table.trim_raw_line(line);
+    let pos_col = source.position_col;
+    let ref_col = source.ref_col?;
+    let alt_col = source.alt_col?;
+    let raw_col = source.raw_col;
+    let phred_col = source.phred_col;
+    let core_max = pos_col.max(ref_col).max(alt_col);
+
+    let mut pos_cell: Option<&[u8]> = None;
+    let mut ref_cell: Option<&[u8]> = None;
+    let mut alt_cell: Option<&[u8]> = None;
+    let mut raw_cell: Option<&[u8]> = None;
+    let mut phred_cell: Option<&[u8]> = None;
+    let mut last_non_empty: Option<usize> = None;
+
+    let mut idx = 0usize;
+    let mut col = 0usize;
+    let mut reached_end = false;
+    loop {
+        let end = trimmed[idx..]
+            .find_byte(b'\t')
+            .map_or(trimmed.len(), |i| idx + i);
+        let cell = without_carriage_returns(&trimmed[idx..end]);
+        if !cell.is_empty() {
+            last_non_empty = Some(col);
+        }
+        if col == 0 && cell != file_chr.as_slice() {
+            return None;
+        }
+        if col == pos_col {
+            pos_cell = Some(cell);
+        }
+        if col == ref_col {
+            ref_cell = Some(cell);
+        }
+        if col == alt_col {
+            alt_cell = Some(cell);
+        }
+        if raw_col == Some(col) {
+            raw_cell = Some(cell);
+        }
+        if phred_col == Some(col) {
+            phred_cell = Some(cell);
+        }
+        if end == trimmed.len() {
+            reached_end = true;
+            break;
+        }
+        idx = end + 1;
+        col += 1;
+        if col > core_max {
+            break;
+        }
+    }
+
+    let canonical_snv = match (pos_cell, ref_cell, alt_cell) {
+        (Some(p), Some(r), Some(a))
+            if !p.is_empty()
+                && p[0] != b'0'
+                && p.iter().all(u8::is_ascii_digit)
+                && r.len() == 1
+                && a.len() == 1 =>
+        {
+            snv_code(r[0], a[0])
+        }
+        _ => None,
+    };
+
+    if let Some(code) = canonical_snv {
+        let mask = snv_mask_by_pos.get(&line_start).copied().unwrap_or(0);
+        if (mask & (1u16 << code)) == 0 {
+            return None;
+        }
+        if !reached_end {
+            loop {
+                let end = trimmed[idx..]
+                    .find_byte(b'\t')
+                    .map_or(trimmed.len(), |i| idx + i);
+                let cell = without_carriage_returns(&trimmed[idx..end]);
+                if !cell.is_empty() {
+                    last_non_empty = Some(col);
+                }
+                if raw_col == Some(col) {
+                    raw_cell = Some(cell);
+                }
+                if phred_col == Some(col) {
+                    phred_cell = Some(cell);
+                }
+                if end == trimmed.len() {
+                    break;
+                }
+                idx = end + 1;
+                col += 1;
+            }
+        }
+        let present = last_non_empty.map_or(0, |last| last + 1);
+        let to_score = |col_opt: Option<usize>, cell_opt: Option<&[u8]>| match (col_opt, cell_opt) {
+            (Some(c), Some(bytes)) if c < present => ScoreCell::from_bytes(bytes),
+            _ => ScoreCell::Undefined,
+        };
+        return Some(CaddHitRow::Snv {
+            pos: line_start,
+            ref_alt: code,
+            raw: to_score(raw_col, raw_cell),
+            phred: to_score(phred_col, phred_cell),
+        });
+    }
+
+    table
+        .record_on_raw_with_start(line, line_start, file_chr)
+        .map(CaddHitRow::Full)
+}
+
+#[inline]
+fn forms_match_snv(forms: &TrimmedForms<'_>, pos: u64, ref_alt: u8, case: CaseRule) -> bool {
+    if !matches!(case, CaseRule::EitherCase) {
+        return false;
+    }
+    let ri = ref_alt >> 2;
+    let ai = ref_alt & 3;
+    forms.forms().any(|(r, a, p)| {
+        p == KeyPosition::Number(pos)
+            && r.len() == 1
+            && a.len() == 1
+            && acgt_idx(r[0]) == Some(ri)
+            && acgt_idx(a[0]) == Some(ai)
+    })
 }
 
 /// The query configuration the header of a score file names, for a file that
@@ -379,7 +666,7 @@ impl CaddPlugin {
         };
         // The last score cell keeps its trailing whitespace, which Ensembl VEP's
         // `split /\t/` leaves in the value it prints (CADD.pm:261, 274).
-        let mut store = open_best_store_with(
+        let mut store = open_backend(
             std::path::Path::new(path),
             config,
             requested,
@@ -388,8 +675,13 @@ impl CaddPlugin {
 
         // The index names no allele column, so the frame check is told the
         // header's `Ref`.
-        if let Some(frame) = store.mitochondrial_frame_mut() {
-            frame.set_allele_column(ref_col);
+        match &mut store {
+            Backend::Table(table) => table.frame_mut().set_allele_column(ref_col),
+            Backend::Store(binary) => {
+                if let Some(frame) = binary.mitochondrial_frame_mut() {
+                    frame.set_allele_column(ref_col);
+                }
+            }
         }
 
         debug!(
@@ -455,6 +747,72 @@ impl CaddPlugin {
             position: variant.start,
             case: CaseRule::EitherCase,
         })
+    }
+
+    fn write_record_scores(
+        &self,
+        variant: &mut InputVariant,
+        source: &CaddSource,
+        record: &TabixRecord,
+    ) {
+        let present = split_field_count(&record.columns);
+        for (field, col) in [(PHRED_FIELD, source.phred_col), (RAW_FIELD, source.raw_col)] {
+            let Some(col) = col else {
+                continue;
+            };
+            let cell = record.columns.get(col).filter(|_| col < present);
+            variant.set_plugin_value(
+                field.to_string(),
+                cell.cloned().unwrap_or_default(),
+                cell.is_some(),
+                self.feature_types(),
+            );
+        }
+    }
+
+    fn annotate_chunk_batches(
+        &self,
+        variants: &mut [InputVariant],
+        batch_results: &[BatchQueryResult],
+    ) -> Result<(), PluginError> {
+        if batch_results.iter().all(BatchQueryResult::is_empty) {
+            return Ok(());
+        }
+        let mut records: Vec<Vec<&TabixRecord>> = vec![Vec::new(); batch_results.len()];
+        let mut first_error = None;
+        for variant in variants.iter_mut() {
+            let Some(side) = self.variant_side(variant) else {
+                continue;
+            };
+            let (start, end) = side.region(variant);
+            let contig = table_contig(variant, self.assembly);
+            let mut answered = 0usize;
+            for (slot, batch) in records.iter_mut().zip(batch_results.iter()) {
+                slot.clear();
+                slot.extend(batch.lookup_iter(contig, start, end));
+                answered += slot.len();
+            }
+            if answered == 0 {
+                continue;
+            }
+            if answered > RECORD_CAP && !self.force_annotate {
+                warn!(
+                    input_record = variant.input_record,
+                    "{}",
+                    record_cap_warning(&variant.original_chr, side.position, variant.end, answered)
+                );
+                continue;
+            }
+            let forms = side.alleles().trimmed_forms(side.case);
+            match first_match(&self.sources, &records, &forms, side.case) {
+                Ok(Some((source, record))) => self.write_record_scores(variant, source, record),
+                Ok(None) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -557,6 +915,30 @@ fn row_side<'r>(
 /// (Sequence.pm:968), `run` dies with it and the variant takes no field. A row
 /// after the match is never read, and a row without a position is passed over
 /// (Sequence.pm:1173).
+fn try_match_record<'a>(
+    record: &'a TabixRecord,
+    source: &'a CaddSource,
+    forms: &TrimmedForms<'_>,
+    case: CaseRule,
+    matched: &mut Option<(&'a CaddSource, &'a TabixRecord)>,
+    first_error: &mut Option<PluginError>,
+) -> bool {
+    match row_side(record, source, case) {
+        Ok(Some(r)) => {
+            if forms.matches(&r.alleles().trimmed_forms(case), case) {
+                *matched = Some((source, record));
+                return true;
+            }
+            false
+        }
+        Ok(None) => false,
+        Err(error) => {
+            first_error.get_or_insert(error);
+            true
+        }
+    }
+}
+
 fn first_match<'a>(
     sources: &'a [CaddSource],
     records: &[Vec<&'a TabixRecord>],
@@ -640,7 +1022,10 @@ impl BuiltinPlugin for CaddPlugin {
 
     fn set_reference_fasta(&mut self, fasta: Option<std::sync::Arc<vep_fasta::IndexedFasta>>) {
         for source in &mut self.sources {
-            source.store.set_reference_fasta(fasta.clone());
+            match &mut source.store {
+                Backend::Table(table) => table.set_reference_fasta(fasta.clone()),
+                Backend::Store(store) => store.set_reference_fasta(fasta.clone()),
+            }
         }
     }
 
@@ -700,22 +1085,181 @@ impl BuiltinPlugin for CaddPlugin {
             return Ok(None);
         }
 
-        let regions: Vec<(&str, u64, u64)> = variants
-            .iter()
-            .filter_map(|variant| {
-                let (start, end) = self.variant_side(variant)?.region(variant);
-                Some((table_contig(variant, self.assembly), start, end))
-            })
-            .collect();
+        let any_fast = self.sources.iter().any(|s| s.fast_table().is_some());
+        if !any_fast {
+            let regions: Vec<(&str, u64, u64)> = variants
+                .iter()
+                .filter_map(|variant| {
+                    let (start, end) = self.variant_side(variant)?.region(variant);
+                    Some((table_contig(variant, self.assembly), start, end))
+                })
+                .collect();
 
-        // The files are read side by side; the first failure in file order is
-        // the batch's.
-        let batch_results =
-            map_in_order(&self.sources, |source| source.store.query_batch(&regions))
+            // The files are read side by side; the first failure in file order is
+            // the batch's.
+            let batch_results = map_in_order(&self.sources, |source| source.query_batch(&regions))
                 .into_iter()
                 .collect::<Result<Vec<BatchQueryResult>, PluginError>>()?;
 
-        Ok(Some(PrefetchData::new(batch_results)))
+            return Ok(Some(PrefetchData::new(batch_results)));
+        }
+
+        type ChrQuery = (Vec<(u64, u64)>, FxHashMap<u64, u16>);
+        let mut all_regions: Vec<(&str, u64, u64)> = Vec::new();
+        let mut by_chr: HashMap<&str, ChrQuery> = HashMap::new();
+        for variant in variants {
+            let Some(side) = self.variant_side(variant) else {
+                continue;
+            };
+            let (raw_start, raw_end) = side.region(variant);
+            let contig = table_contig(variant, self.assembly);
+            all_regions.push((contig, raw_start, raw_end));
+            let (s, e) = normalize_range_bounds(raw_start, raw_end);
+            let entry = by_chr.entry(contig).or_default();
+            entry.0.push((s, e));
+            if matches!(side.case, CaseRule::EitherCase) {
+                let forms = side.alleles().trimmed_forms(side.case);
+                for (r, a, p) in forms.forms() {
+                    if let KeyPosition::Number(pos) = p {
+                        if r.len() == 1 && a.len() == 1 {
+                            if let Some(code) = snv_code(r[0], a[0]) {
+                                *entry.1.entry(pos).or_insert(0) |= 1u16 << code;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if all_regions.is_empty() {
+            return Ok(Some(PrefetchData::new(CaddPrefetch {
+                sources: Vec::new(),
+            })));
+        }
+
+        type ChrPlan<'a> = (&'a str, Vec<(u64, u64)>, FxHashMap<u64, u16>);
+        let chr_plans: Vec<ChrPlan<'_>> = by_chr
+            .into_iter()
+            .map(|(chr, (mut intervals, mask))| {
+                intervals.sort_unstable_by_key(|&(s, _)| s);
+                let windows = merge_intervals(&intervals, 1);
+                (chr, windows, mask)
+            })
+            .collect();
+
+        type SourceOut = (CaddSourceData, FxHashMap<String, Vec<u32>>);
+        let queried: Vec<SourceOut> =
+            map_in_order(&self.sources, |source| -> Result<SourceOut, PluginError> {
+                let Some(table) = source.fast_table() else {
+                    let batch = source.query_batch(&all_regions)?;
+                    return Ok((CaddSourceData::Batch(batch), FxHashMap::default()));
+                };
+                let mut chr_map: FxHashMap<String, CaddChrData> = FxHashMap::default();
+                let mut counts_map: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+                for (chr, windows, mask) in &chr_plans {
+                    let mapped = table.query_windows_map_counted(
+                        chr,
+                        windows,
+                        &|line, line_start, file_chr| {
+                            parse_cadd_row(table, source, mask, line, line_start, file_chr)
+                        },
+                    )?;
+                    match mapped {
+                        Some((mut rows, counts)) => {
+                            if rows.windows(2).any(|w| w[0].pos() > w[1].pos()) {
+                                rows.sort_by_key(CaddHitRow::pos);
+                            }
+                            let keys: Vec<u64> = rows.iter().map(CaddHitRow::pos).collect();
+                            chr_map.insert(
+                                (*chr).to_string(),
+                                CaddChrData::Compact {
+                                    keys,
+                                    rows,
+                                    overflow: None,
+                                },
+                            );
+                            counts_map.insert((*chr).to_string(), counts);
+                        }
+                        None => {
+                            let chr_regions: Vec<(&str, u64, u64)> =
+                                windows.iter().map(|&(s, e)| (*chr, s, e)).collect();
+                            let batch = table.query_batch(&chr_regions)?;
+                            chr_map.insert((*chr).to_string(), CaddChrData::Full(batch));
+                        }
+                    }
+                }
+                Ok((CaddSourceData::Fast(chr_map), counts_map))
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, PluginError>>()?;
+
+        let (mut source_data, source_counts): (Vec<_>, Vec<_>) = queried.into_iter().unzip();
+
+        // If `!force_annotate` and any merged window's total row count across all
+        // sources exceeds `RECORD_CAP`, query `query_batch` for only those
+        // exceeded windows and attach them as per-window overflow so exact
+        // per-variant counts and `record_cap_warning` stay byte-identical while
+        // non-exceeded windows on the same chromosome stay compact.
+        if !self.force_annotate {
+            for (chr, windows, _) in &chr_plans {
+                let any_compact = source_data.iter().any(|sd| {
+                    matches!(
+                        sd,
+                        CaddSourceData::Fast(m) if matches!(m.get(*chr), Some(CaddChrData::Compact { .. }))
+                    )
+                });
+                if !any_compact {
+                    continue;
+                }
+                let mut exceeded_windows: Vec<(u64, u64)> = Vec::new();
+                for (wi, &(ws, we)) in windows.iter().enumerate() {
+                    let mut total = 0usize;
+                    for (sd, counts_map) in source_data.iter().zip(&source_counts) {
+                        match sd {
+                            CaddSourceData::Fast(m) => match m.get(*chr) {
+                                Some(CaddChrData::Compact { .. }) => {
+                                    if let Some(c) = counts_map.get(*chr) {
+                                        total = total.saturating_add(c[wi] as usize);
+                                    }
+                                }
+                                Some(CaddChrData::Full(b)) => {
+                                    total =
+                                        total.saturating_add(b.lookup_iter(chr, ws, we).count());
+                                }
+                                None => {}
+                            },
+                            CaddSourceData::Batch(b) => {
+                                total = total.saturating_add(b.lookup_iter(chr, ws, we).count());
+                            }
+                        }
+                        if total > RECORD_CAP {
+                            exceeded_windows.push((ws, we));
+                            break;
+                        }
+                    }
+                }
+                if !exceeded_windows.is_empty() {
+                    let exceeded_regions: Vec<(&str, u64, u64)> = exceeded_windows
+                        .iter()
+                        .map(|&(s, e)| (*chr, s, e))
+                        .collect();
+                    for (source, sd) in self.sources.iter().zip(&mut source_data) {
+                        if let CaddSourceData::Fast(m) = sd {
+                            if let Some(CaddChrData::Compact { overflow, .. }) = m.get_mut(*chr) {
+                                let batch = source.query_batch(&exceeded_regions)?;
+                                *overflow = Some(CaddOverflow {
+                                    windows: exceeded_windows.clone(),
+                                    batch,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Some(PrefetchData::new(CaddPrefetch {
+            sources: source_data,
+        })))
     }
 
     fn supports_chunk_execution(&self) -> bool {
@@ -728,58 +1272,139 @@ impl BuiltinPlugin for CaddPlugin {
         _offset: usize,
         data: &PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch_results: &Vec<BatchQueryResult> = data.downcast_ref()?;
-        if batch_results.iter().all(BatchQueryResult::is_empty) {
+        if let Ok(batch_results) = data.downcast_ref::<Vec<BatchQueryResult>>() {
+            return self.annotate_chunk_batches(variants, batch_results);
+        }
+        let prefetch: &CaddPrefetch = data.downcast_ref()?;
+        if prefetch.sources.is_empty() {
             return Ok(());
         }
-        let mut records: Vec<Vec<&TabixRecord>> = vec![Vec::new(); batch_results.len()];
         let mut first_error = None;
         for variant in variants.iter_mut() {
             let Some(side) = self.variant_side(variant) else {
                 continue;
             };
             let (start, end) = side.region(variant);
+            let (q_start, q_end) = normalize_range_bounds(start, end);
             let contig = table_contig(variant, self.assembly);
-            let mut answered = 0usize;
-            for (slot, batch) in records.iter_mut().zip(batch_results.iter()) {
-                slot.clear();
-                slot.extend(batch.lookup_iter(contig, start, end));
-                answered += slot.len();
-            }
-            if answered == 0 {
-                continue;
-            }
-            if answered > RECORD_CAP && !self.force_annotate {
-                warn!(
-                    input_record = variant.input_record,
-                    "{}",
-                    record_cap_warning(&variant.original_chr, side.position, variant.end, answered)
-                );
-                continue;
-            }
-            let forms = side.alleles().trimmed_forms(side.case);
-            match first_match(&self.sources, &records, &forms, side.case) {
-                Ok(Some((source, record))) => {
-                    let present = split_field_count(&record.columns);
-                    for (field, col) in
-                        [(PHRED_FIELD, source.phred_col), (RAW_FIELD, source.raw_col)]
-                    {
-                        let Some(col) = col else {
-                            continue;
-                        };
-                        let cell = record.columns.get(col).filter(|_| col < present);
-                        variant.set_plugin_value(
-                            field.to_string(),
-                            cell.cloned().unwrap_or_default(),
-                            cell.is_some(),
-                            self.feature_types(),
+
+            if !self.force_annotate {
+                let any_compact = prefetch.sources.iter().any(|sd| {
+                    matches!(
+                        sd.lookup(contig, q_start, q_end),
+                        CaddLookup::Compact { .. }
+                    )
+                });
+                if !any_compact {
+                    let mut answered = 0usize;
+                    for sd in &prefetch.sources {
+                        if let CaddLookup::Batch(b) = sd.lookup(contig, q_start, q_end) {
+                            answered += b.lookup_iter(contig, start, end).count();
+                        }
+                    }
+                    if answered == 0 {
+                        continue;
+                    }
+                    if answered > RECORD_CAP {
+                        warn!(
+                            input_record = variant.input_record,
+                            "{}",
+                            record_cap_warning(
+                                &variant.original_chr,
+                                side.position,
+                                variant.end,
+                                answered,
+                            )
                         );
+                        continue;
                     }
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    first_error.get_or_insert(error);
+            }
+
+            let mut forms: Option<TrimmedForms<'_>> = None;
+            let mut matched_record: Option<(&CaddSource, &TabixRecord)> = None;
+            let mut matched_snv: Option<(&CaddSource, &ScoreCell, &ScoreCell)> = None;
+            'sources: for (source, sd) in self.sources.iter().zip(&prefetch.sources) {
+                match sd.lookup(contig, q_start, q_end) {
+                    CaddLookup::Compact { keys, rows } => {
+                        let lo = keys.partition_point(|&k| k < q_start);
+                        let hi = lo
+                            + crate::binary_store::gallop_partition_point(&keys[lo..], |&k| {
+                                k <= q_end
+                            });
+                        if lo == hi {
+                            continue;
+                        }
+                        let forms_ref =
+                            forms.get_or_insert_with(|| side.alleles().trimmed_forms(side.case));
+                        for row in &rows[lo..hi] {
+                            match row {
+                                CaddHitRow::Snv {
+                                    pos,
+                                    ref_alt,
+                                    raw,
+                                    phred,
+                                } => {
+                                    if forms_match_snv(forms_ref, *pos, *ref_alt, side.case) {
+                                        matched_snv = Some((source, phred, raw));
+                                        break 'sources;
+                                    }
+                                }
+                                CaddHitRow::Full(record) => {
+                                    if try_match_record(
+                                        record,
+                                        source,
+                                        forms_ref,
+                                        side.case,
+                                        &mut matched_record,
+                                        &mut first_error,
+                                    ) {
+                                        break 'sources;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    CaddLookup::Batch(batch) => {
+                        for record in batch.lookup_iter(contig, start, end) {
+                            let forms_ref = forms
+                                .get_or_insert_with(|| side.alleles().trimmed_forms(side.case));
+                            if try_match_record(
+                                record,
+                                source,
+                                forms_ref,
+                                side.case,
+                                &mut matched_record,
+                                &mut first_error,
+                            ) {
+                                break 'sources;
+                            }
+                        }
+                    }
+                    CaddLookup::Empty => {}
                 }
+            }
+            if let Some((source, phred, raw)) = matched_snv {
+                if source.phred_col.is_some() {
+                    let (val, defined) = phred.as_value();
+                    variant.set_plugin_value(
+                        PHRED_FIELD.to_string(),
+                        val.to_string(),
+                        defined,
+                        self.feature_types(),
+                    );
+                }
+                if source.raw_col.is_some() {
+                    let (val, defined) = raw.as_value();
+                    variant.set_plugin_value(
+                        RAW_FIELD.to_string(),
+                        val.to_string(),
+                        defined,
+                        self.feature_types(),
+                    );
+                }
+            } else if let Some((source, record)) = matched_record {
+                self.write_record_scores(variant, source, record);
             }
         }
         first_error.map_or(Ok(()), Err)
@@ -2605,5 +3230,261 @@ mod tests {
             let (store, outcome) = load(&sv, built_on);
             assert_eq!(outcome, Some(refusal(&sv, &store, flags, named)));
         }
+    }
+
+    #[test]
+    fn fast_path_matches_query_batch_on_snvs_indels_non_plain_pos_trailing_empty_and_undefined_alt()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = [
+            GRCH38_MARKER,
+            SNV_HEADER,
+            // Zero-padded POS (`0100`): non-plain, must not match SNV at 100.
+            "21\t0100\tA\tC\t0.11\t1.1",
+            // Plain SNV at 100, plus a trailing empty PHRED cell and a filled trailing space cell.
+            "21\t100\tA\tG\t0.22\t2.2 ",
+            "21\t100\tA\tT\t0.33\t",
+            // Indel at 100 (shared anchor base).
+            "21\t100\tAC\tA\t0.44\t4.4",
+            // Empty RawScore before filled PHRED (defined empty string vs undefined).
+            "21\t105\tC\tG\t\t5.5",
+            // Non-plain float POS (`2000.0`) with indel anchor base (moves to 2001) and SNV (does not match).
+            "21\t2000.0\tG\tA\t0.66\t6.6",
+            "21\t2000.0\tGA\tG\t0.77\t7.7",
+            // Long score (>22 bytes) exercises ScoreCell::Heap.
+            "21\t2010\tT\tC\t0.1234567890123456789012345\t25.1234567890123456789012345",
+            // Undefined Alt row at 3000 before a valid SNV at 3000.
+            "21\t3000\tA\t",
+            "21\t3000\tA\tC\t0.88\t8.8",
+        ];
+        let path = write_tabix_fixture(
+            dir.path(),
+            "synthetic_cadd_fast_parity.tsv.gz",
+            &lines,
+            IndexSpec::standard(),
+        );
+        let mut plugin = CaddPlugin::new();
+        plugin.set_assembly(Some(Assembly::Grch38));
+        plugin.init(&[format!("snv={}", path.display())]).unwrap();
+
+        let make_variants = || {
+            vec![
+                InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"C".to_vec()),
+                InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec()),
+                InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"T".to_vec()),
+                InputVariant::new("21".into(), 101, 101, b"C".to_vec(), b"-".to_vec()),
+                InputVariant::new("21".into(), 105, 105, b"C".to_vec(), b"G".to_vec()),
+                InputVariant::new("21".into(), 2000, 2000, b"G".to_vec(), b"A".to_vec()),
+                InputVariant::new("21".into(), 2001, 2001, b"A".to_vec(), b"-".to_vec()),
+                InputVariant::new("21".into(), 2010, 2010, b"T".to_vec(), b"C".to_vec()),
+            ]
+        };
+
+        // Compare fast path (`run_batch`) against full `query_batch` path.
+        let mut fast_variants = make_variants();
+        plugin.run_batch(&mut fast_variants).unwrap();
+
+        let mut slow_variants = make_variants();
+        let regions: Vec<(&str, u64, u64)> = slow_variants
+            .iter()
+            .filter_map(|v| {
+                let (s, e) = plugin.variant_side(v)?.region(v);
+                Some((table_contig(v, plugin.assembly), s, e))
+            })
+            .collect();
+        let batches = vec![plugin.sources[0].query_batch(&regions).unwrap()];
+        plugin
+            .annotate(&mut slow_variants, PrefetchData::new(batches))
+            .unwrap();
+
+        for (i, (f, s)) in fast_variants.iter().zip(&slow_variants).enumerate() {
+            assert_eq!(f.plugin_data, s.plugin_data, "variant {i} plugin_data");
+            assert_eq!(
+                f.plugin_empty_strings, s.plugin_empty_strings,
+                "variant {i} empty_strings"
+            );
+        }
+        assert_eq!(scores(&fast_variants[0]), (None, None));
+        assert_eq!(scores(&fast_variants[1]), (Some("2.2 "), Some("0.22")));
+        assert_eq!(scores(&fast_variants[2]), (Some(""), Some("0.33")));
+        assert!(fast_variants[2].plugin_empty_strings.is_empty());
+        assert_eq!(scores(&fast_variants[3]), (Some("4.4"), Some("0.44")));
+        assert_eq!(scores(&fast_variants[4]), (Some("5.5"), Some("")));
+        assert_eq!(fast_variants[4].plugin_empty_strings, [RAW_FIELD]);
+        assert_eq!(scores(&fast_variants[5]), (None, None));
+        assert_eq!(scores(&fast_variants[6]), (Some("7.7"), Some("0.77")));
+        assert_eq!(
+            scores(&fast_variants[7]),
+            (
+                Some("25.1234567890123456789012345"),
+                Some("0.1234567890123456789012345")
+            )
+        );
+
+        // Undefined Alt error at pos 3000 must match identically on both paths.
+        let mut bad_fast = vec![InputVariant::new(
+            "21".into(),
+            3000,
+            3000,
+            b"A".to_vec(),
+            b"C".to_vec(),
+        )];
+        let err_fast = plugin.run_batch(&mut bad_fast).unwrap_err().to_string();
+        let mut bad_slow = vec![InputVariant::new(
+            "21".into(),
+            3000,
+            3000,
+            b"A".to_vec(),
+            b"C".to_vec(),
+        )];
+        let bad_batches = vec![plugin.sources[0]
+            .query_batch(&[("21", 2998, 3000)])
+            .unwrap()];
+        let err_slow = plugin
+            .annotate(&mut bad_slow, PrefetchData::new(bad_batches))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err_fast, err_slow);
+    }
+
+    #[test]
+    fn fast_prefetch_per_window_record_cap_overflow_keeps_non_exceeded_windows_compact() {
+        use noodles::bgzf;
+        use noodles::csi::binning_index::index::header;
+        use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
+        use noodles::csi::binning_index::index::reference_sequence::index::LinearIndex;
+        use noodles::csi::binning_index::index::reference_sequence::Bin;
+        use noodles::csi::binning_index::index::ReferenceSequence;
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("cadd_per_window_cap.tsv.gz");
+        let (vp_start, vp_end) = {
+            let mut writer = bgzf::io::Writer::new(std::fs::File::create(&data_path).unwrap());
+            writeln!(writer, "{GRCH38_MARKER}").unwrap();
+            writeln!(writer, "{SNV_HEADER}").unwrap();
+            writer.flush().unwrap();
+            let vp_start = writer.virtual_position();
+            writeln!(writer, "21\t100\tA\tG\t0.11\t5.5").unwrap();
+            writeln!(writer, "21\t1000000\tA\tC\t0.99\t20.0").unwrap();
+            let filler = "21\t1000005\tA\tT\t0.10\t1.0\n".repeat(1000);
+            for _ in 0..(RECORD_CAP / 1000) {
+                writer.write_all(filler.as_bytes()).unwrap();
+            }
+            writer.flush().unwrap();
+            let vp_end = writer.virtual_position();
+            writer.try_finish().unwrap();
+            (vp_start, vp_end)
+        };
+        let bins = [(0usize, Bin::new(vec![Chunk::new(vp_start, vp_end)]))]
+            .into_iter()
+            .collect();
+        let reference = ReferenceSequence::new(bins, LinearIndex::default(), None);
+        let hdr = header::Builder::default()
+            .set_reference_sequence_name_index(0)
+            .set_start_position_index(1)
+            .set_end_position_index(Some(1))
+            .set_reference_sequence_names(["21".as_bytes().into()].into_iter().collect())
+            .build();
+        let index = noodles::tabix::Index::builder()
+            .set_header(hdr)
+            .set_reference_sequences(vec![reference])
+            .build();
+        noodles::tabix::fs::write(format!("{}.tbi", data_path.display()), &index).unwrap();
+
+        let make_variants = || {
+            let v_normal = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+            let mut v_exceeded = InputVariant::new(
+                "21".into(),
+                1_000_000,
+                1_000_010,
+                vec![b'A'; 11],
+                b"-".to_vec(),
+            );
+            v_exceeded.input_record = 42;
+            let v_shared = InputVariant::new(
+                "21".into(),
+                1_000_000,
+                1_000_000,
+                b"A".to_vec(),
+                b"C".to_vec(),
+            );
+            vec![v_normal, v_exceeded, v_shared]
+        };
+
+        let mut plugin = CaddPlugin::new();
+        plugin
+            .init(&[format!("snv={}", data_path.display())])
+            .unwrap();
+        let mut variants = make_variants();
+        let prefetch_data = plugin.prefetch(&variants).unwrap().unwrap();
+        {
+            let prefetch: &CaddPrefetch = prefetch_data.downcast_ref().unwrap();
+            let CaddSourceData::Fast(m) = &prefetch.sources[0] else {
+                panic!("expected CaddSourceData::Fast");
+            };
+            let Some(CaddChrData::Compact {
+                overflow: Some(ov), ..
+            }) = m.get("21")
+            else {
+                panic!("expected chromosome 21 to remain Compact with per-window overflow");
+            };
+            assert_eq!(ov.windows, vec![(999_998, 1_000_010)]);
+            assert!(!ov.covers(98, 100));
+            assert!(ov.covers(999_998, 1_000_010));
+            assert!(ov.covers(999_998, 1_000_000));
+        }
+
+        let warnings = std::sync::Arc::new(crate::test_fixtures::Warnings::default());
+        tracing::subscriber::with_default(std::sync::Arc::clone(&warnings), || {
+            plugin.annotate(&mut variants, prefetch_data).unwrap();
+        });
+        // Normal SNV stayed on compact path and got its scores.
+        assert_eq!(scores(&variants[0]), (Some("5.5"), Some("0.11")));
+        // Exceeded deletion emitted the exact RECORD_CAP warning and was not annotated.
+        assert_eq!(scores(&variants[1]), (None, None));
+        assert_eq!(
+            *warnings.0.lock().unwrap(),
+            [record_cap_warning(
+                "21",
+                1_000_000,
+                1_000_010,
+                RECORD_CAP + 1
+            )]
+        );
+        assert_eq!(*warnings.1.lock().unwrap(), [42]);
+        // Small SNV merged into the exceeded window has only 1 row in its own
+        // region (`<= RECORD_CAP`), so it still gets annotated without warning.
+        assert_eq!(scores(&variants[2]), (Some("20.0"), Some("0.99")));
+
+        // `force_annotate=1` skips overflow entirely and emits no warnings.
+        let mut forced = CaddPlugin::new();
+        forced
+            .init(&[
+                format!("snv={}", data_path.display()),
+                "force_annotate=1".to_string(),
+            ])
+            .unwrap();
+        let mut forced_variants = make_variants();
+        let forced_prefetch = forced.prefetch(&forced_variants).unwrap().unwrap();
+        {
+            let prefetch: &CaddPrefetch = forced_prefetch.downcast_ref().unwrap();
+            let CaddSourceData::Fast(m) = &prefetch.sources[0] else {
+                panic!("expected CaddSourceData::Fast");
+            };
+            assert!(matches!(
+                m.get("21"),
+                Some(CaddChrData::Compact { overflow: None, .. })
+            ));
+        }
+        let forced_warnings = std::sync::Arc::new(crate::test_fixtures::Warnings::default());
+        tracing::subscriber::with_default(std::sync::Arc::clone(&forced_warnings), || {
+            forced
+                .annotate(&mut forced_variants, forced_prefetch)
+                .unwrap();
+        });
+        assert!(forced_warnings.0.lock().unwrap().is_empty());
+        assert_eq!(scores(&forced_variants[0]), (Some("5.5"), Some("0.11")));
+        assert_eq!(scores(&forced_variants[2]), (Some("20.0"), Some("0.99")));
     }
 }
