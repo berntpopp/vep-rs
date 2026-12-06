@@ -1332,6 +1332,90 @@ impl TabixAnnotator {
         }
     }
 
+    /// Collect raw BGZF-inflated lines whose start lies in any of `windows`
+    /// (sorted, disjoint) on `chr` into a chunked byte arena without
+    /// materializing `TabixRecord` or per-row heap allocations.
+    ///
+    /// Returns `Ok(Some((file_chr, chunks, entries)))` where each entry is
+    /// `(start, chunk_idx, offset, len)` indexing into `chunks[chunk_idx]`, or
+    /// `Ok(None)` when the reader needs the line-by-line fallback (byte column
+    /// decoders, `rows_as_tabix_indexes_them`, non-start-only index, or
+    /// damaged/unclosed blocks).
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn query_windows_raw_lines(
+        &self,
+        chr: &str,
+        windows: &[(u64, u64)],
+    ) -> Result<Option<(Box<[u8]>, Vec<Vec<u8>>, Vec<(u64, u32, u32, u32)>)>, PluginError> {
+        if !self.byte_columns.is_empty() || self.rows_as_tabix_indexes_them {
+            return Ok(None);
+        }
+        if windows.is_empty() {
+            return Ok(Some((Box::default(), Vec::new(), Vec::new())));
+        }
+        #[derive(Default)]
+        struct RawChunk {
+            bytes: Vec<u8>,
+            entries: Vec<(u64, u32, u32)>,
+            overflow: bool,
+        }
+        let Some((file_chr, raw_chunks)) = self.query_windows_in_slices_with(
+            chr,
+            windows,
+            SLICE_BYTES,
+            None,
+            &RawChunk::default,
+            &|chunk, line, start, target_chr| {
+                if chunk.overflow
+                    || self.line_chr_bytes_with_start(line) != Some(target_chr.as_ref())
+                {
+                    return;
+                }
+                let (Ok(offset), Ok(len)) =
+                    (u32::try_from(chunk.bytes.len()), u32::try_from(line.len()))
+                else {
+                    chunk.overflow = true;
+                    return;
+                };
+                if offset.checked_add(len).is_none() {
+                    chunk.overflow = true;
+                    return;
+                }
+                chunk.bytes.extend_from_slice(line);
+                chunk.entries.push((start, offset, len));
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut chunks = Vec::new();
+        let mut entries = Vec::new();
+        for chunk in raw_chunks {
+            if chunk.overflow {
+                return Ok(None);
+            }
+            if chunk.entries.is_empty() {
+                continue;
+            }
+            let Ok(chunk_idx) = u32::try_from(chunks.len()) else {
+                return Ok(None);
+            };
+            chunks.push(chunk.bytes);
+            entries.extend(
+                chunk
+                    .entries
+                    .into_iter()
+                    .map(|(start, offset, len)| (start, chunk_idx, offset, len)),
+            );
+        }
+        Ok(Some((
+            file_chr.as_slice().to_vec().into_boxed_slice(),
+            chunks,
+            entries,
+        )))
+    }
+
     /// Map rows whose start lies in any of `windows` (sorted, disjoint) on `chr`
     /// directly from raw BGZF-inflated bytes without materializing `TabixRecord`.
     ///
@@ -1999,6 +2083,39 @@ impl TabixAnnotator {
         window_counts: Option<&[AtomicU32]>,
         parse_row: &(impl Fn(&[u8], u64, &bstr::BString) -> Option<T> + Sync),
     ) -> Result<Option<Vec<T>>, PluginError> {
+        let Some((_, per_run)) = self.query_windows_in_slices_with(
+            chr,
+            windows,
+            slice_bytes,
+            window_counts,
+            &Vec::new,
+            &|found, line, start, file_chr| {
+                if let Some(record) = parse_row(line, start, file_chr) {
+                    found.push(record);
+                }
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        let total: usize = per_run.iter().map(Vec::len).sum();
+        let mut records = Vec::with_capacity(total);
+        for found in per_run {
+            records.extend(found);
+        }
+        Ok(Some(records))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn query_windows_in_slices_with<S: Send>(
+        &self,
+        chr: &str,
+        windows: &[(u64, u64)],
+        slice_bytes: usize,
+        window_counts: Option<&[AtomicU32]>,
+        new_sink: &(impl Fn() -> S + Sync),
+        push: &(impl Fn(&mut S, &[u8], u64, &bstr::BString) + Sync),
+    ) -> Result<Option<(bstr::BString, Vec<S>)>, PluginError> {
         let start_is_span = self
             .config
             .end_col
@@ -2007,7 +2124,7 @@ impl TabixAnnotator {
             return Ok(None);
         }
         let Some((ref_seq_id, file_chr)) = self.resolve(chr)? else {
-            return Ok(Some(Vec::new()));
+            return Ok(Some((bstr::BString::default(), Vec::new())));
         };
         let mut chunks = Vec::new();
         let min_shift = u32::from(self.index.min_shift());
@@ -2055,30 +2172,31 @@ impl TabixAnnotator {
         };
         let parallel_inner = threads > 1 && sub_spans.len() < threads;
         let read = |&sub_span: &SubSpan| {
-            self.span_records_by_block_map(
+            self.span_records_by_block_with(
                 sub_span,
                 slice_bytes,
                 windows,
                 file_chr,
                 parallel_inner,
                 window_counts,
-                parse_row,
+                new_sink,
+                push,
             )
         };
-        let per_sub_span: Vec<Result<Option<Vec<T>>, PluginError>> =
+        let per_sub_span: Vec<Result<Option<Vec<S>>, PluginError>> =
             if sub_spans.len() >= 2 && threads > 1 {
                 sub_spans.par_iter().map(read).collect()
             } else {
                 sub_spans.iter().map(read).collect()
             };
-        let mut records = Vec::new();
+        let mut results = Vec::new();
         for result in per_sub_span {
             match result? {
-                Some(found) => records.extend(found),
+                Some(found) => results.extend(found),
                 None => return Ok(None),
             }
         }
-        Ok(Some(records))
+        Ok(Some((file_chr.clone(), results)))
     }
 
     /// The records of one merged span (or split sub-span) of
@@ -2095,7 +2213,7 @@ impl TabixAnnotator {
     /// line that ends in it alone and opens the next slice, which begins after
     /// that line when the block before it ends inside one.
     #[allow(clippy::too_many_arguments)]
-    fn span_records_by_block_map<T: Send>(
+    fn span_records_by_block_with<S: Send>(
         &self,
         sub_span: SubSpan,
         slice_bytes: usize,
@@ -2103,15 +2221,16 @@ impl TabixAnnotator {
         file_chr: &bstr::BString,
         parallel_inner: bool,
         window_counts: Option<&[AtomicU32]>,
-        parse_row: &(impl Fn(&[u8], u64, &bstr::BString) -> Option<T> + Sync),
-    ) -> Result<Option<Vec<T>>, PluginError> {
-        let mut records = Vec::new();
+        new_sink: &(impl Fn() -> S + Sync),
+        push: &(impl Fn(&mut S, &[u8], u64, &bstr::BString) + Sync),
+    ) -> Result<Option<Vec<S>>, PluginError> {
+        let mut results = Vec::new();
         let done = self.for_each_span_slice(
             sub_span,
             slice_bytes,
             false,
             |slice, last_is_tail, file_ended, is_final| {
-                let Some(found) = self.scan_slice_map(
+                let Some(found) = self.scan_slice_with(
                     slice,
                     sub_span,
                     last_is_tail,
@@ -2121,16 +2240,17 @@ impl TabixAnnotator {
                     file_chr,
                     parallel_inner,
                     window_counts,
-                    parse_row,
+                    new_sink,
+                    push,
                 )?
                 else {
                     return Ok(false);
                 };
-                records.extend(found);
+                results.extend(found);
                 Ok(true)
             },
         )?;
-        Ok(done.map(|()| records))
+        Ok(done.map(|()| results))
     }
 
     /// The records of one slice whose start lies in a window, or `None` when a
@@ -2141,7 +2261,7 @@ impl TabixAnnotator {
     /// by side. A slice that is not the span's last keeps its last block, read
     /// for the line that ends in it alone, as the first block of the next slice.
     #[allow(clippy::too_many_arguments)]
-    fn scan_slice_map<T: Send>(
+    fn scan_slice_with<S: Send>(
         &self,
         slice: &mut Slice,
         sub_span: SubSpan,
@@ -2152,8 +2272,9 @@ impl TabixAnnotator {
         file_chr: &bstr::BString,
         parallel_inner: bool,
         window_counts: Option<&[AtomicU32]>,
-        parse_row: &(impl Fn(&[u8], u64, &bstr::BString) -> Option<T> + Sync),
-    ) -> Result<Option<Vec<T>>, PluginError> {
+        new_sink: &(impl Fn() -> S + Sync),
+        push: &(impl Fn(&mut S, &[u8], u64, &bstr::BString) + Sync),
+    ) -> Result<Option<Vec<S>>, PluginError> {
         let Ok((inflated, read)) = self.inflate_blocks_near_windows(
             slice,
             last_is_tail,
@@ -2227,29 +2348,31 @@ impl TabixAnnotator {
             return Ok(None);
         }
         let last_held = self.last_held();
-        let per_run: Vec<Vec<T>> = if parallel_inner && runs.len() >= 8 {
+        let per_run: Vec<S> = if parallel_inner && runs.len() >= 8 {
             runs.par_iter()
                 .map(|run| {
-                    self.run_records_sorted_map(
+                    self.run_records_sorted_with(
                         run,
                         windows,
                         last_held,
                         file_chr,
                         window_counts,
-                        parse_row,
+                        new_sink,
+                        push,
                     )
                 })
                 .collect()
         } else {
             runs.iter()
                 .map(|run| {
-                    self.run_records_sorted_map(
+                    self.run_records_sorted_with(
                         run,
                         windows,
                         last_held,
                         file_chr,
                         window_counts,
-                        parse_row,
+                        new_sink,
+                        push,
                     )
                 })
                 .collect()
@@ -2261,22 +2384,24 @@ impl TabixAnnotator {
             slice.first_offset = 0;
             slice.keep_tail_only();
         }
-        Ok(Some(per_run.into_iter().flatten().collect()))
+        Ok(Some(per_run))
     }
 
     /// The records of one run whose start lies in a window. The lines of a run
     /// come sorted by start, so one cursor over the sorted windows, set by a
     /// binary search for the first line, places every line.
-    fn run_records_map<T>(
+    #[allow(clippy::too_many_arguments)]
+    fn run_records_with<S>(
         &self,
         run: &LineRun<'_>,
         windows: &[(u64, u64)],
         last_held: u64,
         file_chr: &bstr::BString,
         window_counts: Option<&[AtomicU32]>,
-        parse_row: &impl Fn(&[u8], u64, &bstr::BString) -> Option<T>,
-    ) -> Vec<T> {
-        let mut found = Vec::new();
+        new_sink: &impl Fn() -> S,
+        push: &impl Fn(&mut S, &[u8], u64, &bstr::BString),
+    ) -> S {
+        let mut found = new_sink();
         let mut window = None;
         let mut body = run.body;
         let mut straddle = run.straddle.as_deref();
@@ -2325,9 +2450,7 @@ impl TabixAnnotator {
                         }
                     }
                 }
-                if let Some(record) = parse_row(line, line_start, file_chr) {
-                    found.push(record);
-                }
+                push(&mut found, line, line_start, file_chr);
             }
         }
         if let (Some(counts), Some((wi, c))) = (window_counts, cur_win) {
@@ -2344,13 +2467,18 @@ impl TabixAnnotator {
         last_held: u64,
         file_chr: &bstr::BString,
     ) -> Vec<TabixRecord> {
-        self.run_records_map(
+        self.run_records_with(
             run,
             windows,
             last_held,
             file_chr,
             None,
-            &|line, start, chr| self.record_on_raw_with_start(line, start, chr),
+            &Vec::new,
+            &|found, line, start, chr| {
+                if let Some(record) = self.record_on_raw_with_start(line, start, chr) {
+                    found.push(record);
+                }
+            },
         )
     }
 
@@ -2362,13 +2490,18 @@ impl TabixAnnotator {
         last_held: u64,
         file_chr: &bstr::BString,
     ) -> Vec<TabixRecord> {
-        self.run_records_sorted_map(
+        self.run_records_sorted_with(
             run,
             windows,
             last_held,
             file_chr,
             None,
-            &|line, start, chr| self.record_on_raw_with_start(line, start, chr),
+            &Vec::new,
+            &|found, line, start, chr| {
+                if let Some(record) = self.record_on_raw_with_start(line, start, chr) {
+                    found.push(record);
+                }
+            },
         )
     }
 
@@ -2450,28 +2583,31 @@ impl TabixAnnotator {
         None
     }
 
-    /// Sorted fast path for [`Self::run_records_map`] called from `scan_slice_map` on
+    /// Sorted fast path for [`Self::run_records_with`] called from `scan_slice_with` on
     /// tabix-indexed start-column files: skips non-overlapping blocks in two
     /// line parses and gallops/bisects to each overlapping window, falling back
-    /// to [`Self::run_records_map`] if the block spans chromosomes or is non-monotonic.
-    fn run_records_sorted_map<T>(
+    /// to [`Self::run_records_with`] if the block spans chromosomes or is non-monotonic.
+    #[allow(clippy::too_many_arguments)]
+    fn run_records_sorted_with<S>(
         &self,
         run: &LineRun<'_>,
         windows: &[(u64, u64)],
         last_held: u64,
         file_chr: &bstr::BString,
         window_counts: Option<&[AtomicU32]>,
-        parse_row: &impl Fn(&[u8], u64, &bstr::BString) -> Option<T>,
-    ) -> Vec<T> {
+        new_sink: &impl Fn() -> S,
+        push: &impl Fn(&mut S, &[u8], u64, &bstr::BString),
+    ) -> S {
         let body = run.body;
         if body.len() <= 1024 || windows.is_empty() {
-            return self.run_records_map(
+            return self.run_records_with(
                 run,
                 windows,
                 last_held,
                 file_chr,
                 window_counts,
-                parse_row,
+                new_sink,
+                push,
             );
         }
         let target_chr: &[u8] = file_chr.as_ref();
@@ -2479,38 +2615,45 @@ impl TabixAnnotator {
             self.next_valid_line(body, 0, body.len(), last_held)
         else {
             // No valid line in `body`; check `straddle` alone.
-            return self.straddle_record_map(
+            let mut found = new_sink();
+            self.straddle_record_into(
                 run.straddle.as_deref(),
                 windows,
                 last_held,
                 file_chr,
                 window_counts,
-                parse_row,
+                &mut found,
+                push,
             );
+            return found;
         };
         let Some((last_chr, last_start)) = self.last_valid_line(body, last_held) else {
-            return self.straddle_record_map(
+            let mut found = new_sink();
+            self.straddle_record_into(
                 run.straddle.as_deref(),
                 windows,
                 last_held,
                 file_chr,
                 window_counts,
-                parse_row,
+                &mut found,
+                push,
             );
+            return found;
         };
         if first_chr != target_chr || last_chr != target_chr || first_start > last_start {
-            return self.run_records_map(
+            return self.run_records_with(
                 run,
                 windows,
                 last_held,
                 file_chr,
                 window_counts,
-                parse_row,
+                new_sink,
+                push,
             );
         }
-        let mut found = Vec::new();
+        let mut found = new_sink();
         // Buffer per-window counts locally and flush only if this fast path
-        // completes without falling back to `run_records_map`.
+        // completes without falling back to `run_records_with`.
         let mut local_counts: Vec<(usize, u32)> = Vec::new();
         let win_idx = windows.partition_point(|&(_, end)| end < first_start);
         if windows
@@ -2543,13 +2686,14 @@ impl TabixAnnotator {
                             break;
                         };
                         if p_chr != target_chr || p_start < lo_start || p_start > last_start {
-                            return self.run_records_map(
+                            return self.run_records_with(
                                 run,
                                 windows,
                                 last_held,
                                 file_chr,
                                 window_counts,
-                                parse_row,
+                                new_sink,
+                                push,
                             );
                         }
                         if p_start < w_start {
@@ -2577,13 +2721,14 @@ impl TabixAnnotator {
                             continue;
                         };
                         if p_chr != target_chr || p_start < lo_start || p_start > last_start {
-                            return self.run_records_map(
+                            return self.run_records_with(
                                 run,
                                 windows,
                                 last_held,
                                 file_chr,
                                 window_counts,
-                                parse_row,
+                                new_sink,
+                                push,
                             );
                         }
                         if p_start < w_start {
@@ -2624,9 +2769,7 @@ impl TabixAnnotator {
                     {
                         w_count = w_count.saturating_add(1);
                     }
-                    if let Some(record) = parse_row(line, line_start, file_chr) {
-                        found.push(record);
-                    }
+                    push(&mut found, line, line_start, file_chr);
                     pos_start = line_start;
                     pos = next;
                 }
@@ -2640,27 +2783,29 @@ impl TabixAnnotator {
                 counts[wi].fetch_add(c, Ordering::Relaxed);
             }
         }
-        found.extend(self.straddle_record_map(
+        self.straddle_record_into(
             run.straddle.as_deref(),
             windows,
             last_held,
             file_chr,
             window_counts,
-            parse_row,
-        ));
+            &mut found,
+            push,
+        );
         found
     }
 
-    fn straddle_record_map<T>(
+    #[allow(clippy::too_many_arguments)]
+    fn straddle_record_into<S>(
         &self,
         straddle: Option<&[u8]>,
         windows: &[(u64, u64)],
         last_held: u64,
         file_chr: &bstr::BString,
         window_counts: Option<&[AtomicU32]>,
-        parse_row: &impl Fn(&[u8], u64, &bstr::BString) -> Option<T>,
-    ) -> Vec<T> {
-        let mut found = Vec::new();
+        found: &mut S,
+        push: &impl Fn(&mut S, &[u8], u64, &bstr::BString),
+    ) {
         if let Some(line) = straddle {
             if !line.is_empty() && !line.starts_with(b"#") {
                 if let Some(line_start) = self.line_start_bytes(line).filter(|&s| s <= last_held) {
@@ -2671,14 +2816,11 @@ impl TabixAnnotator {
                                 counts[at].fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        if let Some(record) = parse_row(line, line_start, file_chr) {
-                            found.push(record);
-                        }
+                        push(found, line, line_start, file_chr);
                     }
                 }
             }
         }
-        found
     }
 
     /// Inflate a batch of block indices of `slice` directly into disjoint slices
@@ -11035,7 +11177,7 @@ mod tests {
         assert_eq!(rows, vec![110, 112, 114, 250, 252, 254, 302]);
 
         // 2. Out-of-order / wrong-chr mid-block probe after window 0 is already
-        //    counted: `run_records_sorted_map` must fall back to `run_records_map`
+        //    counted: `run_records_sorted_with` must fall back to `run_records_with`
         //    without double-counting window 0.
         let fallback_path = dir.path().join("counted_fallback.tsv.gz");
         let mut fb = Vec::new();
@@ -11068,10 +11210,42 @@ mod tests {
         assert_eq!(fb_counts, vec![3, 3]);
         assert_eq!(fb_rows, vec![10, 11, 12, 500, 501, 502]);
 
-        // 3. `rows_as_tabix_indexes_them` returns `Ok(None)` cleanly.
+        // 3. `query_windows_raw_lines` matches `query_windows_map` and handles
+        //    empty windows and missing chromosomes.
+        let (file_chr, chunks, entries) = fb_ann
+            .query_windows_raw_lines("21", &fb_windows)
+            .unwrap()
+            .expect("raw lines fast path must succeed");
+        assert_eq!(file_chr.as_ref(), b"21");
+        let raw_starts: Vec<u64> = entries.iter().map(|&(s, _, _, _)| s).collect();
+        assert_eq!(raw_starts, fb_rows);
+        for &(start, chunk, offset, len) in &entries {
+            let line = &chunks[chunk as usize][offset as usize..(offset + len) as usize];
+            assert!(
+                line.starts_with(format!("21\t{start}\t").as_bytes()),
+                "unexpected raw line {:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
+        let (_, empty_chunks, empty_entries) = fb_ann
+            .query_windows_raw_lines("21", &[])
+            .unwrap()
+            .expect("empty windows must return empty arena");
+        assert!(empty_chunks.is_empty() && empty_entries.is_empty());
+        let (_, miss_chunks, miss_entries) = fb_ann
+            .query_windows_raw_lines("99", &fb_windows)
+            .unwrap()
+            .expect("missing chromosome must return empty arena");
+        assert!(miss_chunks.is_empty() && miss_entries.is_empty());
+
+        // 4. `rows_as_tabix_indexes_them` returns `Ok(None)` cleanly on both.
         let opt_out = fb_ann.reading_rows_as_tabix_indexes_them();
         assert!(opt_out
             .query_windows_map_counted("21", &fb_windows, &|_, start, _| Some(start))
+            .unwrap()
+            .is_none());
+        assert!(opt_out
+            .query_windows_raw_lines("21", &fb_windows)
             .unwrap()
             .is_none());
     }

@@ -2593,6 +2593,7 @@ fn stage_batch(
                             batch
                                 .variants
                                 .iter()
+                                .filter(|v| !v.is_structural)
                                 .map(|v| (v.chr.as_str(), v.start, v.end)),
                         )
                     })
