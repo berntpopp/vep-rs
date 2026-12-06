@@ -1729,7 +1729,6 @@ fn database_read_failure(database: &SqliteFile, reason: &str) -> PluginError {
 enum GerpSummer<'a> {
     BigWig {
         reader: Option<Box<BigWigRead<BigWigHandle>>>,
-        errored: bool,
         template: &'a Mutex<BigWigRead<BigWigHandle>>,
         idle: &'a Mutex<Vec<BigWigRead<BigWigHandle>>>,
         path: &'a str,
@@ -1742,7 +1741,6 @@ impl<'a> GerpSummer<'a> {
         match &reader.data {
             GerpData::BigWig { template, idle } => GerpSummer::BigWig {
                 reader: None,
-                errored: false,
                 template,
                 idle,
                 path: &reader.path,
@@ -1756,12 +1754,11 @@ impl<'a> GerpSummer<'a> {
         match self {
             GerpSummer::BigWig {
                 reader,
-                errored,
                 template,
                 idle,
                 path,
             } => {
-                let reader = match reader {
+                let active = match reader {
                     Some(reader) => reader,
                     None => {
                         let checked_out = idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
@@ -1777,7 +1774,6 @@ impl<'a> GerpSummer<'a> {
                                     })?,
                             ),
                         };
-                        *errored = false;
                         reader.insert(checked_out)
                     }
                 };
@@ -1785,35 +1781,33 @@ impl<'a> GerpSummer<'a> {
                 // directly as the exclusive end.
                 let q_start = lo.saturating_sub(1) as u32;
                 let q_end = hi as u32;
-                let mut sum = 0.0_f64;
-                let mut covered = 0.0_f64;
-                let values = reader.get_interval(chr, q_start, q_end).map_err(|e| {
-                    let failure = classify_bigwig_failure(path, e);
-                    if matches!(failure, GerpReadFailure::FailsRow(_)) {
-                        *errored = true;
-                    }
-                    failure
-                })?;
-                for value in values {
-                    let value = value.map_err(|e| {
-                        let failure = classify_bigwig_failure(path, e);
-                        if matches!(failure, GerpReadFailure::FailsRow(_)) {
-                            *errored = true;
+                let res = (|| -> Result<f64, GerpReadFailure> {
+                    let mut sum = 0.0_f64;
+                    let mut covered = 0.0_f64;
+                    let values = active
+                        .get_interval(chr, q_start, q_end)
+                        .map_err(|e| classify_bigwig_failure(path, e))?;
+                    for value in values {
+                        let value = value.map_err(|e| classify_bigwig_failure(path, e))?;
+                        let clipped_start = value.start.max(q_start);
+                        let clipped_end = value.end.min(q_end);
+                        if clipped_end > clipped_start {
+                            let bases = (clipped_end - clipped_start) as f64;
+                            sum += bases * value.value as f64;
+                            covered += bases;
                         }
-                        failure
-                    })?;
-                    let clipped_start = value.start.max(q_start);
-                    let clipped_end = value.end.min(q_end);
-                    if clipped_end > clipped_start {
-                        let bases = (clipped_end - clipped_start) as f64;
-                        sum += bases * value.value as f64;
-                        covered += bases;
                     }
+                    if covered == 0.0 {
+                        return Ok(0.0);
+                    }
+                    Ok((q_end - q_start) as f64 * (sum / covered))
+                })();
+                if matches!(res, Err(GerpReadFailure::FailsRow(_))) {
+                    // Drop the broken reader immediately so neither later rows
+                    // in this chunk nor `Drop` reuse it.
+                    *reader = None;
                 }
-                if covered == 0.0 {
-                    return Ok(0.0);
-                }
-                Ok((q_end - q_start) as f64 * (sum / covered))
+                res
             }
             GerpSummer::TabixTsv(annotator) => {
                 // A chromosome or span the index lacks is `Ok` and empty; an
@@ -1845,19 +1839,11 @@ impl<'a> GerpSummer<'a> {
 
 impl Drop for GerpSummer<'_> {
     fn drop(&mut self) {
-        if let GerpSummer::BigWig {
-            reader,
-            errored,
-            idle,
-            ..
-        } = self
-        {
+        if let GerpSummer::BigWig { reader, idle, .. } = self {
             if let Some(reader) = reader.take() {
-                if !*errored {
-                    idle.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(*reader);
-                }
+                idle.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(*reader);
             }
         }
     }
@@ -3887,10 +3873,17 @@ mod tests {
         assert_eq!(lof_of(&variants[1]), vec![hc.clone()]);
 
         // Parallel path (> 64 variants): a failing row in one chunk still
-        // isolates its error, discards the broken reader instead of pooling it,
+        // isolates its error, drops the broken reader immediately so the next
+        // GERP-reading variant in the same chunk checks out a fresh reader,
         // and keeps every healthy row across all chunks.
         let mut large: Vec<InputVariant> = (0..80)
             .map(|i| {
+                if i == 34 {
+                    let (mt_gerp_tc, mut v) = gerp_row("MT");
+                    v.input_record = i as u64 + 1;
+                    v.transcript_consequences = vec![mt_gerp_tc];
+                    return v;
+                }
                 let (gerp_tc, mut v) = gerp_row("21");
                 v.input_record = i as u64 + 1;
                 v.transcript_consequences = if i == 33 {
@@ -3906,8 +3899,16 @@ mod tests {
             .expect_err("parallel failing row must still surface error");
         assert!(matches!(err, PluginError::Run(_)), "{err}");
         assert_eq!(lof_of(&large[33]), vec![hc.clone(), None, hc.clone()]);
+        assert_eq!(lof_of(&large[34]), vec![hc.clone()]);
+        assert!(
+            large[34].transcript_consequences[0]
+                .plugin_data
+                .get("LoF_info")
+                .is_some_and(|info| info.contains("GERP_DIST:0")),
+            "next GERP row in chunk must complete its GERP walk on a fresh reader"
+        );
         for (i, v) in large.iter().enumerate() {
-            if i != 33 {
+            if i != 33 && i != 34 {
                 assert_eq!(lof_of(v), vec![hc.clone()], "variant {i}");
             }
         }

@@ -466,7 +466,6 @@ impl BigWigSource {
         Some(self.annotations(records, stats))
     }
 
-    /// The annotations of the variants of one chromosome that the per-record
     /// Reads and matches the batch's records across all chromosomes in one
     /// parallel pool: each chromosome's windows are grouped into clusters
     /// within [`CLUSTER_GAP`] and [`MAX_CLUSTER_SPAN`], then all clusters are

@@ -586,8 +586,6 @@ impl VariantFrequencyCache {
         }
         if let Some((_, text)) = row_max {
             self.max_af = Some(text);
-        } else {
-            self.max_af_pops.clear();
         }
     }
 

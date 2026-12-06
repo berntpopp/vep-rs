@@ -584,4 +584,16 @@ fn annotator_check_existing_without_json_or_af_flags_keeps_frequencies() {
         saw_json_frequencies,
         "JsonOutputFormatter must see frequencies on Annotator --check_existing records"
     );
+
+    // Structural variants passed to `Annotator::annotate_batch` with
+    // `--check_existing` skip variation-cache prefetch and remain free of
+    // small-variant co-locations.
+    let mut sv = parse_vcf_line(
+        "21\t1000000\tsv_del\tN\t<DEL>\t.\t.\tSVTYPE=DEL;END=5000000",
+        true,
+    )
+    .unwrap();
+    assert!(sv.iter().all(|v| v.is_structural));
+    annotator.annotate_batch(&mut sv);
+    assert!(sv.iter().all(|v| v.colocated_variants.is_empty()));
 }

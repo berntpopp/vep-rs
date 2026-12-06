@@ -11177,7 +11177,7 @@ mod tests {
         assert_eq!(rows, vec![110, 112, 114, 250, 252, 254, 302]);
 
         // 2. Out-of-order / wrong-chr mid-block probe after window 0 is already
-        //    counted: `run_records_sorted_map` must fall back to `run_records_map`
+        //    counted: `run_records_sorted_with` must fall back to `run_records_with`
         //    without double-counting window 0.
         let fallback_path = dir.path().join("counted_fallback.tsv.gz");
         let mut fb = Vec::new();
@@ -11210,10 +11210,42 @@ mod tests {
         assert_eq!(fb_counts, vec![3, 3]);
         assert_eq!(fb_rows, vec![10, 11, 12, 500, 501, 502]);
 
-        // 3. `rows_as_tabix_indexes_them` returns `Ok(None)` cleanly.
+        // 3. `query_windows_raw_lines` matches `query_windows_map` and handles
+        //    empty windows and missing chromosomes.
+        let (file_chr, chunks, entries) = fb_ann
+            .query_windows_raw_lines("21", &fb_windows)
+            .unwrap()
+            .expect("raw lines fast path must succeed");
+        assert_eq!(file_chr.as_ref(), b"21");
+        let raw_starts: Vec<u64> = entries.iter().map(|&(s, _, _, _)| s).collect();
+        assert_eq!(raw_starts, fb_rows);
+        for &(start, chunk, offset, len) in &entries {
+            let line = &chunks[chunk as usize][offset as usize..(offset + len) as usize];
+            assert!(
+                line.starts_with(format!("21\t{start}\t").as_bytes()),
+                "unexpected raw line {:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
+        let (_, empty_chunks, empty_entries) = fb_ann
+            .query_windows_raw_lines("21", &[])
+            .unwrap()
+            .expect("empty windows must return empty arena");
+        assert!(empty_chunks.is_empty() && empty_entries.is_empty());
+        let (_, miss_chunks, miss_entries) = fb_ann
+            .query_windows_raw_lines("99", &fb_windows)
+            .unwrap()
+            .expect("missing chromosome must return empty arena");
+        assert!(miss_chunks.is_empty() && miss_entries.is_empty());
+
+        // 4. `rows_as_tabix_indexes_them` returns `Ok(None)` cleanly on both.
         let opt_out = fb_ann.reading_rows_as_tabix_indexes_them();
         assert!(opt_out
             .query_windows_map_counted("21", &fb_windows, &|_, start, _| Some(start))
+            .unwrap()
+            .is_none());
+        assert!(opt_out
+            .query_windows_raw_lines("21", &fb_windows)
             .unwrap()
             .is_none());
     }
