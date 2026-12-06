@@ -286,6 +286,7 @@ its one line.
 | [`check_public_interface.py`](check_public_interface.py) | The documented public interface of every library crate equals the record under `tests/public-interface/`; `--update` writes the record again (CI job `Module Docs`) |
 | [`test_check_public_interface.py`](test_check_public_interface.py) | Tests for `check_public_interface.py`: a made-up workspace proves each kind of change is refused by name and a doc comment or a private item alone passes |
 | [`check_advisory_reachability.sh`](check_advisory_reachability.sh) | `cargo audit` advisories are a failure only when reachable from the production binary; `advisory-reachability-allow.txt` holds dated exceptions |
+| [`test_check_advisory_reachability.sh`](test_check_advisory_reachability.sh) | Tests for `check_advisory_reachability.sh` with a stub `cargo`: made-up audit documents prove a yanked crate is listed and decides nothing, and which advisories fail |
 
 ## concordance/
 
