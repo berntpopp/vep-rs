@@ -950,15 +950,38 @@ fn parse_raw_tabix_line(
     old_maf: bool,
     read_frequencies: bool,
 ) -> Option<CachedVariation> {
-    // Match `TabixAnnotator::parse_line_with_start` (`trim_end` on UTF-8 /
-    // ASCII whitespace when `keep_trailing_whitespace` is false).
+    // Match `TabixAnnotator::line_text` (`str::trim_end` when
+    // `keep_trailing_whitespace` is false): fast-path ASCII whitespace
+    // (including vertical tab 0x0b, which `u8::is_ascii_whitespace` omits) and
+    // trim trailing UTF-8 Unicode whitespace only if a non-ASCII byte remains.
     let mut line = raw_line;
-    while let Some(&last) = line.last() {
-        if last.is_ascii_whitespace() {
-            line = &line[..line.len() - 1];
-        } else {
-            break;
+    loop {
+        while let Some(&last) = line.last() {
+            if last.is_ascii_whitespace() || last == 0x0b {
+                line = &line[..line.len() - 1];
+            } else {
+                break;
+            }
         }
+        if line.last().is_some_and(|&b| b >= 0x80) {
+            if let Ok(text) = std::str::from_utf8(line) {
+                let trimmed_len = text.trim_end().len();
+                if trimmed_len < line.len() {
+                    line = &line[..trimmed_len];
+                    continue;
+                }
+            } else {
+                let suffix_start = line.iter().rposition(|&b| b < 0x80).map_or(0, |i| i + 1);
+                if let Ok(suffix) = std::str::from_utf8(&line[suffix_start..]) {
+                    let trimmed_len = suffix_start + suffix.trim_end().len();
+                    if trimmed_len < line.len() {
+                        line = &line[..trimmed_len];
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
     }
     if line.is_empty() || line[0] == b'#' {
         return None;
@@ -980,14 +1003,7 @@ fn parse_raw_tabix_line(
     let mut start = None;
     let mut end = None;
 
-    // Drop trailing empty tab-separated cells, matching `written` in
-    // `parse_record`.
-    let mut effective = line;
-    while effective.last() == Some(&b'\t') {
-        effective = &effective[..effective.len() - 1];
-    }
-
-    let mut rest = effective;
+    let mut rest = line;
     let mut done = false;
     for slot in slots {
         if done {
@@ -2479,6 +2495,12 @@ mod tests {
             "21\trs_trail\t.\t.\t200\t.\tA/G\t.\t\t\r\n",
             // Explicit empty clin_sig_allele inside the line before a non-empty cell.
             "21\trs_empty_csa\t.\t.\t300\t.\tA/G\t.\t.\t.\t\tA\t\t12345",
+            // Trailing vertical tab (0x0b) and Unicode NBSP after empty tabs:
+            // `TabixAnnotator::line_text` uses `str::trim_end()`, which strips
+            // both along with any preceding tabs.
+            "21\trs_vt_trail\t.\t.\t301\t.\tA/G\t.\t.\t.\t\tA\t\t\x0b\n",
+            "21\trs_vt_cell\t.\t.\t302\t.\tA/G\t.\t.\t.\t.\t.\t.\t12345\x0b\n",
+            "21\trs_nbsp_trail\t.\t.\t303\t.\tA/G\t.\t.\t.\t\tA\t\t\u{00a0}\n",
         ];
         for old_maf in [false, true] {
             for raw in cases {

@@ -122,7 +122,7 @@ use crate::perl_format::perl_number;
 use crate::pool_pass::raise_again;
 use crate::sqlite::{PerlValue, SqliteFile};
 use crate::tabix::{TabixAnnotator, TabixConfig};
-use crate::traits::{run_batch_in_parallel, BuiltinPlugin, PluginError};
+use crate::traits::{run_chunk_in_parallel, BuiltinPlugin, PluginError};
 use vep_core::consequence::{Consequence, LofteeContext, TranscriptConsequence};
 use vep_core::sv_routing::perl_true;
 use vep_core::variant::{InputVariant, VariantClass};
@@ -901,7 +901,7 @@ impl BuiltinPlugin for LofteePlugin {
     /// GERP file lacks.
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
         self.begin_batch();
-        self.first_note_only(|| run_batch_in_parallel(self, variants))
+        self.first_note_only(|| run_chunk_in_parallel(self, variants))
     }
 }
 
@@ -5328,5 +5328,23 @@ mod tests {
             .collect();
         assert_eq!(got1, expected1);
         assert_eq!(got2, expected2);
+
+        // Standalone `run_batch` dispatches through `run_chunk_in_parallel`,
+        // preserving `input_record` warning attribution and deduplicating
+        // missing-chromosome warnings across variants in the batch.
+        let (tc_a, mut va) = gerp_row("MT");
+        let (tc_b, mut vb) = gerp_row("MT");
+        va.input_record = 10;
+        vb.input_record = 20;
+        va.transcript_consequences.push(tc_a);
+        vb.transcript_consequences.push(tc_b);
+        let mut missing_batch = vec![va, vb];
+        let warnings = Arc::new(crate::test_fixtures::Warnings::default());
+        let (res, held) = tracing::subscriber::with_default(warnings, || {
+            vep_core::warning_hold::holding(|| plugin.run_batch(&mut missing_batch))
+        });
+        assert!(res.is_ok());
+        assert_eq!(held.len(), 1, "missing chromosome must warn once per batch");
+        assert_eq!(held[0].input_record, 10);
     }
 }

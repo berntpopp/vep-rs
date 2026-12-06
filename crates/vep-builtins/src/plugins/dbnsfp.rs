@@ -3138,5 +3138,39 @@ mod tests {
         assert!(batch[2].transcript_consequences[0].plugin_data.is_empty());
         assert!(batch[3].transcript_consequences[0].plugin_data.is_empty());
         assert!(batch[4].transcript_consequences[0].plugin_data.is_empty());
+
+        // With `pep_match=0,consequence=ALL`, a row without `amino_acids` is
+        // still eligible and annotated, while a multi-transcript variant with
+        // an intronic row before a missense row annotates both matching rows.
+        let plugin_all = load(
+            Some(Assembly::Grch38),
+            &[
+                file.to_str().unwrap(),
+                "SIFT_score",
+                "pep_match=0",
+                "consequence=ALL",
+            ],
+        )
+        .unwrap();
+        let mut v_all = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        v_all
+            .transcript_consequences
+            .push(consequence("ENST1", Consequence::IntronVariant, None));
+        let mut v_reg_only = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        let mut reg = consequence("ENSR1", Consequence::RegulatoryRegionVariant, None);
+        reg.feature_type = FeatureType::RegulatoryFeature;
+        v_reg_only.transcript_consequences.push(reg);
+        let mut batch_all = vec![v_all, v_reg_only];
+        plugin_all.run_batch(&mut batch_all).unwrap();
+        assert_eq!(
+            batch_all[0].transcript_consequences[0]
+                .plugin_data
+                .get("SIFT_score")
+                .map(String::as_str),
+            Some("0.05")
+        );
+        assert!(batch_all[1].transcript_consequences[0]
+            .plugin_data
+            .is_empty());
     }
 }

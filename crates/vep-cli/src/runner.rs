@@ -3883,6 +3883,22 @@ fn reference_contig_entry(
 /// run's sink, where Ensembl VEP would annotate silently (`CacheDir.pm:179`);
 /// the warning names the flags that ask for known variants
 /// (`cache_left_out::no_variation_data_warning`).
+/// Whether the run's flags, output format, or plugins can read population
+/// frequencies from the variation cache.
+fn variation_source_reads_frequencies(config: &Config) -> bool {
+    config.af
+        || config.af_1kg
+        || config.af_gnomad
+        || config.af_gnomade
+        || config.af_gnomadg
+        || config.max_af
+        || config.check_frequency
+        || config.old_maf
+        || config.output_format == "json"
+        || config.fields.is_some()
+        || !config.plugin.is_empty()
+}
+
 pub(crate) fn open_variation_source(
     config: &Config,
     cache: &ResolvedCache,
@@ -3893,17 +3909,7 @@ pub(crate) fn open_variation_source(
     check_gnomad_columns(config, &cache.info)?;
     check_frequency_filter(config, &cache.info)?;
     let cache_dir = cache.dir.as_str();
-    let read_frequencies = config.af
-        || config.af_1kg
-        || config.af_gnomad
-        || config.af_gnomade
-        || config.af_gnomadg
-        || config.max_af
-        || config.check_frequency
-        || config.old_maf
-        || config.output_format == "json"
-        || config.fields.is_some()
-        || !config.plugin.is_empty();
+    let read_frequencies = variation_source_reads_frequencies(config);
     let source = VariationSource::open(
         Path::new(cache_dir),
         &cache.info,
@@ -11896,5 +11902,39 @@ mod tests {
                 .is_empty(),
             "non-structural variant in mixed batch must still be prefetched"
         );
+    }
+
+    #[test]
+    fn variation_source_reads_frequencies_covers_every_frequency_consumer() {
+        assert!(!variation_source_reads_frequencies(&config_from(&[
+            "--check_existing"
+        ])));
+        assert!(!variation_source_reads_frequencies(&config_from(&[
+            "--check_existing",
+            "--pubmed",
+            "--var_synonyms",
+            "--tab",
+        ])));
+        for argv in [
+            &["--af"][..],
+            &["--af_1kg"][..],
+            &["--af_gnomad"][..],
+            &["--af_gnomade"][..],
+            &["--af_gnomadg"][..],
+            &["--max_af"][..],
+            &["--check_frequency"][..],
+            &["--filter_common"][..],
+            &["--check_existing", "--old_maf"][..],
+            &["--everything"][..],
+            &["--check_existing", "--json"][..],
+            &["--check_existing", "--output_format", "JSON"][..],
+            &["--check_existing", "--tab", "--fields", "Location,AF"][..],
+            &["--check_existing", "--plugin", "LoFtool"][..],
+        ] {
+            assert!(
+                variation_source_reads_frequencies(&config_from(argv)),
+                "expected read_frequencies=true for {argv:?}"
+            );
+        }
     }
 }

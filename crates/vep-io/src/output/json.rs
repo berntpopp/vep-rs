@@ -7557,6 +7557,154 @@ mod tests {
                 .plugin_data
                 .insert("cdna_mid".into(), "42".into());
             assert_stream_matches_value("fallback_coord_span_plugin_key", &fmt_p, &[&v_span]);
+
+            // Adversarial streaming vs value parity: case collisions, escaped &
+            // unicode keys, multi-key span probes (`cds_mid`, `sift_q`, `polyphen_q`,
+            // `protein_mid`), `dash_is_a_value` (`USED_REF`/`GIVEN_REF`),
+            // `plugin_value_is_a_list` (`SpliceVault_top_events`), unflagged flag
+            // fields (`TSL`, `VARIANT_CLASS`, `CHECK_REF`), `tc` overriding
+            // variant values across stack/heap spill, and Regulatory/Motif rows.
+            let mut adv_plugins: Vec<String> = vec![
+                "CADD_PHRED".into(),
+                "DupKey".into(),
+                "dupkey".into(),
+                "ExactDup".into(),
+                "ExactDup".into(),
+                "a\"b".into(),
+                "a\\b".into(),
+                "a\tb".into(),
+                "café".into(),
+                "cds_mid".into(),
+                "sift_q".into(),
+                "polyphen_q".into(),
+                "protein_mid".into(),
+                "USED_REF".into(),
+                "GIVEN_REF".into(),
+                "SpliceVault_top_events".into(),
+                "SpliceAI_pred_DS_AG".into(),
+                "5UTR_annotation".into(),
+                "TSL".into(),
+                "VARIANT_CLASS".into(),
+                "CHECK_REF".into(),
+                "GWAS_p".into(),
+                "DownstreamProtein".into(),
+                "AA".into(),
+                "TxOnly".into(),
+                "IgOnly".into(),
+            ];
+            for i in 0..26 {
+                adv_plugins.push(format!("Spill_{i:02}"));
+            }
+            let mut opts_adv = FieldOptions {
+                symbol: true,
+                biotype: true,
+                sift: true,
+                polyphen: true,
+                regulatory: true,
+                cell_type: true,
+                ..Default::default()
+            };
+            opts_adv.plugin_row_kinds = std::sync::Arc::new(std::collections::HashMap::from([(
+                "TxOnly".to_string(),
+                vec![RowKind::Transcript],
+            )]));
+            let fmt_adv = JsonOutputFormatter::new(opts_adv, adv_plugins, Some("GRCh38".into()));
+
+            // 1. Streamable flat + unicode + protein_mid + spill + tc override
+            //    on both early (stack) and late (heap) keys + GWAS/AA edge values.
+            let mut v_adv = make_annotated_variant();
+            v_adv.transcript_consequences[0].sift = Some("tolerated(0.5)".into());
+            v_adv.transcript_consequences[0].polyphen = Some("benign(0.01)".into());
+            v_adv
+                .plugin_data
+                .insert("CADD_PHRED".into(), "0 but true".into());
+            v_adv.plugin_data.insert("café".into(), " 42 ".into());
+            v_adv.plugin_data.insert("protein_mid".into(), "7".into());
+            v_adv.plugin_data.insert("GWAS_p".into(), "".into());
+            v_adv.plugin_data.insert("AA".into(), "-".into());
+            v_adv
+                .plugin_data
+                .insert("DownstreamProtein".into(), "YES".into());
+            v_adv.plugin_data.insert("TSL".into(), "1".into());
+            v_adv
+                .plugin_data
+                .insert("VARIANT_CLASS".into(), "SNV".into());
+            v_adv.plugin_data.insert("CHECK_REF".into(), "ok".into());
+            v_adv.plugin_data.insert("TxOnly".into(), "tx".into());
+            v_adv.plugin_data.insert("IgOnly".into(), "ig".into());
+            v_adv.intergenic_row_plugin_keys.push("IgOnly".into());
+            for i in 0..25 {
+                v_adv
+                    .plugin_data
+                    .insert(format!("Spill_{i:02}"), format!("{i}"));
+            }
+            v_adv.transcript_consequences[0]
+                .plugin_data
+                .insert("Spill_00".into(), "override0".into());
+            v_adv.transcript_consequences[0]
+                .plugin_data
+                .insert("Spill_24".into(), "".into());
+            v_adv.transcript_consequences[0]
+                .plugin_data
+                .insert("Spill_25".into(), "-0.0".into());
+            v_adv.transcript_consequences[0]
+                .plugin_data
+                .insert("GWAS_p".into(), "-".into());
+            v_adv.transcript_consequences[0]
+                .plugin_data
+                .insert("AA".into(), "".into());
+            assert_stream_matches_value("adv_streamable_spill_overrides", &fmt_adv, &[&v_adv]);
+
+            // 2. Regulatory & Motif rows with TxOnly/IgOnly + tc override on TxOnly.
+            let mut v_reg = v_adv.clone();
+            let mut reg_tc = make_annotated_variant().transcript_consequences.remove(0);
+            reg_tc.feature_type = FeatureType::RegulatoryFeature;
+            reg_tc.cell_type = Some(Vec::new().into());
+            reg_tc
+                .plugin_data
+                .insert("TxOnly".into(), "row_wins".into());
+            let mut motif_tc = make_annotated_variant().transcript_consequences.remove(0);
+            motif_tc.feature_type = FeatureType::MotifFeature;
+            motif_tc.motif = Some(Box::new(vep_core::consequence::MotifFields::new(
+                Arc::from("ENSM001"),
+                Some(3),
+                Some(true),
+                Some(0.123),
+                Vec::new().into(),
+            )));
+            v_reg.transcript_consequences = vec![reg_tc, motif_tc];
+            assert_stream_matches_value("adv_reg_and_motif_rows", &fmt_adv, &[&v_reg]);
+
+            // 3. Fallback triggers: escaped key, case-colliding key, exact-dup key,
+            //    span keys, dash_is_a_value, list/nested, undeclared key.
+            for (label, key, val) in [
+                ("adv_escaped_quote", "a\"b", "1"),
+                ("adv_escaped_slash", "a\\b", "1"),
+                ("adv_escaped_tab", "a\tb", "1"),
+                ("adv_case_dup", "DupKey", "1"),
+                ("adv_exact_dup", "ExactDup", "1"),
+                ("adv_cds_mid", "cds_mid", "1"),
+                ("adv_sift_q", "sift_q", "1"),
+                ("adv_polyphen_q", "polyphen_q", "1"),
+                ("adv_used_ref_dash", "USED_REF", "-"),
+                ("adv_given_ref_dash", "GIVEN_REF", "-"),
+                (
+                    "adv_splicevault_list",
+                    "SpliceVault_top_events",
+                    "1:a:b:c:d",
+                ),
+                ("adv_spliceai", "SpliceAI_pred_DS_AG", "0.5"),
+                ("adv_utr", "5UTR_annotation", "a=1"),
+                ("adv_undeclared_key", "UNDECLARED_DYNAMIC", "99"),
+            ] {
+                let mut v_case = make_annotated_variant();
+                v_case.transcript_consequences[0].sift = Some("tolerated(0.5)".into());
+                v_case.transcript_consequences[0].polyphen = Some("benign(0.01)".into());
+                v_case.transcript_consequences[0]
+                    .plugin_data
+                    .insert(key.into(), val.into());
+                assert_stream_matches_value(label, &fmt_adv, &[&v_case]);
+            }
         }
     }
 }

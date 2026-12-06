@@ -1257,5 +1257,89 @@ mod tests {
             assert_eq!(String::from_utf8(got_pops).unwrap(), exp_pops);
             cache.reset();
         }
+
+        // Exhaustively check all 64 FrequencyGroups flag combinations across
+        // negative, zero (`0`, `0.0`, `-0.0`), non-numeric, unmatched biallelic
+        // AF, ASN, and gnomAD alias cases.
+        let tricky_variants = [
+            row(
+                "A",
+                "G",
+                vec![
+                    known(
+                        "A/G",
+                        &[("G", "G")],
+                        &[
+                            ("AF", "A:0.3"),
+                            ("AFR", "G:-0.2"),
+                            ("ASN", "G:0.0"),
+                            ("EUR", "G:-0.0"),
+                            ("SAS", "G:not_a_num"),
+                            ("gnomADe", "G:0.8"),
+                            ("gnomADe_NFE", "G:0.000"),
+                            ("gnomADg_AMI", "G:0"),
+                        ],
+                    ),
+                    known(
+                        "A/G",
+                        &[("G", "G")],
+                        &[("AF", "G:0.7"), ("AFR", "G:0"), ("gnomADg_SAS", "G:0")],
+                    ),
+                ],
+            ),
+            row(
+                "A",
+                "G",
+                vec![known("A/G", &[], &[("AF", "A:0.3"), ("AFR", "G:0.9")])],
+            ),
+            row(
+                "A",
+                "G",
+                vec![known("A/G", &[("G", "G")], &[("AFR", "G:-0.5")])],
+            ),
+        ];
+        for bits in 0u8..64 {
+            let g = FrequencyGroups {
+                af: (bits & 1) != 0,
+                af_1kg: (bits & 2) != 0,
+                af_gnomad: (bits & 4) != 0,
+                af_gnomade: (bits & 8) != 0,
+                af_gnomadg: (bits & 16) != 0,
+                max_af: (bits & 32) != 0,
+            };
+            let mut cache = VariantFrequencyCache::new();
+            for variant in &tricky_variants {
+                cache.ensure_populated(variant, &g);
+                for (idx, &col) in FREQ_COLUMN_NAMES.iter().enumerate() {
+                    let mut got = Vec::new();
+                    cache.write_column(&mut got, idx, "&");
+                    let expected = frequency_field(col, variant, &g).join("&");
+                    assert_eq!(
+                        String::from_utf8(got).unwrap(),
+                        expected,
+                        "bits={bits:#08b} col={col}"
+                    );
+                }
+                let mut got_max = Vec::new();
+                let mut got_pops = Vec::new();
+                cache.write_max_af(&mut got_max);
+                cache.write_max_af_pops(&mut got_pops, "&");
+                let (exp_max, exp_pops) = match max_af(variant, &g) {
+                    Some((m, pops)) => (m, pops.join("&")),
+                    None => (String::new(), String::new()),
+                };
+                assert_eq!(
+                    String::from_utf8(got_max).unwrap(),
+                    exp_max,
+                    "bits={bits:#08b}"
+                );
+                assert_eq!(
+                    String::from_utf8(got_pops).unwrap(),
+                    exp_pops,
+                    "bits={bits:#08b}"
+                );
+            }
+            cache.reset();
+        }
     }
 }

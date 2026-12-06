@@ -1147,28 +1147,21 @@ mod tests {
     fn multi_cluster_parallel_and_overlap_cutoff_without_pc_match_single_reads() {
         let sparse = fixture("sparse.bw");
         let cons = fixture("cons.bw");
-        for (file, argument) in [
-            (
-                &sparse,
-                format!("file={sparse},short_name=s,format=bigwig,type=overlap,summary_stats=min%max"),
-            ),
-            (
-                &cons,
-                format!("file={cons},short_name=c,format=bigwig,type=overlap,overlap_cutoff=60"),
-            ),
-            (
-                &cons,
-                format!(
-                    "file={cons},short_name=c,format=bigwig,type=overlap,overlap_cutoff=40,fields=PC"
-                ),
+        for argument in [
+            format!("file={sparse},short_name=s,format=bigwig,type=overlap,summary_stats=min%max"),
+            format!("file={cons},short_name=c,format=bigwig,type=overlap,overlap_cutoff=60"),
+            format!(
+                "file={cons},short_name=c,format=bigwig,type=overlap,overlap_cutoff=40,fields=PC"
             ),
         ] {
-            let _ = file;
             let source = opened(&argument, ChromosomeSynonyms::new());
             // Spread positions > MAX_CLUSTER_SPAN (16_384) apart so the batch
-            // splits into several clusters and exercises parallel checkout.
+            // splits into several clusters and exercises parallel checkout,
+            // plus an insertion, a degenerate empty window, and a long span.
             let mut batch: Vec<InputVariant> = vec![
                 variant("21", 100, 102),
+                variant("21", 101, 100), // insertion
+                variant("21", 205, 203), // degenerate reversed window (end <= start)
                 variant("21", 205, 205),
                 variant("21", 20_000, 20_005),
                 variant("21", 50_000, 50_005),
@@ -1176,6 +1169,7 @@ mod tests {
                 variant("21", 1_030_000, 1_030_050),
                 variant("21", 1_060_000, 1_060_050),
                 variant("21", 1_090_000, 1_090_050),
+                variant("21", 1_000_001, 1_090_000), // > SPAN_RULE_MIN_SPAN
             ];
             let alone: Vec<Vec<CustomAnnotations>> = batch
                 .iter()
