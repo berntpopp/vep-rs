@@ -18,7 +18,7 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use vep_core::sv_routing::{perl_split, perl_true};
+use vep_core::sv_routing::perl_true;
 use vep_core::variant::{ColocatedVariant, InputVariant};
 use vep_core::variation::{perl_number_string, perl_numeric};
 
@@ -97,18 +97,6 @@ pub struct FrequencyGroups {
 }
 
 impl FrequencyGroups {
-    /// Whether the group's fields are reported.
-    fn reports(&self, group: &str) -> bool {
-        match group {
-            "af" => self.af,
-            "af_1kg" => self.af_1kg,
-            "af_gnomad" => self.af_gnomad,
-            "af_gnomade" => self.af_gnomade,
-            "af_gnomadg" => self.af_gnomadg,
-            _ => false,
-        }
-    }
-
     /// Whether a co-located variant matched on none of the row's alleles is
     /// read at all: it is when the `af` group is among the groups scanned, which
     /// are every group under `max_af` and the reported ones otherwise
@@ -132,29 +120,123 @@ impl FrequencyGroups {
     }
 }
 
+/// The 28 distinct cache frequency columns in `FREQUENCY_KEYS` order.
+/// Combined populations (`AF`=0, `gnomADe`=7, `gnomADg`=17) are excluded from
+/// `MAX_AF`; the remaining 25 entries stand in exact `MAX_AF_POPULATIONS` order.
+pub(crate) const NUM_FREQ_COLUMNS: usize = 28;
+
+const FREQ_COLUMN_NAMES: [&str; NUM_FREQ_COLUMNS] = [
+    "AF",
+    "AFR",
+    "AMR",
+    "ASN",
+    "EAS",
+    "EUR",
+    "SAS",
+    "gnomADe",
+    "gnomADe_AFR",
+    "gnomADe_AMR",
+    "gnomADe_ASJ",
+    "gnomADe_EAS",
+    "gnomADe_FIN",
+    "gnomADe_MID",
+    "gnomADe_NFE",
+    "gnomADe_REMAINING",
+    "gnomADe_SAS",
+    "gnomADg",
+    "gnomADg_AFR",
+    "gnomADg_AMI",
+    "gnomADg_AMR",
+    "gnomADg_ASJ",
+    "gnomADg_EAS",
+    "gnomADg_FIN",
+    "gnomADg_MID",
+    "gnomADg_NFE",
+    "gnomADg_REMAINING",
+    "gnomADg_SAS",
+];
+
+/// Bitmask of the 25 population columns included in `MAX_AF` (all except
+/// combined columns 0=`AF`, 7=`gnomADe`, 17=`gnomADg`).
+const MAX_AF_COL_MASK: u32 = ((1u32 << NUM_FREQ_COLUMNS) - 1) & !((1 << 0) | (1 << 7) | (1 << 17));
+
+/// Maps a cache frequency column name to its slot in `0..NUM_FREQ_COLUMNS`.
+#[inline]
+pub(crate) fn frequency_column_index(column: &str) -> Option<usize> {
+    Some(match column {
+        "AF" => 0,
+        "AFR" => 1,
+        "AMR" => 2,
+        "ASN" => 3,
+        "EAS" => 4,
+        "EUR" => 5,
+        "SAS" => 6,
+        "gnomADe" => 7,
+        "gnomADe_AFR" => 8,
+        "gnomADe_AMR" => 9,
+        "gnomADe_ASJ" => 10,
+        "gnomADe_EAS" => 11,
+        "gnomADe_FIN" => 12,
+        "gnomADe_MID" => 13,
+        "gnomADe_NFE" => 14,
+        "gnomADe_REMAINING" => 15,
+        "gnomADe_SAS" => 16,
+        "gnomADg" => 17,
+        "gnomADg_AFR" => 18,
+        "gnomADg_AMI" => 19,
+        "gnomADg_AMR" => 20,
+        "gnomADg_ASJ" => 21,
+        "gnomADg_EAS" => 22,
+        "gnomADg_FIN" => 23,
+        "gnomADg_MID" => 24,
+        "gnomADg_NFE" => 25,
+        "gnomADg_REMAINING" => 26,
+        "gnomADg_SAS" => 27,
+        _ => return None,
+    })
+}
+
 /// The cache column behind a frequency output field: `AF` for `AF`, the column
 /// before the suffix for `<column>_AF` (`AFR_AF` reads `AFR`, `gnomADe_NFE_AF`
 /// reads `gnomADe_NFE`), `None` for a name no frequency group produces, which
 /// a plugin may own.
+#[inline]
 pub fn frequency_column(field: &str) -> Option<&'static str> {
     let column = match field.strip_suffix("_AF") {
         None if field == "AF" => "AF",
         Some("AF") | None => return None,
         Some(column) => column,
     };
-    FREQUENCY_KEYS
-        .iter()
-        .flat_map(|(_, columns)| columns.iter())
-        .find(|candidate| **candidate == column)
-        .copied()
+    frequency_column_index(column).map(|idx| FREQ_COLUMN_NAMES[idx])
+}
+
+/// Bitmask of columns in `0..NUM_FREQ_COLUMNS` reported by `groups`.
+#[inline]
+fn reported_mask(groups: &FrequencyGroups) -> u32 {
+    let mut mask = 0u32;
+    if groups.af {
+        mask |= 1 << 0;
+    }
+    if groups.af_1kg {
+        // AF (0), AFR (1), AMR (2), ASN (3), EAS (4), EUR (5), SAS (6)
+        mask |= 0b111_1111;
+    }
+    if groups.af_gnomad || groups.af_gnomade {
+        // gnomADe (7) ..= gnomADe_SAS (16)
+        mask |= ((1u32 << 10) - 1) << 7;
+    }
+    if groups.af_gnomadg {
+        // gnomADg (17) ..= gnomADg_SAS (27)
+        mask |= ((1u32 << 11) - 1) << 17;
+    }
+    mask
 }
 
 /// Whether a reported group reads the column (the `$self->{$group}` test at
 /// OutputFactory.pm:1245).
+#[inline]
 fn column_reported(column: &str, groups: &FrequencyGroups) -> bool {
-    FREQUENCY_KEYS
-        .iter()
-        .any(|(group, columns)| groups.reports(group) && columns.contains(&column))
+    frequency_column_index(column).is_some_and(|idx| (reported_mask(groups) & (1u32 << idx)) != 0)
 }
 
 /// One frequency as the loop at OutputFactory.pm:1216-1231 leaves it: a stored
@@ -230,6 +312,27 @@ pub fn reported_frequency<'a>(
 ///
 /// Every output field of every row reads its column through here, so the pairs
 /// are scanned in place: no map of the record's alleles is built.
+#[inline]
+fn split_comma_pairs(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    let kept = text.trim_end_matches(',');
+    (!kept.is_empty())
+        .then(|| {
+            kept.split(',').map(|pair| {
+                let (pair_allele, rest) = match pair.split_once(':') {
+                    Some((a, r)) => (a, r),
+                    None => (pair, ""),
+                };
+                let value = match rest.split_once(':') {
+                    Some((v, _)) => v,
+                    None => rest,
+                };
+                (pair_allele, value)
+            })
+        })
+        .into_iter()
+        .flatten()
+}
+
 fn column_frequency<'a>(
     cv: &'a ColocatedVariant,
     matched: Option<&str>,
@@ -237,26 +340,34 @@ fn column_frequency<'a>(
     allele: &str,
 ) -> Option<Frequency<'a>> {
     let text = cv.frequency_strings.get(column).filter(|t| perl_true(t))?;
-    let is_af = column == "AF";
-    let pairs = || {
-        perl_split(text, &[',']).map(|pair| {
-            let mut fields = pair.split(':');
-            let pair_allele = fields.next().unwrap_or("");
-            let value = fields.next().unwrap_or("");
-            (pair_allele, value)
-        })
-    };
+    column_frequency_text(cv, matched, column == "AF", text, allele)
+}
+
+#[inline]
+fn column_frequency_text<'a>(
+    cv: &'a ColocatedVariant,
+    matched: Option<&str>,
+    is_af: bool,
+    text: &'a str,
+    allele: &str,
+) -> Option<Frequency<'a>> {
+    if !is_af {
+        let record_allele = matched?;
+        let mut matched_value: Option<&'a str> = None;
+        for (pair_allele, value) in split_comma_pairs(text) {
+            if pair_allele == record_allele {
+                matched_value = Some(value);
+            }
+        }
+        return matched_value.map(|v| Frequency::Stored(Cow::Borrowed(v)));
+    }
     let mut total = 0.0;
     let mut matched_value: Option<Cow<'a, str>> = None;
     let mut own_value: Option<Cow<'a, str>> = None;
-    for (pair_allele, value) in pairs() {
-        let value: Cow<'a, str> = if is_af {
-            let value = Cow::Owned(format!("{:.4}", perl_numeric(value)));
-            total += perl_numeric(&value);
-            value
-        } else {
-            Cow::Borrowed(value)
-        };
+    for (pair_allele, value) in split_comma_pairs(text) {
+        let formatted = format!("{:.4}", perl_numeric(value));
+        total += perl_numeric(&formatted);
+        let value: Cow<'a, str> = Cow::Owned(formatted);
         if pair_allele == allele {
             own_value = Some(value.clone());
         }
@@ -264,11 +375,11 @@ fn column_frequency<'a>(
             matched_value = Some(value);
         }
     }
-    let remainder = if is_af {
-        af_remainder(cv.allele_string.as_deref().unwrap_or(""), pairs, total)
-    } else {
-        None
-    };
+    let remainder = af_remainder(
+        cv.allele_string.as_deref().unwrap_or(""),
+        || split_comma_pairs(text),
+        total,
+    );
     if let Some(record_allele) = matched {
         if let Some(value) = matched_value {
             return Some(Frequency::Stored(value));
@@ -300,7 +411,13 @@ fn af_remainder<'a, P>(
 where
     P: Iterator<Item = (&'a str, &'a str)>,
 {
-    let record_alleles = || perl_split(allele_string, &['/']);
+    let kept = allele_string.trim_end_matches('/');
+    let record_alleles = || {
+        (!kept.is_empty())
+            .then(|| kept.split('/'))
+            .into_iter()
+            .flatten()
+    };
     if record_alleles().count() != 2 {
         return None;
     }
@@ -311,6 +428,195 @@ where
         return None;
     }
     Some((remaining, 1.0 - total))
+}
+
+/// Per-variant cache of all active frequency columns and `MAX_AF` /
+/// `MAX_AF_POPS`, populated in a single pass over `cv.frequency_strings` per
+/// variant and reused across every transcript consequence row of that variant.
+pub(crate) struct VariantFrequencyCache {
+    variant_addr: usize,
+    allele_buf: Vec<u8>,
+    columns: [Vec<String>; NUM_FREQ_COLUMNS],
+    max_af: Option<String>,
+    max_af_pops: Vec<&'static str>,
+}
+
+impl Default for VariantFrequencyCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VariantFrequencyCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            variant_addr: 0,
+            allele_buf: Vec::new(),
+            columns: std::array::from_fn(|_| Vec::new()),
+            max_af: None,
+            max_af_pops: Vec::new(),
+        }
+    }
+
+    /// Resets the variant address before a new record/batch so a reused
+    /// allocation address never aliases a prior variant.
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.variant_addr = 0;
+    }
+
+    /// Populates the cache for `variant` if not already populated for this
+    /// address within the current record.
+    #[inline]
+    pub(crate) fn ensure_populated(&mut self, variant: &InputVariant, groups: &FrequencyGroups) {
+        let addr = std::ptr::from_ref(variant) as usize;
+        if self.variant_addr == addr {
+            return;
+        }
+        self.populate_slow(variant, groups, addr);
+    }
+
+    fn populate_slow(&mut self, variant: &InputVariant, groups: &FrequencyGroups, addr: usize) {
+        self.variant_addr = addr;
+        for col in &mut self.columns {
+            col.clear();
+        }
+        self.max_af = None;
+        self.max_af_pops.clear();
+        if variant.colocated_variants.is_empty() {
+            return;
+        }
+        let rmask = reported_mask(groups);
+        let want_max_af = groups.max_af;
+        let needed_mask = rmask | if want_max_af { MAX_AF_COL_MASK } else { 0 };
+        if needed_mask == 0 {
+            return;
+        }
+        self.allele_buf.clear();
+        variant.write_display_allele(&mut self.allele_buf);
+        let allele = std::str::from_utf8(&self.allele_buf).unwrap_or("");
+        let reads_unmatched = groups.reads_unmatched();
+
+        let mut row_max: Option<(f64, String)> = None;
+        let mut row_pops: Vec<&'static str> = Vec::new();
+        let mut cv_pops: Vec<&'static str> = Vec::new();
+
+        for cv in &variant.colocated_variants {
+            if cv.frequency_strings.is_empty() {
+                continue;
+            }
+            let matched = cv.record_allele_for(allele);
+            if matched.is_none() && !reads_unmatched {
+                continue;
+            }
+            let mut per_cv: [Option<Frequency<'_>>; NUM_FREQ_COLUMNS] =
+                [const { None }; NUM_FREQ_COLUMNS];
+            let mut present_mask = 0u32;
+            for (col_name, text) in &cv.frequency_strings {
+                let Some(idx) = frequency_column_index(col_name.as_str()) else {
+                    continue;
+                };
+                let bit = 1u32 << idx;
+                if (needed_mask & bit) == 0 {
+                    continue;
+                }
+                if idx != 0 && matched.is_none() {
+                    continue;
+                }
+                if !perl_true(text) {
+                    continue;
+                }
+                if let Some(freq) = column_frequency_text(cv, matched, idx == 0, text, allele) {
+                    per_cv[idx] = Some(freq);
+                    present_mask |= bit;
+                }
+            }
+            if present_mask == 0 {
+                continue;
+            }
+            let mut cv_max = 0.0f64;
+            let mut cv_max_text = String::new();
+            cv_pops.clear();
+
+            let mut bits = present_mask;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let bit = 1u32 << idx;
+                let freq = per_cv[idx].as_ref().unwrap();
+                let mut cached_text: Option<String> = None;
+                if (rmask & bit) != 0 {
+                    let text = freq.text();
+                    if !self.columns[idx].contains(&text) {
+                        self.columns[idx].push(text.clone());
+                    }
+                    cached_text = Some(text);
+                }
+                if want_max_af && (MAX_AF_COL_MASK & bit) != 0 {
+                    let value = freq.numeric();
+                    let col_name = FREQ_COLUMN_NAMES[idx];
+                    if value > cv_max {
+                        cv_max = value;
+                        cv_max_text = cached_text.unwrap_or_else(|| freq.text());
+                        cv_pops.clear();
+                        cv_pops.push(col_name);
+                    } else if value == cv_max {
+                        if cv_pops.is_empty() {
+                            cv_max_text.clear();
+                            cv_max_text.push('0');
+                        }
+                        cv_pops.push(col_name);
+                    }
+                }
+            }
+
+            if want_max_af && !cv_pops.is_empty() {
+                match row_max {
+                    Some((current, _)) if cv_max < current => {}
+                    Some((current, _)) if cv_max == current => {
+                        row_pops.extend_from_slice(&cv_pops);
+                    }
+                    _ => {
+                        row_max = Some((cv_max, cv_max_text));
+                        row_pops.clear();
+                        row_pops.extend_from_slice(&cv_pops);
+                    }
+                }
+            }
+        }
+        if let Some((_, text)) = row_max {
+            self.max_af = Some(text);
+            self.max_af_pops = row_pops;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_column(&self, out: &mut Vec<u8>, idx: usize, sep: &str) {
+        let vals = &self.columns[idx];
+        for (i, v) in vals.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(sep.as_bytes());
+            }
+            out.extend_from_slice(v.as_bytes());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_max_af(&self, out: &mut Vec<u8>) {
+        if let Some(max) = &self.max_af {
+            out.extend_from_slice(max.as_bytes());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_max_af_pops(&self, out: &mut Vec<u8>, sep: &str) {
+        for (i, pop) in self.max_af_pops.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(sep.as_bytes());
+            }
+            out.extend_from_slice(pop.as_bytes());
+        }
+    }
 }
 
 /// The values of one frequency output field on a row: the reported frequency of
@@ -889,5 +1195,67 @@ mod tests {
         );
         assert!(FrequencyGroups::default().for_json().af_1kg);
         assert!(!FrequencyGroups::default().for_json().af);
+    }
+
+    #[test]
+    fn variant_frequency_cache_matches_reference_functions_on_edge_cases() {
+        let groups = FrequencyGroups {
+            af: true,
+            af_1kg: true,
+            af_gnomad: false,
+            af_gnomade: true,
+            af_gnomadg: true,
+            max_af: true,
+        };
+        let cv1 = known(
+            "A/G",
+            &[("G", "G")],
+            &[
+                ("AF", "A:0.25"),
+                ("AFR", "G:0.1,G:0.25:9,"),
+                ("EUR", "G:0.25"),
+                ("gnomADe_NFE", "G:0.25"),
+                ("gnomADg_AFR", "G:0"),
+                ("gnomADg", "G:0.99"),
+            ],
+        );
+        let cv2 = known(
+            "A/G",
+            &[("G", "G")],
+            &[
+                ("AF", "G:0.75"),
+                ("AFR", "G:0.25"),
+                ("gnomADg_EAS", "G:0.25"),
+            ],
+        );
+        let cv_zero = known("A/G", &[("G", "G")], &[("AFR", "G:0"), ("EUR", "G:0")]);
+        let cv_unmatched = known("A/T", &[], &[("AF", "A:0.3")]);
+
+        for variant in [
+            row("A", "G", vec![cv1, cv2]),
+            row("A", "G", vec![cv_zero]),
+            row("A", "T", vec![cv_unmatched]),
+            row("A", "G", vec![]),
+        ] {
+            let mut cache = VariantFrequencyCache::new();
+            cache.ensure_populated(&variant, &groups);
+            for (idx, &col) in FREQ_COLUMN_NAMES.iter().enumerate() {
+                let mut got = Vec::new();
+                cache.write_column(&mut got, idx, "&");
+                let expected = frequency_field(col, &variant, &groups).join("&");
+                assert_eq!(String::from_utf8(got).unwrap(), expected, "column {col}");
+            }
+            let mut got_max = Vec::new();
+            let mut got_pops = Vec::new();
+            cache.write_max_af(&mut got_max);
+            cache.write_max_af_pops(&mut got_pops, "&");
+            let (exp_max, exp_pops) = match max_af(&variant, &groups) {
+                Some((m, pops)) => (m, pops.join("&")),
+                None => (String::new(), String::new()),
+            };
+            assert_eq!(String::from_utf8(got_max).unwrap(), exp_max);
+            assert_eq!(String::from_utf8(got_pops).unwrap(), exp_pops);
+            cache.reset();
+        }
     }
 }

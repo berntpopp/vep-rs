@@ -1338,6 +1338,24 @@ impl TabixAnnotator {
     /// Returns `Ok(None)` when the reader needs the line-by-line fallback (byte
     /// column decoders, `rows_as_tabix_indexes_them`, non-start-only index, or
     /// damaged/unclosed blocks).
+    #[doc(hidden)]
+    pub fn query_windows_raw_map<T: Send>(
+        &self,
+        chr: &str,
+        windows: &[(u64, u64)],
+        parse_row: &(impl Fn(&[u8], u64, &[u8]) -> Option<T> + Sync),
+    ) -> Result<Option<Vec<T>>, PluginError> {
+        self.query_windows_map(chr, windows, &|line, start, file_chr| {
+            parse_row(line, start, file_chr.as_ref())
+        })
+    }
+
+    /// Map rows whose start lies in any of `windows` (sorted, disjoint) on `chr`
+    /// directly from raw BGZF-inflated bytes without materializing `TabixRecord`.
+    ///
+    /// Returns `Ok(None)` when the reader needs the line-by-line fallback (byte
+    /// column decoders, `rows_as_tabix_indexes_them`, non-start-only index, or
+    /// damaged/unclosed blocks).
     pub(crate) fn query_windows_map<T: Send>(
         &self,
         chr: &str,

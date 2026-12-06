@@ -26,21 +26,20 @@
 //! failure is reported by its message alone; the callers put it under the
 //! `cache` component.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{bail, Context};
+use bstr::ByteSlice;
 use noodles::csi::binning_index::index::reference_sequence::Index as ReferenceSequenceIndex;
 use noodles::csi::binning_index::Index as BinningIndexData;
 use noodles::csi::binning_index::ReferenceSequence as _;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use vep_builtins::tabix::{
-    find_index_path, BatchQueryResult, TabixAnnotator, TabixConfig, TabixRecord,
-};
+use vep_builtins::tabix::{find_index_path, TabixAnnotator, TabixConfig, TabixRecord};
 use vep_builtins::PluginError;
 use vep_core::cache_info::{CacheInfo, VariationColumns};
 use vep_core::cache_manifest::{CacheManifest, HashingReader};
@@ -67,11 +66,66 @@ struct ChromosomeFiles {
     regions: Vec<(u64, u64, PathBuf)>,
 }
 
+/// Pre-compiled slot kind for one column of `VariationColumns`, avoiding
+/// per-column string matching when parsing raw BGZF lines.
+enum ColumnSlot {
+    Chr,
+    VariationName,
+    Failed,
+    Somatic,
+    Start,
+    End,
+    AlleleString,
+    Strand,
+    ClinSig,
+    Phenotype,
+    ClinSigAllele,
+    ClinSigRefAllele,
+    ClinicalImpact,
+    Pubmed,
+    VarSynonyms,
+    Frequency(String),
+}
+
+fn compile_column_slots(columns: &VariationColumns) -> Vec<ColumnSlot> {
+    columns
+        .names()
+        .iter()
+        .map(|name| match name.as_str() {
+            "chr" => ColumnSlot::Chr,
+            "variation_name" => ColumnSlot::VariationName,
+            "failed" => ColumnSlot::Failed,
+            "somatic" => ColumnSlot::Somatic,
+            "start" => ColumnSlot::Start,
+            "end" => ColumnSlot::End,
+            "allele_string" => ColumnSlot::AlleleString,
+            "strand" => ColumnSlot::Strand,
+            "clin_sig" => ColumnSlot::ClinSig,
+            "phenotype_or_disease" => ColumnSlot::Phenotype,
+            "clin_sig_allele" => ColumnSlot::ClinSigAllele,
+            "clin_sig_ref_allele" => ColumnSlot::ClinSigRefAllele,
+            "clinical_impact" => ColumnSlot::ClinicalImpact,
+            "pubmed" => ColumnSlot::Pubmed,
+            "var_synonyms" => ColumnSlot::VarSynonyms,
+            population => ColumnSlot::Frequency(population.to_string()),
+        })
+        .collect()
+}
+
 /// One chromosome's share of a batch's prefetch on the indexed layout: the
-/// batch's merged start windows and the records whose start lies in them.
+/// batch's merged start windows and the parsed records sorted by start
+/// (preserving file order for ties).
 struct PrefetchedChromosome {
     windows: Vec<(u64, u64)>,
-    records: BatchQueryResult,
+    records: Vec<CachedVariation>,
+}
+
+impl PrefetchedChromosome {
+    fn records_in(&self, low: u64, high: u64) -> &[CachedVariation] {
+        let start_idx = self.records.partition_point(|r| r.start < low);
+        let end_idx = self.records.partition_point(|r| r.start <= high);
+        &self.records[start_idx..end_idx]
+    }
 }
 
 type ParsedRegion = (PathBuf, Arc<Vec<CachedVariation>>);
@@ -83,6 +137,13 @@ type ParsedRegion = (PathBuf, Arc<Vec<CachedVariation>>);
 pub(crate) struct Prefetch {
     indexed: FxHashMap<String, PrefetchedChromosome>,
     regions: Vec<ParsedRegion>,
+}
+
+#[cfg(test)]
+impl Prefetch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.indexed.is_empty() && self.regions.is_empty()
+    }
 }
 
 /// The parsed region files of the region layout: the ones the current batch's
@@ -139,8 +200,10 @@ impl ReadFailure {
 /// The variation files of a JSON cache, opened chromosome by chromosome.
 pub struct VariationSource {
     columns: Arc<VariationColumns>,
+    column_slots: Vec<ColumnSlot>,
     tabix: bool,
     old_maf: bool,
+    read_frequencies: bool,
     chromosomes: FxHashMap<String, ChromosomeFiles>,
     handles: RwLock<FxHashMap<String, Arc<TabixAnnotator>>>,
     regions: Mutex<RegionCache>,
@@ -205,10 +268,13 @@ impl VariationSource {
                 );
             }
         }
+        let column_slots = compile_column_slots(&columns);
         Ok(Some(Self {
             columns: Arc::new(columns),
+            column_slots,
             tabix,
             old_maf,
+            read_frequencies: true,
             chromosomes,
             handles: RwLock::new(FxHashMap::default()),
             regions: Mutex::new(RegionCache::default()),
@@ -216,6 +282,14 @@ impl VariationSource {
             opened: Mutex::new(BTreeSet::new()),
             manifest,
         }))
+    }
+
+    /// Configures whether population frequency columns are parsed into each
+    /// [`CachedVariation::frequencies`] map. Runs that never read frequencies
+    /// skip allocating that map per cached variant.
+    pub(crate) fn with_read_frequencies(mut self, read_frequencies: bool) -> Self {
+        self.read_frequencies = read_frequencies;
+        self
     }
 
     /// Opens the variation files of the JSON cache at `json_cache_dir`, reading
@@ -355,18 +429,33 @@ impl VariationSource {
             windows.sort_unstable();
             let windows = merge_windows(&windows);
             let handle = self.handle(chr, path)?;
-            let windows_per_run = windows.len().div_ceil(rayon::current_num_threads().max(1));
-            let queried: Vec<Vec<TabixRecord>> = windows
-                .par_chunks(windows_per_run.max(1))
-                .map(|run| handle.query_windows(chr, run))
-                .collect::<Result<_, PluginError>>()
+            let mapped = handle
+                .query_windows_raw_map(chr, &windows, &|line, _start, file_chr| {
+                    parse_raw_tabix_line(
+                        &self.column_slots,
+                        line,
+                        file_chr,
+                        self.old_maf,
+                        self.read_frequencies,
+                    )
+                })
                 .map_err(|error| cache_file_error(error, format!("reading {}", path.display())))?;
-            let mut by_start: BTreeMap<u64, Vec<TabixRecord>> = BTreeMap::new();
-            for record in queried.into_iter().flatten() {
-                by_start.entry(record.start).or_default().push(record);
-            }
-            let records =
-                BatchQueryResult::from_records(HashMap::from([(chr.to_string(), by_start)]));
+            let mut records: Vec<CachedVariation> = match mapped {
+                Some(records) => records,
+                None => {
+                    let windows_per_run =
+                        windows.len().div_ceil(rayon::current_num_threads().max(1));
+                    let queried: Vec<Vec<TabixRecord>> = windows
+                        .par_chunks(windows_per_run.max(1))
+                        .map(|run| handle.query_windows(chr, run))
+                        .collect::<Result<_, PluginError>>()
+                        .map_err(|error| {
+                            cache_file_error(error, format!("reading {}", path.display()))
+                        })?;
+                    self.parse_tabix_records(queried.iter().flatten())
+                }
+            };
+            records.sort_by_key(|r| r.start);
             prefetched.insert(chr.to_string(), PrefetchedChromosome { windows, records });
         }
         Ok(Prefetch {
@@ -518,7 +607,7 @@ impl VariationSource {
         let prefetched = self.prefetched.read().unwrap();
         if let Some(chromosome) = prefetched.get(chr) {
             if windows_cover(&chromosome.windows, low, high) {
-                return Ok(self.parse_tabix_records(chromosome.records.lookup(chr, low, high)));
+                return Ok(chromosome.records_in(low, high).to_vec());
             }
         }
         drop(prefetched);
@@ -846,6 +935,141 @@ pub(crate) fn karyotype_rank(chr: &str) -> (u8, u64, &str) {
 fn region_span(name: &str) -> Option<(u64, u64)> {
     let (start, end) = name.strip_suffix("_var.gz")?.split_once('-')?;
     Some((start.parse().ok()?, end.parse().ok()?))
+}
+
+/// Parses one raw BGZF-inflated tab-delimited `all_vars.gz` line directly into
+/// a [`CachedVariation`] without allocating intermediate `TabixRecord` strings.
+///
+/// Mirrors [`TabixAnnotator`]'s line trimming (trailing ASCII whitespace on the
+/// line, matching `keep_trailing_whitespace = false`), chromosome check against
+/// `file_chr`, lossy UTF-8 decoding, and [`parse_record`]'s field rules.
+fn parse_raw_tabix_line(
+    slots: &[ColumnSlot],
+    raw_line: &[u8],
+    file_chr: &[u8],
+    old_maf: bool,
+    read_frequencies: bool,
+) -> Option<CachedVariation> {
+    // Match `TabixAnnotator::parse_line_with_start` (`trim_end` on UTF-8 /
+    // ASCII whitespace when `keep_trailing_whitespace` is false).
+    let mut line = raw_line;
+    while let Some(&last) = line.last() {
+        if last.is_ascii_whitespace() {
+            line = &line[..line.len() - 1];
+        } else {
+            break;
+        }
+    }
+    if line.is_empty() || line[0] == b'#' {
+        return None;
+    }
+    // Verify chromosome (column 0) matches `file_chr` before allocating.
+    let first_tab = line.find_byte(b'\t');
+    let chr_bytes = match first_tab {
+        Some(pos) => &line[..pos],
+        None => line,
+    };
+    if chr_bytes != file_chr {
+        return None;
+    }
+
+    let mut record = CachedVariation::default();
+    record.strand = 1;
+    let mut clinvar = ClinVarDetail::default();
+    let mut has_clinvar = false;
+    let mut start = None;
+    let mut end = None;
+
+    // Drop trailing empty tab-separated cells, matching `written` in
+    // `parse_record`.
+    let mut effective = line;
+    while effective.last() == Some(&b'\t') {
+        effective = &effective[..effective.len() - 1];
+    }
+
+    let mut rest = effective;
+    let mut done = false;
+    for slot in slots {
+        if done {
+            break;
+        }
+        let cell = match rest.find_byte(b'\t') {
+            Some(pos) => {
+                let c = &rest[..pos];
+                rest = &rest[pos + 1..];
+                c
+            }
+            None => {
+                done = true;
+                rest
+            }
+        };
+        if cell == b"." {
+            continue;
+        }
+        if cell.is_empty()
+            && !matches!(slot, ColumnSlot::ClinSigAllele | ColumnSlot::ClinicalImpact)
+        {
+            continue;
+        }
+        if !read_frequencies && matches!(slot, ColumnSlot::Frequency(_)) {
+            continue;
+        }
+        let value = match std::str::from_utf8(cell) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(cell),
+        };
+        match slot {
+            ColumnSlot::Chr => record.chr = Some(value.into_owned()),
+            ColumnSlot::VariationName => record.variation_name = value.into_owned(),
+            ColumnSlot::Failed => record.failed = value.parse().unwrap_or(0),
+            ColumnSlot::Somatic => record.somatic = value.parse().unwrap_or(0),
+            ColumnSlot::Start => start = value.parse().ok(),
+            ColumnSlot::End => end = value.parse().ok().filter(|&e| e != 0),
+            ColumnSlot::AlleleString => record.allele_string = value.into_owned(),
+            ColumnSlot::Strand => {
+                record.strand = value
+                    .parse()
+                    .ok()
+                    .filter(|&strand| strand != 0)
+                    .unwrap_or(1);
+            }
+            ColumnSlot::ClinSig => record.clin_sig = Some(value.into_owned()),
+            ColumnSlot::Phenotype => record.phenotype_or_disease = value.parse().unwrap_or(0),
+            ColumnSlot::ClinSigAllele => {
+                clinvar.clin_sig_allele = Some(value.into_owned());
+                has_clinvar = true;
+            }
+            ColumnSlot::ClinSigRefAllele => {
+                clinvar.clin_sig_ref_allele = Some(value.into_owned());
+                has_clinvar = true;
+            }
+            ColumnSlot::ClinicalImpact => {
+                clinvar.clinical_impact = Some(value.into_owned());
+                has_clinvar = true;
+            }
+            ColumnSlot::Pubmed => record.pubmed = Some(value.into_owned()),
+            ColumnSlot::VarSynonyms => record.var_synonyms = Some(value.into_owned()),
+            ColumnSlot::Frequency(population) => {
+                record
+                    .frequencies
+                    .insert(population.clone(), value.into_owned());
+            }
+        }
+    }
+    record.start = start?;
+    record.end = end.unwrap_or(record.start);
+    if has_clinvar {
+        record.clinvar = Some(Box::new(clinvar));
+    }
+    if old_maf && read_frequencies {
+        for population in OLD_MAF_POPULATIONS {
+            if let Some(value) = record.frequencies.get_mut(population) {
+                *value = old_maf_rewrite(value);
+            }
+        }
+    }
+    Some(record)
 }
 
 /// Parses one record's fields into a variant, as
@@ -1356,7 +1580,7 @@ mod tests {
             assert_eq!(prefetched["21"].windows, [(500, 501), (899, 901)]);
             // rs_mid starts inside the first window, so it is in memory; the
             // SNV's window begins one base before it and reads the file.
-            assert_eq!(prefetched["21"].records.lookup("21", 500, 500).len(), 1);
+            assert_eq!(prefetched["21"].records_in(500, 500).len(), 1);
         }
         let prefetched: Vec<Vec<CachedVariation>> = variants
             .iter()
@@ -2237,5 +2461,44 @@ mod tests {
             .records_overlapping("21", 44195140, 44195140)
             .unwrap();
         assert_eq!(records[0].frequencies["AFR"], "0.2852");
+    }
+
+    #[test]
+    fn parse_raw_tabix_line_matches_parse_record_on_edge_cases() {
+        let cols = columns(GRCH38_COLS);
+        let slots = compile_column_slots(&cols);
+        let cases = [
+            RS2838519,
+            RS142566111,
+            RS1555869995,
+            RS759281545,
+            RS782416306,
+            // Short line ending in `.` must not invent empty clin_sig_allele.
+            "21\trs_short\t.\t.\t100\t.",
+            // Trailing tabs and CR/LF.
+            "21\trs_trail\t.\t.\t200\t.\tA/G\t.\t\t\r\n",
+            // Explicit empty clin_sig_allele inside the line before a non-empty cell.
+            "21\trs_empty_csa\t.\t.\t300\t.\tA/G\t.\t.\t.\t\tA\t\t12345",
+        ];
+        for old_maf in [false, true] {
+            for raw in cases {
+                let trimmed = raw.trim_end();
+                let fields: Vec<&str> = trimmed.split('\t').collect();
+                let expected = parse_record(&cols, &fields, old_maf);
+                let got = parse_raw_tabix_line(&slots, raw.as_bytes(), b"21", old_maf, true);
+                assert_eq!(got, expected, "old_maf={old_maf} line={raw:?}");
+            }
+        }
+        // Wrong chromosome is rejected before parsing.
+        assert!(parse_raw_tabix_line(&slots, RS2838519.as_bytes(), b"22", false, true).is_none());
+        // read_frequencies = false omits frequencies while keeping non-frequency fields.
+        let no_freq =
+            parse_raw_tabix_line(&slots, RS2838519.as_bytes(), b"21", false, false).unwrap();
+        assert_eq!(no_freq.variation_name, "rs2838519");
+        assert!(no_freq.frequencies.is_empty());
+        assert_eq!(
+            no_freq.pubmed.as_deref(),
+            Some("21297633,21102463,20217071,23028907,26084578,24480412,23598818,23522783")
+        );
     }
 }

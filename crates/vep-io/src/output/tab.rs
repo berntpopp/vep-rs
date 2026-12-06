@@ -17,6 +17,7 @@ use vep_core::variant::InputVariant;
 use crate::error::IoError;
 
 use super::fields::{self, FieldOptions, PLUGIN_LIST_SEPARATOR};
+use super::frequency::{FrequencyGroups, VariantFrequencyCache};
 use super::OutputFormatter;
 
 #[derive(Clone, Copy)]
@@ -24,6 +25,7 @@ struct TabCompiledColumn {
     compiled: fields::CompiledField,
     plugin_is_list: bool,
     always_clean: bool,
+    can_write_empty_core: bool,
 }
 
 /// Tab output formatter.
@@ -33,6 +35,7 @@ pub struct TabOutputFormatter {
     compiled: Vec<TabCompiledColumn>,
     /// Column names indexed for two-phase plugin value lookup.
     plugin_columns: fields::PluginColumns,
+    freq_groups: FrequencyGroups,
     options: FieldOptions,
     header_lines: Vec<String>,
     no_headers: bool,
@@ -63,14 +66,17 @@ impl TabOutputFormatter {
                     compiled: comp,
                     plugin_is_list: fields::plugin_value_is_a_list(c),
                     always_clean,
+                    can_write_empty_core: fields::can_write_empty_core_field(c),
                 }
             })
             .collect();
         let plugin_columns = fields::PluginColumns::new(&columns, &options);
+        let freq_groups = options.frequency_groups();
         Self {
             columns,
             compiled,
             plugin_columns,
+            freq_groups,
             options,
             header_lines,
             no_headers,
@@ -102,111 +108,139 @@ pub fn render_tab_record<'a>(
         return;
     }
     fields::record_rows_into(record, rows);
-    let mut stack_pv = [None; 128];
-    let mut heap_pv;
-    let pv_len = formatter.plugin_columns.len();
-    let plugin_values: &mut [Option<&'a str>] = if pv_len <= stack_pv.len() {
-        &mut stack_pv[..pv_len]
-    } else {
-        heap_pv = vec![None; pv_len];
-        &mut heap_pv
-    };
-    let mut cached_variant: Option<(*const InputVariant, RowKind, bool)> = None;
-    let mut variant_has_plugins = false;
-    let mut saved_overrides: Vec<(usize, Option<&'a str>)> = Vec::new();
-    for &(variant, tc) in rows.iter() {
-        let summary_row = tc.is_none() && variant.summary_terms.is_some();
-        let kind = RowKind::of_row(tc.map(|x| x.feature_type));
-        let key = (variant as *const InputVariant, kind, summary_row);
-        if cached_variant != Some(key) {
-            variant_has_plugins = formatter.plugin_columns.fill_variant_slice(
-                plugin_values,
-                variant,
-                kind,
-                summary_row,
-            );
-            cached_variant = Some(key);
-        }
-        let row_has_plugins =
-            formatter
-                .plugin_columns
-                .overlay_row_slice(plugin_values, tc, &mut saved_overrides);
-        let has_plugins = variant_has_plugins || row_has_plugins;
-        let no_custom = variant.custom_annotations.is_empty();
-        for (i, col) in formatter.compiled.iter().enumerate() {
-            if i > 0 {
-                out.push(b'\t');
+    thread_local! {
+        static FREQ_CACHE: std::cell::RefCell<VariantFrequencyCache> =
+            std::cell::RefCell::new(VariantFrequencyCache::new());
+    }
+    FREQ_CACHE.with(|cell| {
+        let mut freq_cache = cell.borrow_mut();
+        freq_cache.reset();
+        let mut stack_pv = [None; 128];
+        let mut heap_pv;
+        let pv_len = formatter.plugin_columns.len();
+        let plugin_values: &mut [Option<&'a str>] = if pv_len <= stack_pv.len() {
+            &mut stack_pv[..pv_len]
+        } else {
+            heap_pv = vec![None; pv_len];
+            &mut heap_pv
+        };
+        let mut cached_variant: Option<(*const InputVariant, RowKind, bool)> = None;
+        let mut variant_has_plugins = false;
+        let mut saved_overrides: Vec<(usize, Option<&'a str>)> = Vec::new();
+        for &(variant, tc) in rows.iter() {
+            let summary_row = tc.is_none() && variant.summary_terms.is_some();
+            let kind = RowKind::of_row(tc.map(|x| x.feature_type));
+            let key = (variant as *const InputVariant, kind, summary_row);
+            if cached_variant != Some(key) {
+                variant_has_plugins = formatter.plugin_columns.fill_variant_slice(
+                    plugin_values,
+                    variant,
+                    kind,
+                    summary_row,
+                );
+                cached_variant = Some(key);
             }
-            if matches!(col.compiled, fields::CompiledField::Unproduced) {
-                out.push(b'-');
-                continue;
-            }
-            let start = out.len();
-            let pv = if has_plugins {
-                formatter.plugin_columns.value(plugin_values, i)
-            } else {
-                None
-            };
-            if let Some(value) = pv {
-                if col.plugin_is_list {
-                    fields::push_joined(out, value.split(PLUGIN_LIST_SEPARATOR), ",");
-                } else {
-                    out.extend_from_slice(value.as_bytes());
+            let row_has_plugins =
+                formatter
+                    .plugin_columns
+                    .overlay_row_slice(plugin_values, tc, &mut saved_overrides);
+            let has_plugins = variant_has_plugins || row_has_plugins;
+            let no_custom = variant.custom_annotations.is_empty();
+            for (i, col) in formatter.compiled.iter().enumerate() {
+                if i > 0 {
+                    out.push(b'\t');
                 }
-            } else if matches!(col.compiled, fields::CompiledField::PurePlugin) && no_custom {
-                out.push(b'-');
-                continue;
-            } else if !summary_row {
-                match col.compiled {
-                    fields::CompiledField::Core(core) => {
-                        fields::write_fast_core_field(
-                            out,
-                            core,
-                            variant,
-                            tc,
-                            &formatter.options,
-                            ",",
-                        );
+                if matches!(col.compiled, fields::CompiledField::Unproduced) {
+                    out.push(b'-');
+                    continue;
+                }
+                let start = out.len();
+                let pv = if has_plugins {
+                    formatter.plugin_columns.value(plugin_values, i)
+                } else {
+                    None
+                };
+                if let Some(value) = pv {
+                    if col.plugin_is_list {
+                        fields::push_joined(out, value.split(PLUGIN_LIST_SEPARATOR), ",");
+                    } else {
+                        out.extend_from_slice(value.as_bytes());
                     }
-                    _ => {
-                        fields::write_field_value_without_plugin(
-                            out,
+                } else if matches!(col.compiled, fields::CompiledField::PurePlugin) && no_custom {
+                    out.push(b'-');
+                    continue;
+                } else if !summary_row {
+                    match col.compiled {
+                        fields::CompiledField::Core(core) => {
+                            fields::write_fast_core_field(
+                                out,
+                                core,
+                                variant,
+                                tc,
+                                &formatter.options,
+                                ",",
+                            );
+                        }
+                        fields::CompiledField::Frequency(idx) => {
+                            if !variant.colocated_variants.is_empty() {
+                                freq_cache.ensure_populated(variant, &formatter.freq_groups);
+                                freq_cache.write_column(out, idx, ",");
+                            }
+                        }
+                        fields::CompiledField::MaxAf => {
+                            if !variant.colocated_variants.is_empty() {
+                                freq_cache.ensure_populated(variant, &formatter.freq_groups);
+                                freq_cache.write_max_af(out);
+                            }
+                        }
+                        fields::CompiledField::MaxAfPops => {
+                            if !variant.colocated_variants.is_empty() {
+                                freq_cache.ensure_populated(variant, &formatter.freq_groups);
+                                freq_cache.write_max_af_pops(out, ",");
+                            }
+                        }
+                        _ => {
+                            fields::write_field_value_without_plugin(
+                                out,
+                                &formatter.columns[i],
+                                variant,
+                                tc,
+                                &formatter.options,
+                                ",",
+                            );
+                        }
+                    }
+                } else {
+                    fields::write_field_value_without_plugin(
+                        out,
+                        &formatter.columns[i],
+                        variant,
+                        tc,
+                        &formatter.options,
+                        ",",
+                    );
+                }
+                if out.len() == start {
+                    if (pv.is_none() && no_custom && !col.can_write_empty_core)
+                        || !fields::empty_value_is_written(
                             &formatter.columns[i],
                             variant,
                             tc,
                             &formatter.options,
-                            ",",
-                        );
+                        )
+                    {
+                        out.push(b'-');
                     }
+                } else if !col.always_clean || summary_row || pv.is_some() {
+                    fields::percent_encode_control_bytes(out, start);
                 }
-            } else {
-                fields::write_field_value_without_plugin(
-                    out,
-                    &formatter.columns[i],
-                    variant,
-                    tc,
-                    &formatter.options,
-                    ",",
-                );
             }
-            if out.len() == start {
-                if !fields::empty_value_is_written(
-                    &formatter.columns[i],
-                    variant,
-                    tc,
-                    &formatter.options,
-                ) {
-                    out.push(b'-');
-                }
-            } else if !col.always_clean || summary_row || pv.is_some() {
-                fields::percent_encode_control_bytes(out, start);
+            out.push(b'\n');
+            if !saved_overrides.is_empty() {
+                fields::PluginColumns::restore_row_slice(plugin_values, &mut saved_overrides);
             }
         }
-        out.push(b'\n');
-        if !saved_overrides.is_empty() {
-            fields::PluginColumns::restore_row_slice(plugin_values, &mut saved_overrides);
-        }
-    }
+    });
 }
 
 impl OutputFormatter for TabOutputFormatter {

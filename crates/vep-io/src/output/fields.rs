@@ -598,19 +598,96 @@ fn custom_sources_declare(field: &str, sources: &[CustomSourceInfo]) -> bool {
     })
 }
 
+/// Whether `field` is a non-frequency, non-`SOURCE` flag field from
+/// `FLAG_FIELD_GROUPS`. O(1) match avoids scanning `FLAG_FIELD_GROUPS` on every
+/// custom column of every row.
+#[inline]
+fn is_non_freq_non_source_flag_field(field: &str) -> bool {
+    matches!(
+        field,
+        "IND"
+            | "ZYG"
+            | "ALLELE_NUM"
+            | "REF_ALLELE"
+            | "UPLOADED_ALLELE"
+            | "IMPACT"
+            | "DISTANCE"
+            | "STRAND"
+            | "FLAGS"
+            | "PICK"
+            | "VARIANT_CLASS"
+            | "MINIMISED"
+            | "SPDI"
+            | "GA4GH_VRS"
+            | "CLINVAR_SOMATIC_CLASSIFICATION"
+            | "SYMBOL"
+            | "SYMBOL_SOURCE"
+            | "HGNC_ID"
+            | "BIOTYPE"
+            | "CANONICAL"
+            | "MANE"
+            | "MANE_SELECT"
+            | "MANE_PLUS_CLINICAL"
+            | "TSL"
+            | "GENCODE_PRIMARY"
+            | "APPRIS"
+            | "CCDS"
+            | "ENSP"
+            | "SWISSPROT"
+            | "TREMBL"
+            | "UNIPARC"
+            | "UNIPROT_ISOFORM"
+            | "RefSeq"
+            | "REFSEQ_MATCH"
+            | "REFSEQ_OFFSET"
+            | "GIVEN_REF"
+            | "USED_REF"
+            | "BAM_EDIT"
+            | "GENE_PHENO"
+            | "NEAREST"
+            | "AMBIGUITY"
+            | "SIFT"
+            | "PolyPhen"
+            | "EXON"
+            | "INTRON"
+            | "DOMAINS"
+            | "miRNA"
+            | "HGVSc"
+            | "HGVSp"
+            | "HGVS_OFFSET"
+            | "HGVSg"
+            | "MAX_AF"
+            | "MAX_AF_POPS"
+            | "FREQS"
+            | "CLIN_SIG"
+            | "SOMATIC"
+            | "PHENO"
+            | "PUBMED"
+            | "SV"
+            | "CHECK_REF"
+            | "OverlapBP"
+            | "OverlapPC"
+            | "SHIFT_LENGTH"
+            | "VAR_SYNONYMS"
+            | "MOTIF_NAME"
+            | "MOTIF_POS"
+            | "HIGH_INF_POS"
+            | "MOTIF_SCORE_CHANGE"
+            | "TRANSCRIPTION_FACTORS"
+            | "CELL_TYPE"
+    )
+}
+
 /// Whether `field` is a flag field that a `--custom` source of the
 /// configuration declares as a key of its own and that the field table reads
 /// through `write_core_field_value`: every flag field but a frequency column,
 /// whose arm lists the source's values before the frequencies, and `SOURCE`,
 /// whose arm reads the source's names itself.
+#[inline]
 fn custom_key_spells_a_flag_field(field: &str, options: &FieldOptions) -> bool {
     !options.custom_sources.is_empty()
+        && is_non_freq_non_source_flag_field(field)
         && custom_sources_declare(field, &options.custom_sources)
-        && field != "SOURCE"
-        && frequency::frequency_column(field).is_none()
-        && FLAG_FIELD_GROUPS
-            .iter()
-            .any(|group| group.fields.contains(&field))
 }
 
 /// Whether the value [`write_field_value`] writes under `field` on the row is
@@ -3009,15 +3086,8 @@ pub fn position_column(position: Option<&str>, total: Option<u32>) -> String {
 /// `colocated_variants` instead; a field a plugin declares under one of these
 /// names is on an entry where the plugin wrote it
 /// ([`value_is_held_by_no_json_row`]).
+#[inline]
 pub fn colocated_field(field: &str) -> bool {
-    const FREQUENCY_GROUPS: [&str; 6] = [
-        "af",
-        "af_1kg",
-        "af_gnomad",
-        "af_gnomade",
-        "af_gnomadg",
-        "max_af",
-    ];
     matches!(
         field,
         "Existing_variation"
@@ -3028,9 +3098,36 @@ pub fn colocated_field(field: &str) -> bool {
             | "VAR_SYNONYMS"
             | "CLINVAR_SOMATIC_CLASSIFICATION"
             | "FREQS"
-    ) || FLAG_FIELD_GROUPS
-        .iter()
-        .any(|group| FREQUENCY_GROUPS.contains(&group.flag) && group.fields.contains(&field))
+            | "AF"
+            | "AFR_AF"
+            | "AMR_AF"
+            | "EAS_AF"
+            | "EUR_AF"
+            | "SAS_AF"
+            | "gnomADe_AF"
+            | "gnomADe_AFR_AF"
+            | "gnomADe_AMR_AF"
+            | "gnomADe_ASJ_AF"
+            | "gnomADe_EAS_AF"
+            | "gnomADe_FIN_AF"
+            | "gnomADe_MID_AF"
+            | "gnomADe_NFE_AF"
+            | "gnomADe_REMAINING_AF"
+            | "gnomADe_SAS_AF"
+            | "gnomADg_AF"
+            | "gnomADg_AFR_AF"
+            | "gnomADg_AMI_AF"
+            | "gnomADg_AMR_AF"
+            | "gnomADg_ASJ_AF"
+            | "gnomADg_EAS_AF"
+            | "gnomADg_FIN_AF"
+            | "gnomADg_MID_AF"
+            | "gnomADg_NFE_AF"
+            | "gnomADg_REMAINING_AF"
+            | "gnomADg_SAS_AF"
+            | "MAX_AF"
+            | "MAX_AF_POPS"
+    )
 }
 
 /// One co-located variant column of a row, as `add_colocated_variant_info`
@@ -3498,16 +3595,47 @@ fn variant_plugin_value_prints_on_kinds(
                 .any(|key| key == field))
 }
 
+/// Whether a core field (with no plugin value and no `--custom` annotations)
+/// can ever produce a written empty cell under [`empty_value_is_written`].
+#[inline]
+pub(crate) fn can_write_empty_core_field(field: &str) -> bool {
+    matches!(
+        field,
+        "TRANSCRIPTION_FACTORS"
+            | "CELL_TYPE"
+            | "NEAREST"
+            | "REF_ALLELE"
+            | "CLINVAR_SOMATIC_CLASSIFICATION"
+    )
+}
+
+/// Bitmask encoding for `Option<&[RowKind]>` in [`PluginColumns`]: `0x80` means
+/// unrestricted (`None`), otherwise bits 0..3 represent the four [`RowKind`]s.
+const ROW_KIND_UNRESTRICTED: u8 = 0x80;
+
+#[inline]
+fn row_kind_bit(kind: RowKind) -> u8 {
+    match kind {
+        RowKind::Transcript => 1 << 0,
+        RowKind::RegulatoryFeature => 1 << 1,
+        RowKind::MotifFeature => 1 << 2,
+        RowKind::Intergenic => 1 << 3,
+        _ => 1 << 4,
+    }
+}
+
 /// The columns of a writer by name, built once, so a row's plugin values are
 /// read by walking the row's and the variant's plugin maps once
-/// ([`PluginColumns::fill_slice`]) rather than by asking both maps for every column.
+/// ([`PluginColumns::fill_variant_slice`]) rather than by asking both maps for every column.
 pub(crate) struct PluginColumns {
-    /// Each distinct column name; its index is the name's slot.
-    names: indexmap::IndexSet<String, rustc_hash::FxBuildHasher>,
+    /// Each distinct column name to its slot index (direct hash map, no
+    /// indirect `IndexSet` bucket lookup).
+    names: rustc_hash::FxHashMap<Box<str>, usize>,
     /// Per column, the slot of its name: a name listed twice has one slot.
     slots: Vec<usize>,
-    /// Per slot, the name's entry of [`FieldOptions::plugin_row_kinds`].
-    kinds: Vec<Option<Vec<RowKind>>>,
+    /// Per slot, bitmask of allowed [`RowKind`]s (`ROW_KIND_UNRESTRICTED` when
+    /// absent from [`FieldOptions::plugin_row_kinds`]).
+    kinds: Vec<u8>,
 }
 
 /// Whether `field` is purely a plugin column (never filled by core fields,
@@ -3613,14 +3741,24 @@ impl PluginColumns {
     }
 
     pub(crate) fn new(columns: &[String], options: &FieldOptions) -> Self {
-        let mut names = indexmap::IndexSet::default();
+        let mut names = rustc_hash::FxHashMap::default();
+        let mut kinds = Vec::new();
         let slots = columns
             .iter()
-            .map(|column| names.insert_full(column.clone()).0)
-            .collect();
-        let kinds = names
-            .iter()
-            .map(|name| options.plugin_row_kinds.get(name).cloned())
+            .map(|column| {
+                if let Some(&slot) = names.get(column.as_str()) {
+                    slot
+                } else {
+                    let slot = names.len();
+                    names.insert(Box::from(column.as_str()), slot);
+                    let mask = match options.plugin_row_kinds.get(column) {
+                        None => ROW_KIND_UNRESTRICTED,
+                        Some(list) => list.iter().fold(0u8, |m, &k| m | row_kind_bit(k)),
+                    };
+                    kinds.push(mask);
+                    slot
+                }
+            })
             .collect();
         Self {
             names,
@@ -3643,11 +3781,18 @@ impl PluginColumns {
         if summary_row || variant.plugin_data.is_empty() {
             return false;
         }
+        let kind_bit = row_kind_bit(kind);
+        let check_intergenic_keys =
+            kind != RowKind::Intergenic && !variant.intergenic_row_plugin_keys.is_empty();
         let mut any = false;
         for (key, value) in &variant.plugin_data {
-            if let Some(slot) = self.names.get_index_of(key.as_str()) {
-                let kinds = self.kinds[slot].as_deref();
-                if variant_plugin_value_prints_on_kinds(key, variant, kind, kinds) {
+            if let Some(&slot) = self.names.get(key.as_str()) {
+                let mask = self.kinds[slot];
+                let kind_ok = mask == ROW_KIND_UNRESTRICTED || (mask & kind_bit) != 0;
+                if kind_ok
+                    && (!check_intergenic_keys
+                        || !variant.intergenic_row_plugin_keys.iter().any(|k| k == key))
+                {
                     values[slot] = Some(value.as_str());
                     any = true;
                 }
@@ -3675,7 +3820,7 @@ impl PluginColumns {
         }
         let mut any = false;
         for (key, value) in &row.plugin_data {
-            if let Some(slot) = self.names.get_index_of(key.as_str()) {
+            if let Some(&slot) = self.names.get(key.as_str()) {
                 saved.push((slot, values[slot]));
                 values[slot] = Some(value.as_str());
                 any = true;
@@ -3874,6 +4019,13 @@ pub(crate) enum CompiledField {
     PurePlugin,
     /// Core field with no custom-key or unflagged-plugin collision.
     Core(FastCoreField),
+    /// Cached co-located frequency column (`0..frequency::NUM_FREQ_COLUMNS`),
+    /// with no custom-key or unflagged-plugin collision.
+    Frequency(usize),
+    /// Cached `MAX_AF` column with no custom-key or unflagged-plugin collision.
+    MaxAf,
+    /// Cached `MAX_AF_POPS` column with no custom-key or unflagged-plugin collision.
+    MaxAfPops,
     /// General fallback to [`write_field_value_without_plugin`].
     Fallback,
 }
@@ -3892,6 +4044,19 @@ pub(crate) fn compile_field(field: &str, options: &FieldOptions) -> CompiledFiel
     {
         if let Some(core) = FastCoreField::from_name(field) {
             return CompiledField::Core(core);
+        }
+        if field == "MAX_AF" {
+            return CompiledField::MaxAf;
+        }
+        if field == "MAX_AF_POPS" {
+            return CompiledField::MaxAfPops;
+        }
+        if !custom_sources_declare(field, &options.custom_sources) {
+            if let Some(col) = frequency::frequency_column(field) {
+                if let Some(idx) = frequency::frequency_column_index(col) {
+                    return CompiledField::Frequency(idx);
+                }
+            }
         }
     }
     CompiledField::Fallback
@@ -14872,5 +15037,39 @@ mod tests {
         }
         assert!(is_pure_plugin_field("CADD_PHRED", &options));
         assert!(is_pure_plugin_field("SpliceAI_pred_DS_AG", &options));
+    }
+
+    #[test]
+    fn fast_field_predicates_match_flag_field_groups_exhaustively() {
+        const FREQ_FLAGS: [&str; 6] = [
+            "af",
+            "af_1kg",
+            "af_gnomad",
+            "af_gnomade",
+            "af_gnomadg",
+            "max_af",
+        ];
+        for group in FLAG_FIELD_GROUPS {
+            for &field in group.fields {
+                let expected_non_freq_non_source =
+                    field != "SOURCE" && frequency::frequency_column(field).is_none();
+                assert_eq!(
+                    is_non_freq_non_source_flag_field(field),
+                    expected_non_freq_non_source,
+                    "flag field {field} mismatch"
+                );
+                if FREQ_FLAGS.contains(&group.flag) {
+                    assert!(
+                        colocated_field(field),
+                        "frequency field {field} must be colocated"
+                    );
+                }
+            }
+        }
+        assert!(!is_non_freq_non_source_flag_field("SOURCE"));
+        assert!(!is_non_freq_non_source_flag_field("AF"));
+        assert!(!is_non_freq_non_source_flag_field("ClinVar"));
+        assert!(can_write_empty_core_field("NEAREST"));
+        assert!(!can_write_empty_core_field("HGVSc"));
     }
 }

@@ -106,12 +106,13 @@
 //! the `GC_TO_GT_DONOR` filter and the `NON_CAN_SPLICE` and `NAGNAG_SITE`
 //! flags; without it those checks are skipped.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use bigtools::utils::file::reopen::Reopen;
 use bigtools::{BBIReadError, BigWigRead};
 use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 use tracing::{info, warn};
 
 use super::parse_rank_of_total;
@@ -525,6 +526,63 @@ impl LofteePlugin {
     }
 }
 
+/// Number of independent shards in [`SumCache`]; keeps 48-thread ClinVar runs
+/// off a single global lock.
+const SUM_CACHE_SHARDS: usize = 64;
+
+type SumShard = FxHashMap<Box<str>, FxHashMap<(u64, u64), f64>>;
+
+/// Sharded batch cache of per-interval GERP sums, indexed by `(chr, lo, hi)`
+/// without allocating on lookup hits.
+struct SumCache {
+    shards: [RwLock<SumShard>; SUM_CACHE_SHARDS],
+}
+
+impl SumCache {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(FxHashMap::default())),
+        }
+    }
+
+    #[inline]
+    fn shard_index(lo: u64, hi: u64) -> usize {
+        ((lo ^ hi.rotate_left(17)) as usize) & (SUM_CACHE_SHARDS - 1)
+    }
+
+    fn get(&self, chr: &str, lo: u64, hi: u64) -> Option<f64> {
+        let shard = self.shards[Self::shard_index(lo, hi)]
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        shard
+            .get(chr)
+            .and_then(|ranges| ranges.get(&(lo, hi)))
+            .copied()
+    }
+
+    fn insert(&self, chr: &str, lo: u64, hi: u64, sum: f64) {
+        let mut shard = self.shards[Self::shard_index(lo, hi)]
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(ranges) = shard.get_mut(chr) {
+            ranges.insert((lo, hi), sum);
+        } else {
+            let mut ranges = FxHashMap::default();
+            ranges.insert((lo, hi), sum);
+            shard.insert(Box::from(chr), ranges);
+        }
+    }
+
+    fn clear(&self) {
+        for shard in &self.shards {
+            shard
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
+    }
+}
+
 /// The GERP source opened once at `init` and read on every stop-gained or
 /// frameshift row, so a broken path fails at init instead of silently
 /// disabling END_TRUNC for the whole run, and the tabix index and the bigWig
@@ -540,16 +598,19 @@ struct GerpReader {
     /// The batch's interval sums by chromosome and 1-based range: a transcript's
     /// rows and the variants of one gene walk the same exons, and a sum depends
     /// on its interval alone. Cleared at each batch.
-    sums: Mutex<HashMap<(String, u64, u64), f64>>,
+    sums: SumCache,
 }
 
 /// The GERP source's open file, per format.
 enum GerpData {
     /// `BigWigRead::get_interval` takes `&mut self` and the plugin is queried
     /// through `&self` from several threads at once, so each walk checks out
-    /// an idle reader, the one opened at `init` first, or opens the file again
-    /// when none is idle, and returns it after.
-    BigWig(Mutex<Vec<BigWigRead<BigWigHandle>>>),
+    /// an idle reader or reopens from the cached header template without
+    /// re-parsing the bigWig header from disk, and returns it after.
+    BigWig {
+        template: Box<Mutex<BigWigRead<BigWigHandle>>>,
+        idle: Mutex<Vec<BigWigRead<BigWigHandle>>>,
+    },
     /// Queried through `&self`, as every tabix-backed plugin queries its file.
     TabixTsv(Box<TabixAnnotator>),
 }
@@ -564,13 +625,11 @@ impl GerpReader {
         hi: u64,
         read: impl FnOnce() -> Result<f64, GerpReadFailure>,
     ) -> Result<f64, GerpReadFailure> {
-        let key = (chr.to_string(), lo, hi);
-        let sums = || self.sums.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(sum) = sums().get(&key) {
-            return Ok(*sum);
+        if let Some(sum) = self.sums.get(chr, lo, hi) {
+            return Ok(sum);
         }
         let sum = read()?;
-        sums().insert(key, sum);
+        self.sums.insert(chr, lo, hi, sum);
         Ok(sum)
     }
 
@@ -587,7 +646,10 @@ impl GerpReader {
         }
         let data = match source {
             GerpSource::BigWig(_) => open_bigwig(path)
-                .map(|reader| GerpData::BigWig(Mutex::new(vec![reader])))
+                .map(|reader| GerpData::BigWig {
+                    template: Box::new(Mutex::new(reader)),
+                    idle: Mutex::new(Vec::new()),
+                })
                 .map_err(|e| {
                     PluginError::Init(format!("LoFTEE: failed to open GERP bigWig '{word}': {e}"))
                 })?,
@@ -619,14 +681,14 @@ impl GerpReader {
             data,
             path: path.to_string(),
             no_chromosome_warned: AtomicBool::new(false),
-            sums: Mutex::new(HashMap::new()),
+            sums: SumCache::new(),
         })
     }
 
     /// The format's name in a warning: `bigWig` or `tabix TSV`.
     fn format_name(&self) -> &'static str {
         match self.data {
-            GerpData::BigWig(_) => "bigWig",
+            GerpData::BigWig { .. } => "bigWig",
             GerpData::TabixTsv(_) => "tabix TSV",
         }
     }
@@ -754,11 +816,7 @@ impl BuiltinPlugin for LofteePlugin {
 
     fn begin_batch(&self) {
         if let Some(reader) = &self.gerp_reader {
-            reader
-                .sums
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
+            reader.sums.clear();
         }
     }
 
@@ -770,6 +828,45 @@ impl BuiltinPlugin for LofteePlugin {
             Some(reader) => reader.drop_later_notes(raised),
             None => raised,
         }
+    }
+
+    fn run_chunk(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+        let mut fields: Vec<(String, String, bool)> = Vec::new();
+        let mut summer = self.gerp_reader.as_ref().map(GerpSummer::of);
+        let mut first_failure = None;
+        for variant in variants.iter_mut() {
+            if !self.annotates_variant(variant) {
+                continue;
+            }
+            crate::pool_pass::about_record(variant.input_record, || {
+                for i in 0..variant.transcript_consequences.len() {
+                    if !self.annotates_row(&variant.transcript_consequences[i]) {
+                        continue;
+                    }
+                    fields.clear();
+                    match self.annotate_into_with_summer(
+                        &variant.transcript_consequences[i],
+                        variant,
+                        &mut fields,
+                        summer.as_mut(),
+                    ) {
+                        Ok(()) => {
+                            if !fields.is_empty() {
+                                let row = &mut variant.transcript_consequences[i];
+                                row.plugin_data.reserve(fields.len());
+                                for (k, v, empty_string) in fields.drain(..) {
+                                    row.set_plugin_value(k, v, empty_string);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            first_failure.get_or_insert(error);
+                        }
+                    }
+                }
+            });
+        }
+        first_failure.map_or(Ok(()), Err)
     }
 
     fn run_into(
@@ -1107,6 +1204,16 @@ impl LofteePlugin {
         variant: &InputVariant,
         out: &mut Vec<(String, String, bool)>,
     ) -> Result<(), PluginError> {
+        self.annotate_into_with_summer(tc, variant, out, None)
+    }
+
+    fn annotate_into_with_summer(
+        &self,
+        tc: &TranscriptConsequence,
+        variant: &InputVariant,
+        out: &mut Vec<(String, String, bool)>,
+        summer: Option<&mut GerpSummer<'_>>,
+    ) -> Result<(), PluginError> {
         // Only protein-coding transcripts get a LoF call (`LoF.pm` `run`).
         if tc.biotype() != Some("protein_coding") {
             return Ok(());
@@ -1153,9 +1260,20 @@ impl LofteePlugin {
                         filters.push("END_TRUNC");
                     }
                 } else if let Some(ref gerp) = self.gerp_reader {
-                    if let Some((gerp_dist, bp_dist)) =
-                        gerp_weighted_dist(ctx, chr, variant.start, gerp, self.exon_totals(tc))?
-                    {
+                    let dist = match summer {
+                        Some(summer) => gerp_weighted_dist_with_summer(
+                            ctx,
+                            chr,
+                            variant.start,
+                            gerp,
+                            self.exon_totals(tc),
+                            summer,
+                        )?,
+                        None => {
+                            gerp_weighted_dist(ctx, chr, variant.start, gerp, self.exon_totals(tc))?
+                        }
+                    };
+                    if let Some((gerp_dist, bp_dist)) = dist {
                         // master's `LoF.pm`, the plugin Ensembl VEP runs on GRCh37,
                         // pushes `PERCENTILE` after `GERP_DIST` and `BP_DIST` (lines
                         // 259-261); the grch38 branch pushes it first (line 239).
@@ -1488,6 +1606,18 @@ fn gerp_weighted_dist(
     reader: &GerpReader,
     exon_totals: Option<ExonTotals<'_>>,
 ) -> Result<Option<(f64, u64)>, PluginError> {
+    let mut summer = GerpSummer::of(reader);
+    gerp_weighted_dist_with_summer(ctx, chr, pos, reader, exon_totals, &mut summer)
+}
+
+fn gerp_weighted_dist_with_summer(
+    ctx: &LofteeContext,
+    chr: &str,
+    pos: u64,
+    reader: &GerpReader,
+    exon_totals: Option<ExonTotals<'_>>,
+    summer: &mut GerpSummer<'_>,
+) -> Result<Option<(f64, u64)>, PluginError> {
     let (Some(coding_start), Some(coding_end)) = (ctx.coding_region_start, ctx.coding_region_end)
     else {
         return Ok(None);
@@ -1497,8 +1627,6 @@ fn gerp_weighted_dist(
     } else {
         coding_start
     };
-
-    let mut summer = GerpSummer::of(reader);
 
     let mut weighted_dist = 0.0_f64;
     let mut bp_dist = 0_u64;
@@ -1616,7 +1744,8 @@ fn database_read_failure(database: &SqliteFile, reason: &str) -> PluginError {
 /// borrowed.
 enum GerpSummer<'a> {
     BigWig {
-        reader: Option<BigWigRead<BigWigHandle>>,
+        reader: Option<Box<BigWigRead<BigWigHandle>>>,
+        template: &'a Mutex<BigWigRead<BigWigHandle>>,
         idle: &'a Mutex<Vec<BigWigRead<BigWigHandle>>>,
         path: &'a str,
     },
@@ -1626,8 +1755,9 @@ enum GerpSummer<'a> {
 impl<'a> GerpSummer<'a> {
     fn of(reader: &'a GerpReader) -> Self {
         match &reader.data {
-            GerpData::BigWig(idle) => GerpSummer::BigWig {
+            GerpData::BigWig { template, idle } => GerpSummer::BigWig {
                 reader: None,
+                template,
                 idle,
                 path: &reader.path,
             },
@@ -1638,16 +1768,27 @@ impl<'a> GerpSummer<'a> {
     /// Total GERP over the 1-based inclusive range `[lo, hi]`.
     fn sum_interval(&mut self, chr: &str, lo: u64, hi: u64) -> Result<f64, GerpReadFailure> {
         match self {
-            GerpSummer::BigWig { reader, idle, path } => {
+            GerpSummer::BigWig {
+                reader,
+                template,
+                idle,
+                path,
+            } => {
                 let reader = match reader {
                     Some(reader) => reader,
                     None => {
                         let checked_out = idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
                         let checked_out = match checked_out {
-                            Some(idle) => idle,
-                            None => open_bigwig(&**path).map_err(|e| {
-                                GerpReadFailure::FailsRow(format!("reading {path}: {e}"))
-                            })?,
+                            Some(idle) => Box::new(idle),
+                            None => Box::new(
+                                template
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .reopen()
+                                    .map_err(|e| {
+                                        GerpReadFailure::FailsRow(format!("reading {path}: {e}"))
+                                    })?,
+                            ),
                         };
                         reader.insert(checked_out)
                     }
@@ -1710,7 +1851,7 @@ impl Drop for GerpSummer<'_> {
             if let Some(reader) = reader.take() {
                 idle.lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(reader);
+                    .push(*reader);
             }
         }
     }
@@ -2870,7 +3011,7 @@ mod tests {
         let failing = || Err(GerpReadFailure::FailsRow("made-up failure".into()));
         assert!(reader.sum_once("21", 1, 2, failing).is_err());
         assert_eq!(reader.sum_once("21", 1, 2, || Ok(0.25)).unwrap(), 0.25);
-        reader.sums.lock().unwrap().clear();
+        reader.sums.clear();
         assert_eq!(reader.sum_once("21", 100, 101, read).unwrap(), 3.5);
         assert_eq!(reads.get(), 2);
     }
@@ -5138,5 +5279,54 @@ mod tests {
     #[test]
     fn nagnag_site_needs_two_acceptor_dinucleotides_three_bases_apart() {
         assert!(!nagnag_probe(b"TGTAGTTCA", 1));
+    }
+
+    /// Sharded `SumCache` returns cached totals without recomputing across
+    /// chromosomes and intervals, and clears every shard on `clear`.
+    #[test]
+    fn sum_cache_shards_and_clears() {
+        let cache = SumCache::new();
+        assert_eq!(cache.get("21", 100, 200), None);
+        cache.insert("21", 100, 200, 42.5);
+        cache.insert("22", 100, 200, 10.0);
+        cache.insert("21", 300, 400, 7.0);
+        assert_eq!(cache.get("21", 100, 200), Some(42.5));
+        assert_eq!(cache.get("22", 100, 200), Some(10.0));
+        assert_eq!(cache.get("21", 300, 400), Some(7.0));
+        assert_eq!(cache.get("21", 100, 201), None);
+        cache.clear();
+        assert_eq!(cache.get("21", 100, 200), None);
+        assert_eq!(cache.get("22", 100, 200), None);
+        assert_eq!(cache.get("21", 300, 400), None);
+    }
+
+    /// `run_chunk` reuses one `GerpSummer` per chunk and produces the exact
+    /// same `PluginData` as `run` across repeated and distinct variants.
+    #[test]
+    fn run_chunk_matches_run_over_gerp_bigwig() {
+        let mut plugin = LofteePlugin::new();
+        plugin
+            .init(&[format!("gerp_bigwig={}", fixture_gerp_bigwig().display())])
+            .unwrap();
+        let (tc1, mut v1) = gerp_row("21");
+        let (tc2, mut v2) = gerp_row("21");
+        let expected1 = plugin.run(&tc1, &v1).unwrap();
+        let expected2 = plugin.run(&tc2, &v2).unwrap();
+        v1.transcript_consequences.push(tc1);
+        v2.transcript_consequences.push(tc2);
+        let mut variants = vec![v1, v2];
+        plugin.run_chunk(&mut variants).unwrap();
+        let got1: IndexMap<String, String> = variants[0].transcript_consequences[0]
+            .plugin_data
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let got2: IndexMap<String, String> = variants[1].transcript_consequences[0]
+            .plugin_data
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(got1, expected1);
+        assert_eq!(got2, expected2);
     }
 }

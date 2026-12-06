@@ -1091,15 +1091,32 @@ impl BuiltinPlugin for DbNsfpPlugin {
         self.refseq_or_merged = refseq || merged;
     }
 
+    fn prefetch_reads_consequences(&self) -> bool {
+        true
+    }
+
     fn prefetch(&self, variants: &[InputVariant]) -> Result<Option<PrefetchData>, PluginError> {
         let Some(store) = &self.store else {
             return Ok(None);
+        };
+        let eligible = |v: &&InputVariant| {
+            self.annotates_variant(v)
+                && v.start == v.end
+                && matches!(
+                    v.forward_strand_alleles().1.as_ref(),
+                    b"A" | b"C" | b"G" | b"T"
+                )
+                && v.transcript_consequences.iter().any(|row| {
+                    self.annotates_row(row)
+                        && self.filter.passes(row)
+                        && (!self.pep_match || row.amino_acids.is_some())
+                })
         };
         if let Some(tabix) = store.as_tabix() {
             let batch = tabix.query_batch_snv_filtered(
                 variants
                     .iter()
-                    .filter(|v| self.annotates_variant(v) && v.start == v.end)
+                    .filter(eligible)
                     .map(|v| (table_contig(v, self.assembly), v.start, v.end, v)),
                 None,
                 self.alt_col,
@@ -1109,7 +1126,7 @@ impl BuiltinPlugin for DbNsfpPlugin {
         }
         let regions: Vec<(&str, u64, u64)> = variants
             .iter()
-            .filter(|v| self.annotates_variant(v) && v.start == v.end)
+            .filter(eligible)
             .map(|v| (table_contig(v, self.assembly), v.start, v.end))
             .collect();
         if regions.is_empty() {
@@ -3024,5 +3041,102 @@ mod tests {
         let plugin = loaded(&named_mt, None);
         assert_eq!(sift(&plugin, "MT"), own);
         assert_eq!(sift(&plugin, "chrM"), None);
+    }
+
+    /// `prefetch_reads_consequences` is enabled so `prefetch` skips variants
+    /// whose rows cannot be annotated (intronic, missing `amino_acids` under
+    /// `pep_match`, non-SNV, or non-ACGT alt) while still annotating eligible
+    /// forward- and reverse-strand missense SNVs identically to per-row runs.
+    #[test]
+    fn prefetch_filters_by_consequences_and_matches_per_row_annotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_tabix_fixture(
+            dir.path(),
+            "dbNSFP4.9a_prefetch_filter.gz",
+            &[
+                HEADER,
+                &detection_row(),
+                &row(
+                    ("21", 100, 100),
+                    ("A", "G"),
+                    ("R", "G"),
+                    "ENST1",
+                    "0.05",
+                    ".",
+                ),
+                &row(
+                    ("21", 200, 200),
+                    ("C", "T"),
+                    ("A", "V"),
+                    "ENST2",
+                    "0.25",
+                    ".",
+                ),
+            ],
+            IndexSpec::standard(),
+        );
+        let plugin = load(
+            Some(Assembly::Grch38),
+            &[file.to_str().unwrap(), "SIFT_score", "pep_match=1"],
+        )
+        .unwrap();
+        assert!(plugin.prefetch_reads_consequences());
+
+        // Eligible forward-strand missense SNV
+        let mut v_hit = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        v_hit.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::MissenseVariant,
+            Some("R/G"),
+        ));
+        // Eligible reverse-strand missense SNV (G/A on - strand = C/T on + strand)
+        let mut v_rev = InputVariant::new("21".into(), 200, 200, b"G".to_vec(), b"A".to_vec());
+        v_rev.strand = vep_core::coordinate::Strand::Reverse;
+        v_rev.transcript_consequences.push(consequence(
+            "ENST2",
+            Consequence::MissenseVariant,
+            Some("A/V"),
+        ));
+        // Ineligible: intronic only
+        let mut v_intron = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        v_intron.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::IntronVariant,
+            None,
+        ));
+        // Ineligible under pep_match=1: missense without amino_acids
+        let mut v_no_aa = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        v_no_aa.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::MissenseVariant,
+            None,
+        ));
+        // Ineligible: deletion (start != end)
+        let mut v_del = InputVariant::new("21".into(), 100, 101, b"AG".to_vec(), b"-".to_vec());
+        v_del.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::MissenseVariant,
+            Some("R/G"),
+        ));
+
+        let mut batch = vec![v_hit, v_rev, v_intron, v_no_aa, v_del];
+        plugin.run_batch(&mut batch).unwrap();
+        assert_eq!(
+            batch[0].transcript_consequences[0]
+                .plugin_data
+                .get("SIFT_score")
+                .map(String::as_str),
+            Some("0.05")
+        );
+        assert_eq!(
+            batch[1].transcript_consequences[0]
+                .plugin_data
+                .get("SIFT_score")
+                .map(String::as_str),
+            Some("0.25")
+        );
+        assert!(batch[2].transcript_consequences[0].plugin_data.is_empty());
+        assert!(batch[3].transcript_consequences[0].plugin_data.is_empty());
+        assert!(batch[4].transcript_consequences[0].plugin_data.is_empty());
     }
 }

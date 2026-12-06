@@ -25,6 +25,7 @@ use crate::error::IoError;
 use crate::input::ReferenceSequence;
 
 use super::fields::{self, CustomHeader, FieldOptions, PluginHeader, PLUGIN_LIST_SEPARATOR};
+use super::frequency::{FrequencyGroups, VariantFrequencyCache};
 use super::OutputFormatter;
 
 /// The key of the engine identity meta line, `##vep-rs=<version>`: a
@@ -52,6 +53,7 @@ pub struct VcfOutputFormatter {
     compiled: Vec<VcfCompiledColumn>,
     /// The subfields by name, which each entry reads its plugin values through.
     plugin_columns: fields::PluginColumns,
+    freq_groups: FrequencyGroups,
     /// Runtime field-selection options mirroring CLI flags.
     options: FieldOptions,
     /// The plugin fields and their descriptions, one `##<KEY>=<description>`
@@ -109,6 +111,7 @@ impl VcfOutputFormatter {
         Self {
             info_field_name,
             plugin_columns: fields::PluginColumns::new(&fields, &options),
+            freq_groups: options.frequency_groups(),
             fields,
             compiled,
             options,
@@ -231,10 +234,13 @@ impl VcfOutputFormatter {
             out.extend_from_slice(name);
             out.push(b'=');
             thread_local! {
-                static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                static SCRATCH: std::cell::RefCell<(Vec<u8>, VariantFrequencyCache)> =
+                    std::cell::RefCell::new((Vec::new(), VariantFrequencyCache::new()));
             }
             SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
+                let mut guard = cell.borrow_mut();
+                let (scratch, freq_cache) = &mut *guard;
+                freq_cache.reset();
                 let mut stack_pv = [None; 128];
                 let mut heap_pv;
                 let pv_len = self.plugin_columns.len();
@@ -270,7 +276,9 @@ impl VcfOutputFormatter {
                     );
                     format_csq_entry(
                         out,
-                        &mut scratch,
+                        scratch,
+                        freq_cache,
+                        &self.freq_groups,
                         plugin_values,
                         variant_has_plugins || row_has_plugins,
                         summary_row,
@@ -485,12 +493,18 @@ const NEEDS_VCF_ESCAPE_OR_NON_ASCII: [bool; 256] = {
 /// is, becomes its `%XX` percent-encoding, as the default and tab formats write
 /// it ([`fields::percent_encode_control_bytes`]).
 /// The escaped value is appended to `out`.
+#[inline]
 fn vcf_encode(out: &mut Vec<u8>, value: &str) {
     let bytes = value.as_bytes();
-    if !bytes.iter().any(|&b| NEEDS_VCF_ESCAPE[b as usize]) {
+    if bytes.iter().all(|&b| !NEEDS_VCF_ESCAPE[b as usize]) {
         out.extend_from_slice(bytes);
         return;
     }
+    vcf_encode_slow(out, bytes);
+}
+
+#[cold]
+fn vcf_encode_slow(out: &mut Vec<u8>, bytes: &[u8]) {
     let mut in_whitespace = false;
     // The start of the run of bytes written as they are. Every byte the rules
     // rewrite is ASCII, so a run ends on a character boundary.
@@ -532,6 +546,8 @@ fn vcf_encode(out: &mut Vec<u8>, value: &str) {
 fn format_csq_entry<'a>(
     out: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
+    freq_cache: &mut VariantFrequencyCache,
+    freq_groups: &FrequencyGroups,
     plugin_values: &[Option<&'a str>],
     has_plugins: bool,
     summary_row: bool,
@@ -586,13 +602,43 @@ fn format_csq_entry<'a>(
         }
         let start = out.len();
         if !summary_row {
-            if let fields::CompiledField::Core(core) = col.compiled {
-                fields::write_fast_core_field(out, core, variant, tc, options, "&");
-                if out.len() == start || col.always_clean {
+            match col.compiled {
+                fields::CompiledField::Core(core) => {
+                    fields::write_fast_core_field(out, core, variant, tc, options, "&");
+                    if out.len() == start || col.always_clean {
+                        continue;
+                    }
+                    finalize_vcf_subfield(out, scratch, start, col, rev_strand, options);
                     continue;
                 }
-                finalize_vcf_subfield(out, scratch, start, col, rev_strand, options);
-                continue;
+                fields::CompiledField::Frequency(idx) => {
+                    if !variant.colocated_variants.is_empty() {
+                        freq_cache.ensure_populated(variant, freq_groups);
+                        freq_cache.write_column(out, idx, "&");
+                        if out.len() != start {
+                            finalize_vcf_subfield(out, scratch, start, col, rev_strand, options);
+                        }
+                    }
+                    continue;
+                }
+                fields::CompiledField::MaxAf => {
+                    if !variant.colocated_variants.is_empty() {
+                        freq_cache.ensure_populated(variant, freq_groups);
+                        freq_cache.write_max_af(out);
+                        if out.len() != start {
+                            finalize_vcf_subfield(out, scratch, start, col, rev_strand, options);
+                        }
+                    }
+                    continue;
+                }
+                fields::CompiledField::MaxAfPops => {
+                    if !variant.colocated_variants.is_empty() {
+                        freq_cache.ensure_populated(variant, freq_groups);
+                        freq_cache.write_max_af_pops(out, "&");
+                    }
+                    continue;
+                }
+                _ => {}
             }
         }
         fields::write_field_value_without_plugin(out, &fields[k], variant, tc, options, "&");
@@ -1730,9 +1776,13 @@ mod tests {
                     }
                 })
                 .collect();
+            let mut freq_cache = VariantFrequencyCache::new();
+            let freq_groups = options.frequency_groups();
             format_csq_entry(
                 &mut out,
                 &mut Vec::new(),
+                &mut freq_cache,
+                &freq_groups,
                 &pv,
                 false,
                 false,

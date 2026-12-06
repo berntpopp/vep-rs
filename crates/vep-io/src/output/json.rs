@@ -14,9 +14,10 @@
 use std::io::Write;
 
 use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
-use vep_core::consequence::{Consequence, FeatureType, TranscriptConsequence};
+use vep_core::consequence::{Consequence, FeatureType, RowKind, TranscriptConsequence};
 use vep_core::custom_annotation::{
     CustomAnnotations, CustomFieldValue, CustomRecord, CustomStats, CustomValue,
 };
@@ -30,6 +31,28 @@ use super::fields::{self, rendered_terms, FieldOptions, DEFAULT_OUTPUT_COLS};
 use super::frequency::{self, FrequencyGroups};
 use super::OutputFormatter;
 
+/// Bitmask encoding for `Option<&[RowKind]>` on streamable JSON plugin keys.
+const JSON_ROW_KIND_UNRESTRICTED: u8 = 0x80;
+
+#[inline]
+fn json_row_kind_bit(kind: RowKind) -> u8 {
+    match kind {
+        RowKind::Transcript => 1 << 0,
+        RowKind::RegulatoryFeature => 1 << 1,
+        RowKind::MotifFeature => 1 << 2,
+        RowKind::Intergenic => 1 << 3,
+        _ => 1 << 4,
+    }
+}
+
+/// Pre-classified flat scalar plugin field eligible for direct JSON streaming:
+/// its lower-cased JSON key and allowed [`RowKind`] bitmask.
+struct StreamablePluginKey {
+    json_key: Box<str>,
+    row_kind_mask: u8,
+    empty_is_string: bool,
+}
+
 /// JSON output formatter.
 pub struct JsonOutputFormatter {
     options: FieldOptions,
@@ -42,6 +65,10 @@ pub struct JsonOutputFormatter {
     /// Active core and flag consequence keys for the direct streaming path,
     /// strictly sorted in lexicographical order once in [`Self::new`].
     row_keys: Vec<JsonKeySpec>,
+    /// Declared plugin fields that write plain flat scalar JSON keys without
+    /// colliding with core, derived, nested, or renamed keys, so rows carrying
+    /// only these plugin keys stay on the direct `JsonBuf` fast path.
+    streamable_plugins: FxHashMap<Box<str>, StreamablePluginKey>,
     /// True when a declared plugin field names one of the three fields whose
     /// empty core value is still emitted (`REF_ALLELE`, `CELL_TYPE`,
     /// `TRANSCRIPTION_FACTORS`) while its own flag is off.
@@ -64,6 +91,13 @@ impl JsonOutputFormatter {
         let vf_level_fields = fields::vf_level_flag_fields(&options);
         let flag_fields = fields::flag_fields(&options);
         let row_keys = build_row_keys(&options, &flag_fields, &vf_level_fields);
+        let streamable_plugins = build_streamable_plugins(
+            &plugin_fields,
+            &options,
+            &flag_fields,
+            &vf_level_fields,
+            &row_keys,
+        );
         let has_unflagged_empty_plugin_field = plugin_fields.iter().any(|p| {
             matches!(
                 p.as_str(),
@@ -75,6 +109,7 @@ impl JsonOutputFormatter {
             vf_level_fields,
             flag_fields,
             row_keys,
+            streamable_plugins,
             has_unflagged_empty_plugin_field,
             plugin_fields,
             assembly,
@@ -1670,6 +1705,116 @@ impl JsonKeySpec {
     }
 }
 
+fn build_streamable_plugins(
+    plugin_fields: &[String],
+    options: &FieldOptions,
+    flag_fields: &[&'static str],
+    vf_level_fields: &[&'static str],
+    row_keys: &[JsonKeySpec],
+) -> FxHashMap<Box<str>, StreamablePluginKey> {
+    let mut lower_counts: FxHashMap<String, usize> = FxHashMap::default();
+    for p in plugin_fields {
+        *lower_counts.entry(p.to_lowercase()).or_insert(0) += 1;
+    }
+    let mut map = FxHashMap::default();
+    for p in plugin_fields {
+        let name = p.as_str();
+        if DEFAULT_OUTPUT_COLS.contains(&name)
+            || flag_fields.contains(&name)
+            || vf_level_fields.contains(&name)
+            || fields::colocated_field(name)
+            || frequency::frequency_column(name).is_some()
+            || SPLICEVAULT_FIELDS.contains(&name)
+            || SPLICEAI_FIELDS.contains(&name)
+            || name.starts_with(ALPHAMISSENSE_FIELD_PREFIX)
+            || fields::plugin_value_is_a_list(name)
+            || fields::dash_is_a_value(name)
+            || matches!(
+                name,
+                "5UTR_annotation"
+                    | "DOMAINS"
+                    | "GA4GH_VRS"
+                    | "SIFT"
+                    | "PolyPhen"
+                    | "CELL_TYPE"
+                    | "FLAGS"
+                    | "MANE"
+                    | "RefSeq"
+                    | "REFSEQ_MATCH"
+                    | "SWISSPROT"
+                    | "TREMBL"
+                    | "UNIPARC"
+                    | "UNIPROT_ISOFORM"
+                    | "miRNA"
+                    | "TRANSCRIPTION_FACTORS"
+                    | "Feature_type"
+                    | "NEAREST"
+                    | "Feature"
+                    | "cDNA_position"
+                    | "CDS_position"
+                    | "Protein_position"
+                    | "REF_ALLELE"
+                    | "SOURCE"
+                    | "BAM_EDIT"
+                    | "OverlapBP"
+                    | "OverlapPC"
+            )
+        {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        if lower_counts.get(&lower).copied().unwrap_or(0) > 1
+            || renamed_key(&lower).is_some()
+            || row_keys.iter().any(|k| k.name == lower)
+            || matches!(
+                lower.as_str(),
+                "seq_region_name"
+                    | "id"
+                    | "gene_id"
+                    | "gene_symbol"
+                    | "transcript_id"
+                    | "regulatory_feature_id"
+                    | "motif_feature_id"
+                    | "intergenic_id"
+                    | "consequence_terms"
+                    | "location"
+                    | "variant_allele"
+                    | "alphamissense"
+                    | "spliceai"
+                    | "splicevault"
+            )
+            // Exclude keys whose lower-cased name could fall inside one of the
+            // multi-key emitter spans in `write_consequence_fast`.
+            || (lower.as_str() >= "cdna_end" && lower.as_str() <= "cdna_start")
+            || (lower.as_str() >= "cds_end" && lower.as_str() <= "cds_start")
+            || (lower.as_str() >= "polyphen_prediction" && lower.as_str() <= "polyphen_score")
+            || (lower.as_str() >= "sift_prediction" && lower.as_str() <= "sift_score")
+            // Also keep keys whose lower-cased name requires JSON escaping on
+            // the slower `serde_json` path so `JsonBuf::write_key` writes raw
+            // bytes verbatim.
+            || lower
+                .bytes()
+                .any(|b| b == b'"' || b == b'\\' || b < 0x20)
+        {
+            continue;
+        }
+        let row_kind_mask = match options.plugin_row_kinds.get(name) {
+            None => JSON_ROW_KIND_UNRESTRICTED,
+            Some(list) => list.iter().fold(0u8, |m, &k| m | json_row_kind_bit(k)),
+        };
+        map.insert(
+            Box::from(name),
+            StreamablePluginKey {
+                json_key: lower.into_boxed_str(),
+                row_kind_mask,
+                empty_is_string: name.starts_with("GWAS_")
+                    || matches!(name, "DownstreamProtein" | "AA"),
+            },
+        );
+    }
+    map
+}
+
 fn build_row_keys(
     options: &FieldOptions,
     flag_fields: &[&'static str],
@@ -2434,12 +2579,12 @@ impl JsonOutputFormatter {
         jb.0.push(b']');
     }
 
-    fn write_consequence_row(
-        &self,
+    fn write_consequence_row<'a>(
+        &'a self,
         jb: &mut JsonBuf<'_>,
         scratch: &mut Vec<u8>,
-        variant: &InputVariant,
-        tc: Option<&TranscriptConsequence>,
+        variant: &'a InputVariant,
+        tc: Option<&'a TranscriptConsequence>,
     ) {
         if let (None, Some(terms)) = (tc, &variant.summary_terms) {
             jb.0.extend_from_slice(b"{\"consequence_terms\":");
@@ -2449,19 +2594,125 @@ impl JsonOutputFormatter {
         }
         let unflagged_bam_edit =
             !self.options.bam_edited && tc.is_some_and(|x| x.bam_edit_status.is_some());
-        let can_stream = !self.has_unflagged_empty_plugin_field
-            && variant.plugin_data.is_empty()
+        let can_stream_base = !self.has_unflagged_empty_plugin_field
             && variant.plugin_records.is_empty()
-            && tc.is_none_or(|x| x.plugin_data.is_empty())
             && variant.custom_annotations.is_empty()
             && !variant.is_structural
-            && !unflagged_bam_edit;
-        if !can_stream {
+            && !unflagged_bam_edit
+            && variant.plugin_empty_strings.is_empty()
+            && tc.is_none_or(|x| x.plugin_empty_strings.is_empty());
+        if !can_stream_base {
             let obj = self.consequence_object(variant, tc);
             let _ = serde_json::to_writer(&mut *jb.0, &obj);
             return;
         }
-        self.write_consequence_fast(jb, scratch, variant, tc);
+        let has_var_plugins = !variant.plugin_data.is_empty();
+        let has_row_plugins = tc.is_some_and(|x| !x.plugin_data.is_empty());
+        if !has_var_plugins && !has_row_plugins {
+            self.write_consequence_fast(jb, scratch, variant, tc, &[]);
+            return;
+        }
+        let mut stack_entries: [(&str, &str, bool); 24] = [("", "", false); 24];
+        let mut stack_len = 0usize;
+        let mut heap_entries: Vec<(&str, &str, bool)> = Vec::new();
+        let mut use_heap = false;
+        let mut push_or_replace = |k: &'a str, v: &'a str, empty_is_str: bool, replace: bool| {
+            if use_heap {
+                if replace {
+                    if let Some(slot) = heap_entries.iter_mut().find(|(ek, _, _)| *ek == k) {
+                        slot.1 = v;
+                        slot.2 = empty_is_str;
+                        return;
+                    }
+                }
+                heap_entries.push((k, v, empty_is_str));
+            } else {
+                if replace {
+                    if let Some(slot) = stack_entries[..stack_len]
+                        .iter_mut()
+                        .find(|(ek, _, _)| *ek == k)
+                    {
+                        slot.1 = v;
+                        slot.2 = empty_is_str;
+                        return;
+                    }
+                }
+                if stack_len < stack_entries.len() {
+                    stack_entries[stack_len] = (k, v, empty_is_str);
+                    stack_len += 1;
+                } else {
+                    heap_entries.reserve(stack_len + 8);
+                    heap_entries.extend_from_slice(&stack_entries[..stack_len]);
+                    heap_entries.push((k, v, empty_is_str));
+                    use_heap = true;
+                }
+            }
+        };
+        if has_var_plugins {
+            let kind = RowKind::of_row(tc.map(|x| x.feature_type));
+            let kind_bit = json_row_kind_bit(kind);
+            let check_intergenic_keys =
+                kind != RowKind::Intergenic && !variant.intergenic_row_plugin_keys.is_empty();
+            for (k, v) in &variant.plugin_data {
+                let Some(meta) = self.streamable_plugins.get(k.as_str()) else {
+                    let obj = self.consequence_object(variant, tc);
+                    let _ = serde_json::to_writer(&mut *jb.0, &obj);
+                    return;
+                };
+                let kind_ok = meta.row_kind_mask == JSON_ROW_KIND_UNRESTRICTED
+                    || (meta.row_kind_mask & kind_bit) != 0;
+                if kind_ok
+                    && (!check_intergenic_keys
+                        || !variant.intergenic_row_plugin_keys.iter().any(|ik| ik == k))
+                {
+                    push_or_replace(
+                        meta.json_key.as_ref(),
+                        v.as_str(),
+                        meta.empty_is_string,
+                        false,
+                    );
+                }
+            }
+        }
+        if let Some(row) = tc {
+            for (k, v) in &row.plugin_data {
+                let Some(meta) = self.streamable_plugins.get(k.as_str()) else {
+                    let obj = self.consequence_object(variant, tc);
+                    let _ = serde_json::to_writer(&mut *jb.0, &obj);
+                    return;
+                };
+                push_or_replace(
+                    meta.json_key.as_ref(),
+                    v.as_str(),
+                    meta.empty_is_string,
+                    has_var_plugins,
+                );
+            }
+        }
+        let mut stack_out: [(&str, &str); 24] = [("", ""); 24];
+        let mut heap_out: Vec<(&str, &str)> = Vec::new();
+        let slice: &mut [(&str, &str)] = if use_heap {
+            heap_out.extend(
+                heap_entries
+                    .iter()
+                    .filter(|&&(_, v, empty_is_str)| (empty_is_str || !v.is_empty()) && v != "-")
+                    .map(|&(k, v, _)| (k, v)),
+            );
+            heap_out.sort_unstable_by_key(|&(k, _)| k);
+            &mut heap_out
+        } else {
+            let mut w = 0usize;
+            for &(k, v, empty_is_str) in &stack_entries[..stack_len] {
+                if (empty_is_str || !v.is_empty()) && v != "-" {
+                    stack_out[w] = (k, v);
+                    w += 1;
+                }
+            }
+            let s = &mut stack_out[..w];
+            s.sort_unstable_by_key(|&(k, _)| k);
+            s
+        };
+        self.write_consequence_fast(jb, scratch, variant, tc, slice);
     }
 
     fn write_consequence_fast(
@@ -2470,10 +2721,18 @@ impl JsonOutputFormatter {
         scratch: &mut Vec<u8>,
         variant: &InputVariant,
         tc: Option<&TranscriptConsequence>,
+        row_plugins: &[(&str, &str)],
     ) {
         jb.0.push(b'{');
         let mut has_key = false;
+        let mut pi = 0usize;
         for &JsonKeySpec { name, kind } in &self.row_keys {
+            while pi < row_plugins.len() && row_plugins[pi].0 < name {
+                let (pk, pv) = row_plugins[pi];
+                jb.write_key(pk, &mut has_key);
+                jb.write_numberified(pv, true);
+                pi += 1;
+            }
             match kind {
                 JsonKeyKind::AlleleNum => {
                     jb.write_key(name, &mut has_key);
@@ -2809,6 +3068,12 @@ impl JsonOutputFormatter {
                     }
                 }
             }
+        }
+        while pi < row_plugins.len() {
+            let (pk, pv) = row_plugins[pi];
+            jb.write_key(pk, &mut has_key);
+            jb.write_numberified(pv, true);
+            pi += 1;
         }
         jb.0.push(b'}');
     }
@@ -6700,7 +6965,7 @@ mod tests {
         ] {
             let mut out = Vec::new();
             let mut jb = JsonBuf(&mut out);
-            formatter.write_consequence_fast(&mut jb, &mut scratch, &rich, tc);
+            formatter.write_consequence_fast(&mut jb, &mut scratch, &rich, tc, &[]);
             let emitted = top_level_json_keys(&out);
             for pair in emitted.windows(2) {
                 assert!(
@@ -7217,6 +7482,81 @@ mod tests {
                 }),
                 &[&tl],
             );
+
+            // Streaming plugin path: flat scalar plugins, tc override with ""/"-"/"YES",
+            // GWAS_/DownstreamProtein/AA empty strings, intergenic_row_plugin_keys,
+            // heap spill (>24 keys), and fallback on nested am_*/cdna_mid keys.
+            let mut plugin_names: Vec<String> = vec![
+                "CADD_PHRED".into(),
+                "LOEUF".into(),
+                "GWAS_beta".into(),
+                "DownstreamProtein".into(),
+                "AA".into(),
+                "am_pathogenicity".into(),
+                "cdna_mid".into(),
+                "IntergenicOnly".into(),
+                "RestrictedTx".into(),
+            ];
+            for i in 0..26 {
+                plugin_names.push(format!("ZPlugin_{i:02}"));
+            }
+            let mut opts_p = FieldOptions {
+                symbol: true,
+                biotype: true,
+                ..Default::default()
+            };
+            opts_p.plugin_row_kinds = std::sync::Arc::new(std::collections::HashMap::from([(
+                "RestrictedTx".to_string(),
+                vec![RowKind::Transcript],
+            )]));
+            let fmt_p = JsonOutputFormatter::new(opts_p, plugin_names, Some("GRCh38".into()));
+
+            let mut v_flat = make_annotated_variant();
+            v_flat
+                .plugin_data
+                .insert("CADD_PHRED".into(), "24.5".into());
+            v_flat.plugin_data.insert("LOEUF".into(), "0.12".into());
+            v_flat.plugin_data.insert("GWAS_beta".into(), String::new());
+            v_flat
+                .plugin_data
+                .insert("IntergenicOnly".into(), "ig_val".into());
+            v_flat
+                .intergenic_row_plugin_keys
+                .push("IntergenicOnly".into());
+            v_flat
+                .plugin_data
+                .insert("RestrictedTx".into(), "tx_val".into());
+            for i in 0..26 {
+                v_flat
+                    .plugin_data
+                    .insert(format!("ZPlugin_{i:02}"), format!("{i}"));
+            }
+            v_flat.transcript_consequences[0]
+                .plugin_data
+                .insert("LOEUF".into(), "-".into());
+            v_flat.transcript_consequences[0]
+                .plugin_data
+                .insert("DownstreamProtein".into(), String::new());
+            v_flat.transcript_consequences[0]
+                .plugin_data
+                .insert("AA".into(), "YES".into());
+            assert_stream_matches_value("streaming_flat_plugins_and_spill", &fmt_p, &[&v_flat]);
+
+            let mut v_ig = v_flat.clone();
+            v_ig.transcript_consequences.clear();
+            assert_stream_matches_value("streaming_intergenic_plugin_kinds", &fmt_p, &[&v_ig]);
+
+            let mut v_nested = v_flat.clone();
+            v_nested.transcript_consequences[0]
+                .plugin_data
+                .insert("am_pathogenicity".into(), "0.91".into());
+            assert_stream_matches_value("fallback_nested_alphamissense", &fmt_p, &[&v_nested]);
+
+            let mut v_span = v_flat.clone();
+            v_span.transcript_consequences[0]
+                .plugin_data
+                .insert("cdna_mid".into(), "42".into());
+            assert_stream_matches_value("fallback_coord_span_plugin_key", &fmt_p, &[&v_span]);
         }
     }
 }

@@ -23,6 +23,7 @@ use super::{
     column_type, list_field, positions_fields, schema, BoolSpelling, ColumnType, Positions,
 };
 use crate::output::fields::{self, FieldOptions, Row, PLUGIN_LIST_SEPARATOR};
+use crate::output::frequency::{FrequencyGroups, VariantFrequencyCache};
 
 /// The Parquet format's row-invariant state: the schema, the type and
 /// production of every tab column, and the chromosome ranks `contig_index`
@@ -32,6 +33,7 @@ pub struct ParquetOutputFormatter {
     tab_columns: Vec<String>,
     columns: Vec<ColumnSpec>,
     plugin_columns: fields::PluginColumns,
+    freq_groups: FrequencyGroups,
     options: FieldOptions,
     contig_order: Vec<String>,
     contig_ranks: HashMap<String, i32>,
@@ -43,6 +45,7 @@ struct ColumnSpec {
     plugin_is_list: bool,
     always_clean: bool,
     dash_is_a_value: bool,
+    can_write_empty_core: bool,
 }
 
 impl ParquetOutputFormatter {
@@ -81,10 +84,12 @@ impl ParquetOutputFormatter {
                     plugin_is_list: fields::plugin_value_is_a_list(name),
                     always_clean,
                     dash_is_a_value: fields::dash_is_a_value(name),
+                    can_write_empty_core: fields::can_write_empty_core_field(name),
                 }
             })
             .collect();
         let plugin_columns = fields::PluginColumns::new(&tab_columns, &options);
+        let freq_groups = options.frequency_groups();
         let contig_ranks = contig_order
             .iter()
             .enumerate()
@@ -100,6 +105,7 @@ impl ParquetOutputFormatter {
             tab_columns,
             columns,
             plugin_columns,
+            freq_groups,
             options,
             contig_order,
             contig_ranks,
@@ -157,6 +163,7 @@ pub struct RowBatchBuilder {
     positions: Vec<u64>,
     lines: Vec<u64>,
     scratch: Vec<u8>,
+    freq_cache: VariantFrequencyCache,
     rows: usize,
 }
 
@@ -178,6 +185,7 @@ impl RowBatchBuilder {
             positions: Vec::new(),
             lines: Vec::new(),
             scratch: Vec::new(),
+            freq_cache: VariantFrequencyCache::new(),
             rows: 0,
             formatter,
         }
@@ -192,6 +200,7 @@ impl RowBatchBuilder {
     /// percent-encoded as every text format encodes them.
     pub fn push_record<'a>(&mut self, record: &[&'a InputVariant], rows: &mut Vec<Row<'a>>) {
         fields::record_rows_into(record, rows);
+        self.freq_cache.reset();
         let formatter = &self.formatter;
         let mut stack_pv = [None; 128];
         let mut heap_pv;
@@ -293,6 +302,27 @@ impl RowBatchBuilder {
                                 ",",
                             );
                         }
+                        fields::CompiledField::Frequency(idx) => {
+                            if !variant.colocated_variants.is_empty() {
+                                self.freq_cache
+                                    .ensure_populated(variant, &formatter.freq_groups);
+                                self.freq_cache.write_column(&mut self.scratch, idx, ",");
+                            }
+                        }
+                        fields::CompiledField::MaxAf => {
+                            if !variant.colocated_variants.is_empty() {
+                                self.freq_cache
+                                    .ensure_populated(variant, &formatter.freq_groups);
+                                self.freq_cache.write_max_af(&mut self.scratch);
+                            }
+                        }
+                        fields::CompiledField::MaxAfPops => {
+                            if !variant.colocated_variants.is_empty() {
+                                self.freq_cache
+                                    .ensure_populated(variant, &formatter.freq_groups);
+                                self.freq_cache.write_max_af_pops(&mut self.scratch, ",");
+                            }
+                        }
                         _ => {
                             fields::write_field_value_without_plugin(
                                 &mut self.scratch,
@@ -315,7 +345,10 @@ impl RowBatchBuilder {
                     );
                 }
                 if self.scratch.is_empty() {
-                    if fields::empty_value_is_written(name, variant, tc, &formatter.options) {
+                    if pv.is_none() && no_custom && !spec.can_write_empty_core {
+                        cell.append_null();
+                    } else if fields::empty_value_is_written(name, variant, tc, &formatter.options)
+                    {
                         cell.append_text("");
                     } else {
                         cell.append_null();
