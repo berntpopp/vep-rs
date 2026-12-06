@@ -1372,6 +1372,170 @@ impl TabixAnnotator {
         Ok(Some((rows, counts)))
     }
 
+    /// Batch query for SNV-oriented tables that filters raw BGZF line bytes by
+    /// `chr`, `(pos, ref, alt)` (when `ref_col` is `Some`) or `(pos, alt)`
+    /// (when `ref_col` is `None`) before allocating a [`TabixRecord`].
+    ///
+    /// Every row whose allele cell is not a single ACGT base (indels, MNVs,
+    /// malformed or missing allele cells) and every row falling inside a
+    /// non-SNV variant's window is kept verbatim via [`Self::record_on_raw_with_start`]
+    /// so allele trimming and error reporting stay byte-identical to
+    /// [`Self::query_batch`].
+    pub(crate) fn query_batch_snv_filtered<'a>(
+        &self,
+        queries: impl IntoIterator<Item = (&'a str, u64, u64, &'a InputVariant)>,
+        ref_col: Option<usize>,
+        alt_col: usize,
+        required_nonempty_col: Option<usize>,
+    ) -> Result<BatchQueryResult, PluginError> {
+        use rustc_hash::FxHashMap;
+
+        #[inline]
+        fn alt_bit(b: u8) -> Option<u8> {
+            match b.to_ascii_uppercase() {
+                b'A' => Some(1),
+                b'C' => Some(2),
+                b'G' => Some(4),
+                b'T' => Some(8),
+                _ => None,
+            }
+        }
+
+        type ChrAcc = (Vec<(u64, u64)>, FxHashMap<u64, u16>, Vec<(u64, u64)>);
+        let mut by_chr: HashMap<&'a str, ChrAcc> = HashMap::new();
+        for (chr, raw_start, raw_end, v) in queries {
+            let (s, e) = normalize_range_bounds(raw_start, raw_end);
+            let entry = by_chr.entry(chr).or_default();
+            entry.0.push((s, e));
+            let (var_ref, var_alt) = v.forward_strand_alleles();
+            if v.start == v.end && var_ref.len() == 1 && var_alt.len() == 1 {
+                if let Some(code) = if ref_col.is_some() {
+                    allele_match::snv_code(var_ref[0], var_alt[0]).map(|c| 1u16 << c)
+                } else {
+                    alt_bit(var_alt[0]).map(u16::from)
+                } {
+                    *entry.1.entry(v.start).or_insert(0) |= code;
+                    continue;
+                }
+            }
+            entry.2.push((s, e));
+        }
+        if by_chr.is_empty() {
+            return Ok(BatchQueryResult::empty());
+        }
+
+        let chr_col = self.config.chr_col;
+        let max_col = chr_col
+            .max(alt_col)
+            .max(ref_col.unwrap_or(0))
+            .max(required_nonempty_col.unwrap_or(0));
+        let start_is_span = self
+            .config
+            .end_col
+            .is_none_or(|end_col| end_col == self.config.start_col);
+        let mut all_records: HashMap<String, Vec<(u64, TabixRecord)>> = HashMap::new();
+
+        for (chr, (mut intervals, snv_mask, mut non_snv)) in by_chr {
+            intervals.sort_unstable_by_key(|&(s, _)| s);
+            let windows = merge_intervals(&intervals, 1);
+            non_snv.sort_unstable_by_key(|&(s, _)| s);
+            let non_snv_windows = merge_intervals(&non_snv, 1);
+
+            let mapped = self.query_windows_map(chr, &windows, &|line, line_start, file_chr| {
+                let trimmed = self.trim_raw_line(line);
+                let mut pos = 0usize;
+                let mut col = 0usize;
+                let mut chr_ok = false;
+                let mut ref_cell: Option<&[u8]> = None;
+                let mut alt_cell: Option<&[u8]> = None;
+                let mut req_cell: Option<&[u8]> = None;
+                loop {
+                    let end = trimmed[pos..]
+                        .find_byte(b'\t')
+                        .map_or(trimmed.len(), |i| pos + i);
+                    let cell = without_carriage_returns(&trimmed[pos..end]);
+                    if col == chr_col {
+                        if cell != file_chr.as_slice() {
+                            return None;
+                        }
+                        chr_ok = true;
+                    }
+                    if ref_col == Some(col) {
+                        ref_cell = Some(cell);
+                    }
+                    if col == alt_col {
+                        alt_cell = Some(cell);
+                    }
+                    if required_nonempty_col == Some(col) {
+                        req_cell = Some(cell);
+                    }
+                    if end == trimmed.len() || col >= max_col {
+                        break;
+                    }
+                    pos = end + 1;
+                    col += 1;
+                }
+                if !chr_ok {
+                    return None;
+                }
+                // Preserve rows missing a required column so plugins that fail
+                // on malformed rows at the position still report the error.
+                if required_nonempty_col.is_some() && req_cell.is_none_or(|c| c.is_empty()) {
+                    return self.record_on_raw_with_start(line, line_start, file_chr);
+                }
+                let can_skip = match (ref_col, ref_cell, alt_cell) {
+                    (Some(_), Some(r), Some(a)) if r.len() == 1 && a.len() == 1 => {
+                        allele_match::snv_code(r[0], a[0]).is_some_and(|code| {
+                            (snv_mask.get(&line_start).copied().unwrap_or(0) & (1u16 << code)) == 0
+                                && !overlaps_sorted(line_start, &non_snv_windows)
+                        })
+                    }
+                    (None, _, Some(a)) if a.len() == 1 => alt_bit(a[0]).is_some_and(|bit| {
+                        (snv_mask.get(&line_start).copied().unwrap_or(0) & u16::from(bit)) == 0
+                            && !overlaps_sorted(line_start, &non_snv_windows)
+                    }),
+                    _ => false,
+                };
+                if can_skip {
+                    return None;
+                }
+                self.record_on_raw_with_start(line, line_start, file_chr)
+            })?;
+
+            let found = match mapped {
+                Some(found) => Some(found),
+                None if start_is_span && !self.rows_as_tabix_indexes_them => {
+                    Some(self.query_windows(chr, &windows)?)
+                }
+                None => None,
+            };
+            if let Some(found) = found {
+                if !found.is_empty() {
+                    let entry = all_records
+                        .entry(chr.to_string())
+                        .or_insert_with(|| Vec::with_capacity(found.len()));
+                    for record in found {
+                        entry.push((record.start, record));
+                    }
+                }
+            } else {
+                let chr_regions: Vec<(&str, u64, u64)> =
+                    windows.iter().map(|&(s, e)| (chr, s, e)).collect();
+                let batch = self.query_batch(&chr_regions)?;
+                let (keys, records) = batch.into_records_of(chr);
+                if !records.is_empty() {
+                    let entry = all_records
+                        .entry(chr.to_string())
+                        .or_insert_with(|| Vec::with_capacity(records.len()));
+                    for (key, record) in keys.into_iter().zip(records) {
+                        entry.push((key, record));
+                    }
+                }
+            }
+        }
+        Ok(BatchQueryResult::from_chr_vecs(all_records))
+    }
+
     /// Aggregate numeric columns `[first_col..first_col + col_count)` directly
     /// over decompressed tabix line bytes for a batch of `(start, end, orig_idx)`
     /// spans on `chr`, avoiding `TabixRecord` and per-column `String` allocations.
@@ -3904,6 +4068,17 @@ pub(crate) fn normalize_range_bounds(start: u64, end: u64) -> (u64, u64) {
     }
 }
 
+/// Whether `pos` lies in any of `windows`, a sorted, disjoint list of
+/// inclusive `(start, end)` intervals.
+#[inline]
+pub(crate) fn overlaps_sorted(pos: u64, windows: &[(u64, u64)]) -> bool {
+    if windows.is_empty() {
+        return false;
+    }
+    let idx = windows.partition_point(|&(s, _)| s <= pos);
+    idx > 0 && pos <= windows[idx - 1].1
+}
+
 /// Contig-name spellings to try, in order, when resolving a query chromosome
 /// against a data file's own naming.
 ///
@@ -5535,14 +5710,21 @@ pub(crate) mod allele_match {
             .map(|_| matched_variant_alleles(record, variant, pos_col, ref_col, alt_col))
     }
 
+    /// The failure of `plugin` on a row of `file` at `chr:start` with no
+    /// reference or alternate allele cell, the row Ensembl VEP's
+    /// `get_matched_variant_alleles` dies on (Utils/Sequence.pm:968): the
+    /// plugin's `went wrong` warning names the row.
+    pub fn undefined_allele_row_at(plugin: &str, file: &str, chr: &str, start: u64) -> PluginError {
+        PluginError::Run(format!(
+            "{plugin}: the row of {file} at {chr}:{start} has no reference or alternate allele cell"
+        ))
+    }
+
     /// The failure of `plugin` on a row of `file` with no reference or alternate
     /// allele cell, the row Ensembl VEP's `get_matched_variant_alleles` dies on
     /// (Utils/Sequence.pm:968): the plugin's `went wrong` warning names the row.
     pub fn undefined_allele_row(plugin: &str, file: &str, record: &TabixRecord) -> PluginError {
-        PluginError::Run(format!(
-            "{plugin}: the row of {file} at {}:{} has no reference or alternate allele cell",
-            record.chr, record.start
-        ))
+        undefined_allele_row_at(plugin, file, &record.chr, record.start)
     }
 
     /// An allele pair trimmed of its shared bases, with the position the trim
@@ -11049,5 +11231,151 @@ mod key_position_tests {
         assert_eq!(super::cluster_end_for_shift(&windows, 0, Some(64)), 1);
         assert_eq!(super::cluster_end_for_shift(&windows, 0, Some(100)), 1);
         assert_eq!(super::cluster_end_for_shift(&windows, 0, Some(14)), 2);
+    }
+
+    #[test]
+    fn query_batch_snv_filtered_skips_non_matching_and_preserves_malformed_and_indels() {
+        use super::{TabixAnnotator, TabixConfig};
+        use crate::test_fixtures::{write_tabix_fixture, IndexSpec};
+        use vep_core::coordinate::Strand;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rows = [
+            "21\t99\tCT\tGA\t0.77",
+            "21\t99\tC\tG\t0.22",
+            "21\t100\tA\tG\t0.91",
+            "21\t100\tA\tC\t0.11",
+            "21\t100\tA\tT\t",
+            "21\t100\tG\tC",
+            "21\t200\tAT\tA\t0.55",
+            "21\t200\tA\tG\t0.44",
+        ];
+        let path = write_tabix_fixture(
+            dir.path(),
+            "snv_filter.tsv.gz",
+            &rows,
+            IndexSpec::standard(),
+        );
+        let config = TabixConfig {
+            file_path: path,
+            chr_col: 0,
+            start_col: 1,
+            end_col: None,
+            ref_col: Some(2),
+            alt_col: Some(3),
+            zero_based: false,
+        };
+        let table = TabixAnnotator::open(config.clone()).unwrap();
+        let snv = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        let del = InputVariant::new("21".into(), 200, 201, b"AT".to_vec(), b"A".to_vec());
+        // With ref_col + alt_col, non-matching SNVs at 100 are skipped while the
+        // non-SNV window at 200 retains every overlapping row.
+        let batch = table
+            .query_batch_snv_filtered(
+                [("21", 100, 100, &snv), ("21", 200, 201, &del)],
+                Some(2),
+                3,
+                None,
+            )
+            .unwrap();
+        let at_100: Vec<&str> = batch
+            .lookup_iter("21", 100, 100)
+            .map(|r| r.columns[3].as_str())
+            .collect();
+        assert_eq!(at_100, ["G"]);
+        assert_eq!(batch.lookup_iter("21", 200, 201).count(), 2);
+
+        // Reverse-strand SNV `T>C` matches forward-strand `A>G` at 100.
+        let mut rev_snv = InputVariant::new("21".into(), 100, 100, b"T".to_vec(), b"C".to_vec());
+        rev_snv.strand = Strand::Reverse;
+        let rev_batch = table
+            .query_batch_snv_filtered([("21", 100, 100, &rev_snv)], Some(2), 3, None)
+            .unwrap();
+        let rev_at_100: Vec<(&str, &str)> = rev_batch
+            .lookup_iter("21", 100, 100)
+            .map(|r| (r.columns[2].as_str(), r.columns[3].as_str()))
+            .collect();
+        assert_eq!(rev_at_100, [("A", "G")]);
+
+        // A wider window `(start - 2, end)` keeps a 2-base MNV at `start - 1`
+        // while skipping a 1-base SNV at `start - 1`.
+        let wide = table
+            .query_batch_snv_filtered([("21", 98, 100, &snv)], Some(2), 3, None)
+            .unwrap();
+        let in_wide: Vec<(u64, &str, &str)> = wide
+            .lookup_iter("21", 98, 100)
+            .map(|r| (r.start, r.columns[2].as_str(), r.columns[3].as_str()))
+            .collect();
+        assert_eq!(in_wide, [(99, "CT", "GA"), (100, "A", "G")]);
+
+        // With required_nonempty_col = Some(4), both the empty-cell row and the
+        // short row whose column 4 is absent (`None`) are preserved.
+        let with_req = table
+            .query_batch_snv_filtered([("21", 100, 100, &snv)], None, 3, Some(4))
+            .unwrap();
+        let at_100_req: Vec<(&str, &str)> = with_req
+            .lookup_iter("21", 100, 100)
+            .map(|r| (r.columns[2].as_str(), r.columns[3].as_str()))
+            .collect();
+        assert_eq!(at_100_req, [("A", "G"), ("A", "T"), ("G", "C")]);
+
+        // Start-only `query_windows_map -> Ok(None)` fallback (coordinate past
+        // the tabix index limit) reads via `query_windows` and returns every row
+        // at 100 identically to `query_batch`.
+        let far_snv = InputVariant::new(
+            "21".into(),
+            600_000_000,
+            600_000_000,
+            b"A".to_vec(),
+            b"G".to_vec(),
+        );
+        assert!(table
+            .query_windows_map(
+                "21",
+                &[(100, 100), (600_000_000, 600_000_000)],
+                &|_, _, _| Some(())
+            )
+            .unwrap()
+            .is_none());
+        let fallback_start_only = table
+            .query_batch_snv_filtered(
+                [
+                    ("21", 100, 100, &snv),
+                    ("21", 600_000_000, 600_000_000, &far_snv),
+                ],
+                Some(2),
+                3,
+                None,
+            )
+            .unwrap();
+        let expected_batch = table.query_batch(&[("21", 100, 100)]).unwrap();
+        let expected_all: Vec<(&str, &str)> = expected_batch
+            .lookup_iter("21", 100, 100)
+            .map(|r| (r.columns[2].as_str(), r.columns[3].as_str()))
+            .collect();
+        let got_start_only: Vec<(&str, &str)> = fallback_start_only
+            .lookup_iter("21", 100, 100)
+            .map(|r| (r.columns[2].as_str(), r.columns[3].as_str()))
+            .collect();
+        assert_eq!(got_start_only, expected_all);
+        assert_eq!(
+            fallback_start_only
+                .lookup_iter("21", 600_000_000, 600_000_000)
+                .count(),
+            0
+        );
+
+        // `rows_as_tabix_indexes_them` fallback takes `query_batch` directly.
+        let tabix_rows = TabixAnnotator::open(config)
+            .unwrap()
+            .reading_rows_as_tabix_indexes_them();
+        let fallback_tabix_rows = tabix_rows
+            .query_batch_snv_filtered([("21", 100, 100, &snv)], Some(2), 3, None)
+            .unwrap();
+        let got_tabix_rows: Vec<(&str, &str)> = fallback_tabix_rows
+            .lookup_iter("21", 100, 100)
+            .map(|r| (r.columns[2].as_str(), r.columns[3].as_str()))
+            .collect();
+        assert_eq!(got_tabix_rows, expected_all);
     }
 }

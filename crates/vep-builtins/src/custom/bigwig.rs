@@ -28,7 +28,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use bigtools::utils::file::reopen::ReopenableFile;
 use bigtools::{BBIReadError, BigWigRead, Value};
 use indexmap::IndexMap;
 use vep_core::custom_annotation::{
@@ -40,7 +39,7 @@ use vep_core::variation::perl_number_string;
 
 use super::grammar::{CustomSpec, Distance, MatchType, RecordLimit, SummaryStat};
 use super::source::{CustomError, CustomSource};
-use crate::bigwig::open_bigwig;
+use crate::bigwig::{open_bigwig, BigWigHandle};
 use crate::traits::PrefetchData;
 
 /// The widest span the per-record walk covers; a longer one takes the span
@@ -248,7 +247,7 @@ pub struct BigWigSource {
     spec: CustomSpec,
     short_name: Arc<str>,
     rules: Rules,
-    reader: Mutex<BigWigRead<ReopenableFile>>,
+    reader: Mutex<BigWigRead<BigWigHandle>>,
     /// The file's chromosomes by the name a variant reaches them under: the
     /// file's own name with a leading `chr` removed (ensembl-io
     /// `BigFileParser.pm:104-109`).
@@ -326,7 +325,7 @@ impl BigWigSource {
     /// `start..end`, clipped to it, in position order.
     fn intervals(
         &self,
-        reader: &mut BigWigRead<ReopenableFile>,
+        reader: &mut BigWigRead<BigWigHandle>,
         chromosome: &Chromosome,
         start: u32,
         end: u32,
@@ -426,7 +425,7 @@ impl BigWigSource {
     /// query over the window alone returns.
     fn annotate_clusters(
         &self,
-        reader: &mut BigWigRead<ReopenableFile>,
+        reader: &mut BigWigRead<BigWigHandle>,
         chromosome: &Chromosome,
         windows: &mut [Window],
         variants: &[InputVariant],
@@ -470,7 +469,7 @@ impl BigWigSource {
     /// span holds no value.
     fn annotate_long_span(
         &self,
-        reader: &mut BigWigRead<ReopenableFile>,
+        reader: &mut BigWigRead<BigWigHandle>,
         chromosome: &Chromosome,
         variant: &InputVariant,
     ) -> Result<Option<CustomAnnotations>, CustomError> {

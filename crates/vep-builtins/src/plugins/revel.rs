@@ -467,6 +467,18 @@ impl BuiltinPlugin for RevelPlugin {
         // each a seek and a block inflated on its own. A structural variant's
         // alleles are class words no single-base row matches, so its span,
         // which can cover megabases of rows, is left out.
+        if let Some(tabix) = store.as_tabix() {
+            let batch = tabix.query_batch_snv_filtered(
+                variants
+                    .iter()
+                    .filter(|v| !v.is_structural)
+                    .map(|v| (table_contig(v, self.assembly), v.start, v.end, v)),
+                Some(self.layout.reference),
+                self.layout.alternate,
+                None,
+            )?;
+            return Ok(Some(PrefetchData::new(batch)));
+        }
         let regions: Vec<(&str, u64, u64)> = variants
             .iter()
             .filter(|v| !v.is_structural)

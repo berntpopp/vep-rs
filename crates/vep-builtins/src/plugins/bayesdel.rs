@@ -225,6 +225,21 @@ impl BuiltinPlugin for BayesDelPlugin {
         if variants.is_empty() {
             return Ok(Some(PrefetchData::new(BatchQueryResult::empty())));
         }
+        if let Some(tabix) = store.as_tabix() {
+            let batch = tabix.query_batch_snv_filtered(
+                variants
+                    .iter()
+                    .filter(|v| self.annotates_variant(v))
+                    .map(|v| {
+                        let (start, end) = Self::span(v);
+                        (table_contig(v, self.assembly), start, end, v)
+                    }),
+                None,
+                ALT_COL,
+                None,
+            )?;
+            return Ok(Some(PrefetchData::new(batch)));
+        }
         let regions: Vec<(&str, u64, u64)> = variants
             .iter()
             .filter(|v| self.annotates_variant(v))

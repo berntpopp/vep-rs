@@ -312,6 +312,21 @@ impl BuiltinPlugin for PrimateAiPlugin {
         let Some(store) = &self.store else {
             return Ok(None);
         };
+        if let Some(tabix) = store.as_tabix() {
+            let batch = tabix.query_batch_snv_filtered(
+                variants
+                    .iter()
+                    .filter(|v| self.annotates_variant(v) && Self::scorable_alt(v).is_some())
+                    .map(|v| {
+                        let (start, end) = Self::span(v);
+                        (table_contig(v, self.assembly), start, end, v)
+                    }),
+                None,
+                self.alt_col,
+                Some(self.score_col),
+            )?;
+            return Ok(Some(PrefetchData::new(batch)));
+        }
         let regions: Vec<(&str, u64, u64)> = variants
             .iter()
             .filter(|v| self.annotates_variant(v) && Self::scorable_alt(v).is_some())

@@ -371,34 +371,90 @@ fn bgzf_header_len(header: &[u8]) -> Option<usize> {
     bgzf.then(|| usize::from(u16::from_le_bytes([header[16], header[17]])) + 1)
 }
 
-/// Fills `buf` with the bytes of `file`, whose length is `file_len`, from
-/// `at`; `None` when they lie past the end or the read fails.
-fn read_file_at(mut file: &File, file_len: u64, at: u64, buf: &mut [u8]) -> Option<()> {
-    if at.checked_add(buf.len() as u64)? > file_len {
-        return None;
-    }
-    file.seek(SeekFrom::Start(at)).ok()?;
-    file.read_exact(buf).ok()
+/// Sliding buffered reader used by [`check_gzi`] so validating a large BGZF
+/// `.gzi` scans sequentially in multi-megabyte chunks instead of issuing two
+/// tiny `seek` + `read` syscalls per block, while leaving the handle's `Mmap`
+/// untouched and freeing the buffer as soon as validation returns.
+struct GziScanReader<'a> {
+    file: &'a File,
+    file_len: u64,
+    buf: Vec<u8>,
+    win_start: u64,
+    win_len: usize,
 }
 
-/// The length of the BGZF block starting at `at` in `file`, read from its
-/// header, or `None` when the bytes there are not a BGZF header.
-fn bgzf_block_len(file: &File, file_len: u64, at: u64) -> Option<usize> {
-    let mut header = [0u8; BGZF_HEADER_LEN];
-    read_file_at(file, file_len, at, &mut header)?;
-    bgzf_header_len(&header)
-}
-
-/// The ISIZE field of the block at `at` of length `len`: its uncompressed size,
-/// or `None` when `len` is under the field's four bytes or the block's last four
-/// bytes lie outside the file.
-fn bgzf_block_isize(file: &File, file_len: u64, at: u64, len: usize) -> Option<u64> {
-    if len < 4 {
-        return None;
+impl<'a> GziScanReader<'a> {
+    fn new(file: &'a File, file_len: u64) -> Self {
+        const MAX_CHUNK: usize = 4 << 20;
+        let cap = usize::try_from(file_len)
+            .unwrap_or(MAX_CHUNK)
+            .min(MAX_CHUNK);
+        Self {
+            file,
+            file_len,
+            buf: vec![0u8; cap],
+            win_start: 0,
+            win_len: 0,
+        }
     }
-    let mut tail = [0u8; 4];
-    read_file_at(file, file_len, at.checked_add(len as u64)? - 4, &mut tail)?;
-    Some(u64::from(u32::from_le_bytes(tail)))
+
+    /// Fills `dst` with the bytes from `at`; `None` when they lie past the end
+    /// or the read fails.
+    fn read_at(&mut self, at: u64, dst: &mut [u8]) -> Option<()> {
+        let end = at.checked_add(dst.len() as u64)?;
+        if end > self.file_len {
+            return None;
+        }
+        if dst.is_empty() {
+            return Some(());
+        }
+        if at >= self.win_start && end <= self.win_start + self.win_len as u64 {
+            let offset = (at - self.win_start) as usize;
+            dst.copy_from_slice(&self.buf[offset..offset + dst.len()]);
+            return Some(());
+        }
+        let want = usize::try_from(self.file_len - at)
+            .unwrap_or(self.buf.len())
+            .min(self.buf.len());
+        let mut file = self.file;
+        file.seek(SeekFrom::Start(at)).ok()?;
+        self.win_len = 0;
+        let mut filled = 0;
+        while filled < want {
+            match file.read(&mut self.buf[filled..want]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        self.win_start = at;
+        self.win_len = filled;
+        if filled < dst.len() {
+            return None;
+        }
+        dst.copy_from_slice(&self.buf[..dst.len()]);
+        Some(())
+    }
+
+    /// The length of the BGZF block starting at `at`, read from its header, or
+    /// `None` when the bytes there are not a BGZF header.
+    fn bgzf_block_len(&mut self, at: u64) -> Option<usize> {
+        let mut header = [0u8; BGZF_HEADER_LEN];
+        self.read_at(at, &mut header)?;
+        bgzf_header_len(&header)
+    }
+
+    /// The ISIZE field of the block at `at` of length `len`: its uncompressed
+    /// size, or `None` when `len` is under four bytes or past the file's end.
+    fn bgzf_block_isize(&mut self, at: u64, len: usize) -> Option<u64> {
+        if len < 4 {
+            return None;
+        }
+        let mut tail = [0u8; 4];
+        self.read_at(at.checked_add(len as u64)? - 4, &mut tail)?;
+        Some(u64::from(u32::from_le_bytes(tail)))
+    }
 }
 
 /// Why [`check_gzi`] refused a file: its index does not describe it, with the
@@ -425,6 +481,7 @@ enum BgzfRefusal {
 /// would bring the whole file into the process under the kernel's readahead,
 /// and a handle's resident size is meant to be what its reads touch.
 fn check_gzi(file: &File, len: u64, index: &[(u64, u64)]) -> Result<u64, BgzfRefusal> {
+    let mut scan = GziScanReader::new(file, len);
     let not_a_block = |at: u64| {
         BgzfRefusal::IndexMismatch(if at == 0 {
             "the file does not start with a BGZF block".to_string()
@@ -435,34 +492,38 @@ fn check_gzi(file: &File, len: u64, index: &[(u64, u64)]) -> Result<u64, BgzfRef
     // The (compressed, uncompressed) end of the whole BGZF block starting at
     // `start`, refused when the bytes there are not one or its ISIZE is over the
     // limit.
-    let block_end = |start: (u64, u64)| -> Result<(u64, u64), BgzfRefusal> {
-        let block_len = bgzf_block_len(file, len, start.0).ok_or_else(|| not_a_block(start.0))?;
-        let block_isize =
-            bgzf_block_isize(file, len, start.0, block_len).ok_or_else(|| not_a_block(start.0))?;
-        if block_isize > BGZF_MAX_ISIZE {
-            return Err(BgzfRefusal::OversizedBlock(start.0));
-        }
-        Ok((start.0 + block_len as u64, start.1 + block_isize))
-    };
+    let block_end =
+        |scan: &mut GziScanReader<'_>, start: (u64, u64)| -> Result<(u64, u64), BgzfRefusal> {
+            let block_len = scan
+                .bgzf_block_len(start.0)
+                .ok_or_else(|| not_a_block(start.0))?;
+            let block_isize = scan
+                .bgzf_block_isize(start.0, block_len)
+                .ok_or_else(|| not_a_block(start.0))?;
+            if block_isize > BGZF_MAX_ISIZE {
+                return Err(BgzfRefusal::OversizedBlock(start.0));
+            }
+            Ok((start.0 + block_len as u64, start.1 + block_isize))
+        };
     // The length of the whole BGZF block at `at` when it holds no data.
-    let empty_block = |at: u64| -> Option<u64> {
-        let block_len = bgzf_block_len(file, len, at)?;
-        (bgzf_block_isize(file, len, at, block_len)? == 0).then_some(block_len as u64)
+    let empty_block = |scan: &mut GziScanReader<'_>, at: u64| -> Option<u64> {
+        let block_len = scan.bgzf_block_len(at)?;
+        (scan.bgzf_block_isize(at, block_len)? == 0).then_some(block_len as u64)
     };
     // The first block that holds data starts the sequence, at byte 0 unless
     // blocks holding none precede it; the index leaves it implicit.
     let mut start = (0u64, 0u64);
-    while let Some(block_len) = empty_block(start.0) {
+    while let Some(block_len) = empty_block(&mut scan, start.0) {
         if start.0 + block_len >= len {
             break;
         }
         start.0 += block_len;
     }
     for &next in index {
-        let end = block_end(start)?;
+        let end = block_end(&mut scan, start)?;
         let mut reached = end;
         while next != reached {
-            match empty_block(reached.0) {
+            match empty_block(&mut scan, reached.0) {
                 Some(block_len) => reached.0 += block_len,
                 None => break,
             }
@@ -475,9 +536,9 @@ fn check_gzi(file: &File, len: u64, index: &[(u64, u64)]) -> Result<u64, BgzfRef
         }
         start = next;
     }
-    let mut end = block_end(start)?;
+    let mut end = block_end(&mut scan, start)?;
     while end.0 + (BGZF_EOF_LEN as u64) < len {
-        match empty_block(end.0) {
+        match empty_block(&mut scan, end.0) {
             Some(block_len) => end.0 += block_len,
             None => break,
         }
@@ -485,8 +546,8 @@ fn check_gzi(file: &File, len: u64, index: &[(u64, u64)]) -> Result<u64, BgzfRef
     if end.0 == len {
         Ok(end.1)
     } else if end.0 + BGZF_EOF_LEN as u64 == len {
-        let eof_block = bgzf_block_len(file, len, end.0) == Some(BGZF_EOF_LEN)
-            && bgzf_block_isize(file, len, end.0, BGZF_EOF_LEN) == Some(0);
+        let eof_block = scan.bgzf_block_len(end.0) == Some(BGZF_EOF_LEN)
+            && scan.bgzf_block_isize(end.0, BGZF_EOF_LEN) == Some(0);
         if eof_block {
             Ok(end.1)
         } else {
@@ -4520,5 +4581,34 @@ mod tests {
         non_canon_flg[3] = 4 | 8;
         assert_eq!(inflate_canonical_bgzf_block(&non_canon_flg), None);
         assert_eq!(inflate_canonical_bgzf_block(&canonical[..len - 1]), None);
+    }
+
+    #[test]
+    fn gzi_scan_reader_handles_chunk_boundaries_backward_seeks_and_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bytes.bin");
+        let payload: Vec<u8> = (0u32..5000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut reader = GziScanReader {
+            file: &file,
+            file_len: payload.len() as u64,
+            buf: vec![0u8; 64],
+            win_start: 0,
+            win_len: 0,
+        };
+        let mut out = [0u8; 18];
+        // Cross a 64-byte chunk boundary, jump backward, read exact tail, and fail past EOF.
+        reader.read_at(55, &mut out).unwrap();
+        assert_eq!(&out, &payload[55..73]);
+        reader.read_at(10, &mut out).unwrap();
+        assert_eq!(&out, &payload[10..28]);
+        let mut tail = [0u8; 4];
+        reader.read_at(payload.len() as u64 - 4, &mut tail).unwrap();
+        assert_eq!(&tail, &payload[payload.len() - 4..]);
+        assert!(reader
+            .read_at(payload.len() as u64 - 3, &mut tail)
+            .is_none());
+        assert!(reader.read_at(u64::MAX, &mut tail).is_none());
     }
 }

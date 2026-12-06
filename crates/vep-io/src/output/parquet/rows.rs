@@ -15,13 +15,14 @@ use arrow_array::builder::{
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, SchemaRef};
 
+use vep_core::consequence::RowKind;
 use vep_core::variant::InputVariant;
 
 use super::cells::{parse_bool, parse_flag, parse_positions};
 use super::{
     column_type, list_field, positions_fields, schema, BoolSpelling, ColumnType, Positions,
 };
-use crate::output::fields::{self, FieldOptions, Row};
+use crate::output::fields::{self, FieldOptions, Row, PLUGIN_LIST_SEPARATOR};
 
 /// The Parquet format's row-invariant state: the schema, the type and
 /// production of every tab column, and the chromosome ranks `contig_index`
@@ -30,6 +31,7 @@ pub struct ParquetOutputFormatter {
     schema: SchemaRef,
     tab_columns: Vec<String>,
     columns: Vec<ColumnSpec>,
+    plugin_columns: fields::PluginColumns,
     options: FieldOptions,
     contig_order: Vec<String>,
     contig_ranks: HashMap<String, i32>,
@@ -37,9 +39,9 @@ pub struct ParquetOutputFormatter {
 
 struct ColumnSpec {
     column_type: ColumnType,
-    /// Whether the configuration produces the column; an unproduced one is
-    /// NULL on every row, as the tab format prints `-`.
-    produced: bool,
+    compiled: fields::CompiledField,
+    plugin_is_list: bool,
+    always_clean: bool,
     dash_is_a_value: bool,
 }
 
@@ -61,17 +63,28 @@ impl ParquetOutputFormatter {
         let custom_fields = fields::custom_field_names(&options.custom_sources);
         let columns: Vec<ColumnSpec> = tab_columns
             .iter()
-            .map(|name| ColumnSpec {
-                column_type: if options.plugin_fields.contains(name) || custom_fields.contains(name)
-                {
-                    ColumnType::Text
-                } else {
-                    column_type(name)
-                },
-                produced: fields::field_is_produced(name, &options),
-                dash_is_a_value: fields::dash_is_a_value(name),
+            .map(|name| {
+                let compiled = fields::compile_field(name, &options);
+                let always_clean = match compiled {
+                    fields::CompiledField::Core(core) => core.is_always_vcf_clean(&options),
+                    _ => false,
+                };
+                ColumnSpec {
+                    column_type: if options.plugin_fields.contains(name)
+                        || custom_fields.contains(name)
+                    {
+                        ColumnType::Text
+                    } else {
+                        column_type(name)
+                    },
+                    compiled,
+                    plugin_is_list: fields::plugin_value_is_a_list(name),
+                    always_clean,
+                    dash_is_a_value: fields::dash_is_a_value(name),
+                }
             })
             .collect();
+        let plugin_columns = fields::PluginColumns::new(&tab_columns, &options);
         let contig_ranks = contig_order
             .iter()
             .enumerate()
@@ -86,6 +99,7 @@ impl ParquetOutputFormatter {
             ),
             tab_columns,
             columns,
+            plugin_columns,
             options,
             contig_order,
             contig_ranks,
@@ -179,39 +193,127 @@ impl RowBatchBuilder {
     pub fn push_record<'a>(&mut self, record: &[&'a InputVariant], rows: &mut Vec<Row<'a>>) {
         fields::record_rows_into(record, rows);
         let formatter = &self.formatter;
+        let mut stack_pv = [None; 128];
+        let mut heap_pv;
+        let pv_len = formatter.plugin_columns.len();
+        let plugin_values: &mut [Option<&'a str>] = if pv_len <= stack_pv.len() {
+            &mut stack_pv[..pv_len]
+        } else {
+            heap_pv = vec![None; pv_len];
+            &mut heap_pv
+        };
+        let mut cached_variant: Option<(*const InputVariant, RowKind, bool)> = None;
+        let mut cached_chr_ptr: *const InputVariant = std::ptr::null();
+        let mut cached_contig_index: i32 = 0;
+        let mut variant_has_plugins = false;
+        let mut saved_overrides: Vec<(usize, Option<&'a str>)> = Vec::new();
         for &(variant, tc) in rows.iter() {
+            let vptr = variant as *const InputVariant;
+            if vptr != cached_chr_ptr {
+                cached_contig_index = formatter.contig_index(&variant.chr);
+                cached_chr_ptr = vptr;
+            }
+            let summary_row = tc.is_none() && variant.summary_terms.is_some();
+            let kind = RowKind::of_row(tc.map(|x| x.feature_type));
+            let key = (vptr, kind, summary_row);
+            if cached_variant != Some(key) {
+                variant_has_plugins = formatter.plugin_columns.fill_variant_slice(
+                    plugin_values,
+                    variant,
+                    kind,
+                    summary_row,
+                );
+                cached_variant = Some(key);
+            }
+            let row_has_plugins =
+                formatter
+                    .plugin_columns
+                    .overlay_row_slice(plugin_values, tc, &mut saved_overrides);
+            let has_plugins = variant_has_plugins || row_has_plugins;
+            let no_custom = variant.custom_annotations.is_empty();
+
             let start = variant.original_start.unwrap_or(variant.start);
             let end = variant.original_end.unwrap_or(variant.end);
-            self.contig_index
-                .append_value(formatter.contig_index(&variant.chr));
+            self.contig_index.append_value(cached_contig_index);
             self.chrom.append_value(&variant.original_chr);
             self.pos.append_value(start.min(end) as i64);
             self.end.append_value(start.max(end) as i64);
-            self.reference
-                .append_value(String::from_utf8_lossy(&variant.ref_allele));
-            self.alt
-                .append_value(String::from_utf8_lossy(variant.alt_allele()));
+            match std::str::from_utf8(&variant.ref_allele) {
+                Ok(s) => self.reference.append_value(s),
+                Err(_) => self
+                    .reference
+                    .append_value(String::from_utf8_lossy(&variant.ref_allele)),
+            }
+            let alt_bytes = variant.alt_allele();
+            match std::str::from_utf8(alt_bytes) {
+                Ok(s) => self.alt.append_value(s),
+                Err(_) => self.alt.append_value(String::from_utf8_lossy(alt_bytes)),
+            }
             self.positions.push(variant.input_position);
             self.lines.push(variant.input_record);
-            for ((name, spec), cell) in formatter
+            for (i, ((name, spec), cell)) in formatter
                 .tab_columns
                 .iter()
                 .zip(&formatter.columns)
                 .zip(&mut self.cells)
+                .enumerate()
             {
-                if !spec.produced {
+                if matches!(spec.compiled, fields::CompiledField::Unproduced) {
                     cell.append_null();
                     continue;
                 }
                 self.scratch.clear();
-                fields::write_field_value(
-                    &mut self.scratch,
-                    name,
-                    variant,
-                    tc,
-                    &formatter.options,
-                    ",",
-                );
+                let pv = if has_plugins {
+                    formatter.plugin_columns.value(plugin_values, i)
+                } else {
+                    None
+                };
+                if let Some(value) = pv {
+                    if spec.plugin_is_list {
+                        fields::push_joined(
+                            &mut self.scratch,
+                            value.split(PLUGIN_LIST_SEPARATOR),
+                            ",",
+                        );
+                    } else {
+                        self.scratch.extend_from_slice(value.as_bytes());
+                    }
+                } else if matches!(spec.compiled, fields::CompiledField::PurePlugin) && no_custom {
+                    cell.append_null();
+                    continue;
+                } else if !summary_row {
+                    match spec.compiled {
+                        fields::CompiledField::Core(core) => {
+                            fields::write_fast_core_field(
+                                &mut self.scratch,
+                                core,
+                                variant,
+                                tc,
+                                &formatter.options,
+                                ",",
+                            );
+                        }
+                        _ => {
+                            fields::write_field_value_without_plugin(
+                                &mut self.scratch,
+                                name,
+                                variant,
+                                tc,
+                                &formatter.options,
+                                ",",
+                            );
+                        }
+                    }
+                } else {
+                    fields::write_field_value_without_plugin(
+                        &mut self.scratch,
+                        name,
+                        variant,
+                        tc,
+                        &formatter.options,
+                        ",",
+                    );
+                }
                 if self.scratch.is_empty() {
                     if fields::empty_value_is_written(name, variant, tc, &formatter.options) {
                         cell.append_text("");
@@ -220,13 +322,23 @@ impl RowBatchBuilder {
                     }
                     continue;
                 }
-                fields::percent_encode_control_bytes(&mut self.scratch, 0);
-                let text = String::from_utf8_lossy(&self.scratch);
-                if text == "-" && !spec.dash_is_a_value {
+                if !spec.always_clean || summary_row || pv.is_some() {
+                    fields::percent_encode_control_bytes(&mut self.scratch, 0);
+                }
+                if self.scratch.as_slice() == b"-" && !spec.dash_is_a_value {
                     cell.append_null();
                 } else {
-                    cell.append_text(&text);
+                    match std::str::from_utf8(&self.scratch) {
+                        Ok(text) => cell.append_text(text),
+                        Err(_) => {
+                            let text = String::from_utf8_lossy(&self.scratch);
+                            cell.append_text(&text);
+                        }
+                    }
                 }
+            }
+            if !saved_overrides.is_empty() {
+                fields::PluginColumns::restore_row_slice(plugin_values, &mut saved_overrides);
             }
             self.rows += 1;
         }
@@ -784,5 +896,38 @@ mod tests {
             text_cell(&batch, "Uploaded_variation", 0).as_deref(),
             Some("rs%091")
         );
+    }
+
+    #[test]
+    fn compiled_row_batch_builder_handles_plugins_overrides_and_empty_strings() {
+        let mut opts = FieldOptions::default();
+        opts.set_plugin_fields(["MY_PLUG".to_string(), "ABSENT_PLUG".to_string()]);
+        let f = Arc::new(ParquetOutputFormatter::new(
+            opts,
+            vec!["MY_PLUG".to_string(), "ABSENT_PLUG".to_string()],
+            vec!["21".to_string()],
+        ));
+        let mut v = variant();
+        let second_tc = v.transcript_consequences[0].clone();
+        v.transcript_consequences.push(second_tc);
+        v.plugin_data.insert("MY_PLUG".into(), "var\tval".into());
+        v.transcript_consequences[0]
+            .plugin_data
+            .insert("MY_PLUG".into(), "row_val".into());
+        let batch = batch_of(&f, &v);
+        assert_eq!(text_cell(&batch, "MY_PLUG", 0).as_deref(), Some("row_val"));
+        assert_eq!(
+            text_cell(&batch, "MY_PLUG", 1).as_deref(),
+            Some("var%09val")
+        );
+        assert_eq!(text_cell(&batch, "ABSENT_PLUG", 0), None);
+        assert_eq!(text_cell(&batch, "ABSENT_PLUG", 1), None);
+
+        let mut v2 = variant();
+        v2.plugin_data.insert("MY_PLUG".into(), String::new());
+        v2.plugin_empty_strings.push("MY_PLUG".into());
+        let batch2 = batch_of(&f, &v2);
+        assert_eq!(text_cell(&batch2, "MY_PLUG", 0).as_deref(), Some(""));
+        assert_eq!(text_cell(&batch2, "ABSENT_PLUG", 0), None);
     }
 }
