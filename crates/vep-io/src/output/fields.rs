@@ -3609,18 +3609,29 @@ pub(crate) fn can_write_empty_core_field(field: &str) -> bool {
     )
 }
 
-/// Bitmask encoding for `Option<&[RowKind]>` in [`PluginColumns`]: `0x80` means
-/// unrestricted (`None`), otherwise bits 0..3 represent the four [`RowKind`]s.
-const ROW_KIND_UNRESTRICTED: u8 = 0x80;
+/// Bitmask encoding for `Option<&[RowKind]>` in [`PluginColumns`] and
+/// [`super::json::JsonOutputFormatter`]: `0xFF` means unrestricted (`None`),
+/// otherwise bits 0..4 represent the [`RowKind`] variants so callers test
+/// `(mask & row_kind_bit(kind)) != 0` in one branch.
+pub(crate) const ROW_KIND_UNRESTRICTED: u8 = 0xFF;
 
 #[inline]
-fn row_kind_bit(kind: RowKind) -> u8 {
+pub(crate) fn row_kind_bit(kind: RowKind) -> u8 {
     match kind {
         RowKind::Transcript => 1 << 0,
         RowKind::RegulatoryFeature => 1 << 1,
         RowKind::MotifFeature => 1 << 2,
         RowKind::Intergenic => 1 << 3,
         _ => 1 << 4,
+    }
+}
+
+/// Compiles `options.plugin_row_kinds.get(field)` into a single `u8` bitmask.
+#[inline]
+pub(crate) fn plugin_row_kind_mask(options: &FieldOptions, field: &str) -> u8 {
+    match options.plugin_row_kinds.get(field) {
+        None => ROW_KIND_UNRESTRICTED,
+        Some(list) => list.iter().fold(0u8, |m, &k| m | row_kind_bit(k)),
     }
 }
 
@@ -3751,11 +3762,7 @@ impl PluginColumns {
                 } else {
                     let slot = names.len();
                     names.insert(Box::from(column.as_str()), slot);
-                    let mask = match options.plugin_row_kinds.get(column) {
-                        None => ROW_KIND_UNRESTRICTED,
-                        Some(list) => list.iter().fold(0u8, |m, &k| m | row_kind_bit(k)),
-                    };
-                    kinds.push(mask);
+                    kinds.push(plugin_row_kind_mask(options, column));
                     slot
                 }
             })
@@ -3787,9 +3794,7 @@ impl PluginColumns {
         let mut any = false;
         for (key, value) in &variant.plugin_data {
             if let Some(&slot) = self.names.get(key.as_str()) {
-                let mask = self.kinds[slot];
-                let kind_ok = mask == ROW_KIND_UNRESTRICTED || (mask & kind_bit) != 0;
-                if kind_ok
+                if (self.kinds[slot] & kind_bit) != 0
                     && (!check_intergenic_keys
                         || !variant.intergenic_row_plugin_keys.iter().any(|k| k == key))
                 {
@@ -15049,8 +15054,10 @@ mod tests {
             "af_gnomadg",
             "max_af",
         ];
+        let mut flag_fields_set = std::collections::HashSet::new();
         for group in FLAG_FIELD_GROUPS {
             for &field in group.fields {
+                flag_fields_set.insert(field);
                 let expected_non_freq_non_source =
                     field != "SOURCE" && frequency::frequency_column(field).is_none();
                 assert_eq!(
@@ -15066,10 +15073,102 @@ mod tests {
                 }
             }
         }
+        // Reverse checks: default columns, SOURCE, frequency columns, and
+        // arbitrary non-flag names must never match `is_non_freq_non_source_flag_field`,
+        // and `colocated_field` must agree across every known output column.
+        for col in DEFAULT_OUTPUT_COLS {
+            if !flag_fields_set.contains(col) {
+                assert!(
+                    !is_non_freq_non_source_flag_field(col),
+                    "default column {col} must not match flag predicate"
+                );
+            }
+        }
+        for col in every_column() {
+            let in_freq_group = FLAG_FIELD_GROUPS
+                .iter()
+                .any(|g| FREQ_FLAGS.contains(&g.flag) && g.fields.contains(&col));
+            let expected_colocated = matches!(
+                col,
+                "Existing_variation"
+                    | "CLIN_SIG"
+                    | "SOMATIC"
+                    | "PHENO"
+                    | "PUBMED"
+                    | "VAR_SYNONYMS"
+                    | "CLINVAR_SOMATIC_CLASSIFICATION"
+                    | "FREQS"
+            ) || in_freq_group;
+            assert_eq!(
+                colocated_field(col),
+                expected_colocated,
+                "colocated_field mismatch on {col}"
+            );
+            let expected_non_freq_flag = flag_fields_set.contains(col)
+                && col != "SOURCE"
+                && frequency::frequency_column(col).is_none();
+            assert_eq!(
+                is_non_freq_non_source_flag_field(col),
+                expected_non_freq_flag,
+                "reverse flag check failed on {col}"
+            );
+        }
         assert!(!is_non_freq_non_source_flag_field("SOURCE"));
         assert!(!is_non_freq_non_source_flag_field("AF"));
         assert!(!is_non_freq_non_source_flag_field("ClinVar"));
-        assert!(can_write_empty_core_field("NEAREST"));
+
+        // Witness rows covering every core field that can emit an empty string
+        // with no plugins and no `--custom` annotations: every such field must
+        // be listed in `can_write_empty_core_field`.
+        for field in [
+            "TRANSCRIPTION_FACTORS",
+            "CELL_TYPE",
+            "NEAREST",
+            "REF_ALLELE",
+            "CLINVAR_SOMATIC_CLASSIFICATION",
+        ] {
+            assert!(can_write_empty_core_field(field), "{field}");
+        }
         assert!(!can_write_empty_core_field("HGVSc"));
+        let mut opts = FieldOptions::default();
+        opts.cell_type = true;
+        opts.nearest = true;
+        opts.show_ref_allele = true;
+        opts.check_existing = true;
+        opts.regulatory = true;
+        let mut v = InputVariant::new("21".into(), 100, 100, b"".to_vec(), b"A".to_vec());
+        v.allele_string = "/A".to_string();
+        v.nearest = Some(Vec::new());
+        let mut cv = vep_core::variant::ColocatedVariant::default();
+        cv.id = "rs1".into();
+        cv.start = 100;
+        cv.end = 100;
+        cv.allele_string = Some("/A".into());
+        let mut clinvar = vep_core::variation::ClinVarDetail::default();
+        clinvar.clinical_impact = Some(String::new());
+        cv.clinvar = Some(Box::new(clinvar));
+        v.colocated_variants.push(cv);
+        let mut motif_tc = TranscriptConsequence::default();
+        motif_tc.feature_type = FeatureType::MotifFeature;
+        motif_tc.motif = Some(Box::new(vep_core::consequence::MotifFields::new(
+            std::sync::Arc::from("MA0001.1"),
+            None,
+            None,
+            None,
+            std::sync::Arc::from([]),
+        )));
+        let mut reg_tc = TranscriptConsequence::default();
+        reg_tc.feature_type = FeatureType::RegulatoryFeature;
+        reg_tc.cell_type = Some(Box::new([]));
+        for tc in [None, Some(&motif_tc), Some(&reg_tc)] {
+            for col in every_column() {
+                if empty_value_is_written(col, &v, tc, &opts) {
+                    assert!(
+                        can_write_empty_core_field(col),
+                        "empty_value_is_written returned true for core column {col} missing from can_write_empty_core_field"
+                    );
+                }
+            }
+        }
     }
 }

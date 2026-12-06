@@ -2924,7 +2924,11 @@ impl Runner {
 
         info!("Transcript cache: {} (lazy per-chromosome)", self.cache.dir);
 
-        let variation_source = open_variation_source(&self.config, &self.cache)?;
+        let variation_source = open_variation_source(
+            &self.config,
+            &self.cache,
+            variation_source_reads_frequencies(&self.config),
+        )?;
         let sv_source = open_sv_source(&self.config, self.cache.assembly.as_deref())?;
         if sv_source.is_some() {
             self.print_notices(&[crate::sv_source::DUMP_LACKS_NOTICE]);
@@ -3902,6 +3906,7 @@ fn variation_source_reads_frequencies(config: &Config) -> bool {
 pub(crate) fn open_variation_source(
     config: &Config,
     cache: &ResolvedCache,
+    read_frequencies: bool,
 ) -> anyhow::Result<Option<Arc<VariationSource>>> {
     if !config.check_existing {
         return Ok(None);
@@ -3909,7 +3914,6 @@ pub(crate) fn open_variation_source(
     check_gnomad_columns(config, &cache.info)?;
     check_frequency_filter(config, &cache.info)?;
     let cache_dir = cache.dir.as_str();
-    let read_frequencies = variation_source_reads_frequencies(config);
     let source = VariationSource::open(
         Path::new(cache_dir),
         &cache.info,

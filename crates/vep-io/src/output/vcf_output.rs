@@ -2425,4 +2425,75 @@ mod tests {
             "{text}"
         );
     }
+
+    #[test]
+    fn vcf_frequency_cache_resets_escapes_and_handles_multiallelic() {
+        let mut opts = FieldOptions::default();
+        opts.check_existing = true;
+        opts.af = true;
+        opts.af_1kg = true;
+        opts.max_af = true;
+        let formatter = VcfOutputFormatter::new(
+            "CSQ".into(),
+            opts,
+            vec![],
+            Some(vec![
+                "Allele".into(),
+                "AF".into(),
+                "AFR_AF".into(),
+                "MAX_AF".into(),
+                "MAX_AF_POPS".into(),
+            ]),
+        );
+        let make = |alt: &[u8], af: &str, afr: &str| {
+            let mut v = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), alt.to_vec());
+            v.raw_input = Some("21\t100\t.\tA\tG,T\t.\t.\t.".into());
+            v.most_severe_consequence = Some(Consequence::IntergenicVariant);
+            let mut cv = vep_core::variant::ColocatedVariant::default();
+            cv.id = "rs1".into();
+            cv.start = 100;
+            cv.end = 100;
+            cv.allele_string = Some("A/G/T".into());
+            cv.matched_alleles = vec![vep_core::variant::MatchedAllele {
+                input_allele: String::from_utf8_lossy(alt).into_owned(),
+                input_index: 0,
+                record_allele: String::from_utf8_lossy(alt).into_owned(),
+                record_index: 1,
+            }];
+            cv.frequency_strings.insert(
+                "AF".into(),
+                format!("{}:{af}", String::from_utf8_lossy(alt)),
+            );
+            cv.frequency_strings.insert(
+                "AFR".into(),
+                format!("{}:{afr}", String::from_utf8_lossy(alt)),
+            );
+            v.colocated_variants.push(cv);
+            v
+        };
+        // Synthetic `;` in AFR exercises finalize_vcf_subfield escaping on
+        // CompiledField::Frequency and CompiledField::MaxAf (AF itself formats
+        // numeric values as `%.4f`).
+        let mut slot = make(b"G", "0.1", "0.25;x");
+        let line1 = formatter.format_record(&[&slot]).unwrap().remove(0);
+        assert!(
+            line1.ends_with("CSQ=G|0.1000|0.25%3Bx|0.25%3Bx|AFR"),
+            "unexpected line1: {line1}"
+        );
+        // Same stack slot with new variant confirms per-record freq_cache.reset().
+        slot = make(b"G", "0.1", "-");
+        let line2 = formatter.format_record(&[&slot]).unwrap().remove(0);
+        assert!(
+            line2.ends_with("CSQ=G|0.1000||0|AFR"),
+            "unexpected line2: {line2}"
+        );
+        // Multi-allelic record in one call.
+        slot = make(b"G", "0.1", "0.75");
+        let v_t = make(b"T", "0.2", "0.5");
+        let multi = formatter.format_record(&[&slot, &v_t]).unwrap().remove(0);
+        assert!(
+            multi.ends_with("CSQ=G|0.1000|0.75|0.75|AFR,T|0.2000|0.5|0.5|AFR"),
+            "unexpected multi: {multi}"
+        );
+    }
 }

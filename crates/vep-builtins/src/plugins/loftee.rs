@@ -844,7 +844,7 @@ impl BuiltinPlugin for LofteePlugin {
                         continue;
                     }
                     fields.clear();
-                    match self.annotate_into_with_summer(
+                    match self.annotate_into(
                         &variant.transcript_consequences[i],
                         variant,
                         &mut fields,
@@ -875,7 +875,7 @@ impl BuiltinPlugin for LofteePlugin {
         variant: &InputVariant,
         out: &mut Vec<(String, String, bool)>,
     ) -> Result<(), PluginError> {
-        self.annotate_into(tc, variant, out)
+        self.annotate_into(tc, variant, out, None)
     }
 
     fn run(
@@ -1192,27 +1192,19 @@ impl LofteePlugin {
         variant: &InputVariant,
     ) -> Result<IndexMap<String, String>, PluginError> {
         let mut fields = Vec::new();
-        self.annotate_into(tc, variant, &mut fields)?;
+        self.annotate_into(tc, variant, &mut fields, None)?;
         Ok(fields.into_iter().map(|(k, v, _)| (k, v)).collect())
     }
 
     /// Writes the `LoF` fields of one consequence row into `out`, avoiding a
-    /// temporary per-row map on the batch path.
-    fn annotate_into(
-        &self,
+    /// temporary per-row map on the batch path and optionally reusing a
+    /// chunk-scoped [`GerpSummer`].
+    fn annotate_into<'a>(
+        &'a self,
         tc: &TranscriptConsequence,
         variant: &InputVariant,
         out: &mut Vec<(String, String, bool)>,
-    ) -> Result<(), PluginError> {
-        self.annotate_into_with_summer(tc, variant, out, None)
-    }
-
-    fn annotate_into_with_summer(
-        &self,
-        tc: &TranscriptConsequence,
-        variant: &InputVariant,
-        out: &mut Vec<(String, String, bool)>,
-        summer: Option<&mut GerpSummer<'_>>,
+        summer: Option<&mut GerpSummer<'a>>,
     ) -> Result<(), PluginError> {
         // Only protein-coding transcripts get a LoF call (`LoF.pm` `run`).
         if tc.biotype() != Some("protein_coding") {
@@ -1260,19 +1252,14 @@ impl LofteePlugin {
                         filters.push("END_TRUNC");
                     }
                 } else if let Some(ref gerp) = self.gerp_reader {
-                    let dist = match summer {
-                        Some(summer) => gerp_weighted_dist_with_summer(
-                            ctx,
-                            chr,
-                            variant.start,
-                            gerp,
-                            self.exon_totals(tc),
-                            summer,
-                        )?,
-                        None => {
-                            gerp_weighted_dist(ctx, chr, variant.start, gerp, self.exon_totals(tc))?
-                        }
-                    };
+                    let dist = gerp_weighted_dist(
+                        ctx,
+                        chr,
+                        variant.start,
+                        gerp,
+                        self.exon_totals(tc),
+                        summer,
+                    )?;
                     if let Some((gerp_dist, bp_dist)) = dist {
                         // master's `LoF.pm`, the plugin Ensembl VEP runs on GRCh37,
                         // pushes `PERCENTILE` after `GERP_DIST` and `BP_DIST` (lines
@@ -1599,25 +1586,22 @@ fn last_exon_coding_length(ctx: &LofteeContext, _variant_exon_rank: u32) -> i64 
 /// `None` without a coding region. An interval on a chromosome the file lacks
 /// counts 0, warned about once per run; an interval the file could not give
 /// fails the row ([`GerpReadFailure`]).
-fn gerp_weighted_dist(
+fn gerp_weighted_dist<'a>(
     ctx: &LofteeContext,
     chr: &str,
     pos: u64,
-    reader: &GerpReader,
+    reader: &'a GerpReader,
     exon_totals: Option<ExonTotals<'_>>,
+    summer: Option<&mut GerpSummer<'a>>,
 ) -> Result<Option<(f64, u64)>, PluginError> {
-    let mut summer = GerpSummer::of(reader);
-    gerp_weighted_dist_with_summer(ctx, chr, pos, reader, exon_totals, &mut summer)
-}
-
-fn gerp_weighted_dist_with_summer(
-    ctx: &LofteeContext,
-    chr: &str,
-    pos: u64,
-    reader: &GerpReader,
-    exon_totals: Option<ExonTotals<'_>>,
-    summer: &mut GerpSummer<'_>,
-) -> Result<Option<(f64, u64)>, PluginError> {
+    let mut local_summer;
+    let summer = match summer {
+        Some(s) => s,
+        None => {
+            local_summer = GerpSummer::of(reader);
+            &mut local_summer
+        }
+    };
     let (Some(coding_start), Some(coding_end)) = (ctx.coding_region_start, ctx.coding_region_end)
     else {
         return Ok(None);
@@ -1745,6 +1729,7 @@ fn database_read_failure(database: &SqliteFile, reason: &str) -> PluginError {
 enum GerpSummer<'a> {
     BigWig {
         reader: Option<Box<BigWigRead<BigWigHandle>>>,
+        errored: bool,
         template: &'a Mutex<BigWigRead<BigWigHandle>>,
         idle: &'a Mutex<Vec<BigWigRead<BigWigHandle>>>,
         path: &'a str,
@@ -1757,6 +1742,7 @@ impl<'a> GerpSummer<'a> {
         match &reader.data {
             GerpData::BigWig { template, idle } => GerpSummer::BigWig {
                 reader: None,
+                errored: false,
                 template,
                 idle,
                 path: &reader.path,
@@ -1770,6 +1756,7 @@ impl<'a> GerpSummer<'a> {
         match self {
             GerpSummer::BigWig {
                 reader,
+                errored,
                 template,
                 idle,
                 path,
@@ -1790,6 +1777,7 @@ impl<'a> GerpSummer<'a> {
                                     })?,
                             ),
                         };
+                        *errored = false;
                         reader.insert(checked_out)
                     }
                 };
@@ -1799,11 +1787,21 @@ impl<'a> GerpSummer<'a> {
                 let q_end = hi as u32;
                 let mut sum = 0.0_f64;
                 let mut covered = 0.0_f64;
-                let values = reader
-                    .get_interval(chr, q_start, q_end)
-                    .map_err(|e| classify_bigwig_failure(path, e))?;
+                let values = reader.get_interval(chr, q_start, q_end).map_err(|e| {
+                    let failure = classify_bigwig_failure(path, e);
+                    if matches!(failure, GerpReadFailure::FailsRow(_)) {
+                        *errored = true;
+                    }
+                    failure
+                })?;
                 for value in values {
-                    let value = value.map_err(|e| classify_bigwig_failure(path, e))?;
+                    let value = value.map_err(|e| {
+                        let failure = classify_bigwig_failure(path, e);
+                        if matches!(failure, GerpReadFailure::FailsRow(_)) {
+                            *errored = true;
+                        }
+                        failure
+                    })?;
                     let clipped_start = value.start.max(q_start);
                     let clipped_end = value.end.min(q_end);
                     if clipped_end > clipped_start {
@@ -1847,11 +1845,19 @@ impl<'a> GerpSummer<'a> {
 
 impl Drop for GerpSummer<'_> {
     fn drop(&mut self) {
-        if let GerpSummer::BigWig { reader, idle, .. } = self {
+        if let GerpSummer::BigWig {
+            reader,
+            errored,
+            idle,
+            ..
+        } = self
+        {
             if let Some(reader) = reader.take() {
-                idle.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(*reader);
+                if !*errored {
+                    idle.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(*reader);
+                }
             }
         }
     }
@@ -3878,7 +3884,33 @@ mod tests {
         assert!(variants[0].transcript_consequences[1]
             .plugin_data
             .is_empty());
-        assert_eq!(lof_of(&variants[1]), vec![hc]);
+        assert_eq!(lof_of(&variants[1]), vec![hc.clone()]);
+
+        // Parallel path (> 64 variants): a failing row in one chunk still
+        // isolates its error, discards the broken reader instead of pooling it,
+        // and keeps every healthy row across all chunks.
+        let mut large: Vec<InputVariant> = (0..80)
+            .map(|i| {
+                let (gerp_tc, mut v) = gerp_row("21");
+                v.input_record = i as u64 + 1;
+                v.transcript_consequences = if i == 33 {
+                    vec![splice_row(), gerp_tc, splice_row()]
+                } else {
+                    vec![splice_row()]
+                };
+                v
+            })
+            .collect();
+        let err = p
+            .run_batch(&mut large)
+            .expect_err("parallel failing row must still surface error");
+        assert!(matches!(err, PluginError::Run(_)), "{err}");
+        assert_eq!(lof_of(&large[33]), vec![hc.clone(), None, hc.clone()]);
+        for (i, v) in large.iter().enumerate() {
+            if i != 33 {
+                assert_eq!(lof_of(v), vec![hc.clone()], "variant {i}");
+            }
+        }
     }
 
     #[test]

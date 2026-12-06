@@ -3111,6 +3111,13 @@ mod tests {
             Consequence::MissenseVariant,
             None,
         ));
+        // Ineligible: 1-base non-ACGT SNV (`A -> N`)
+        let mut v_non_acgt = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"N".to_vec());
+        v_non_acgt.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::MissenseVariant,
+            Some("R/G"),
+        ));
         // Ineligible: deletion (start != end)
         let mut v_del = InputVariant::new("21".into(), 100, 101, b"AG".to_vec(), b"-".to_vec());
         v_del.transcript_consequences.push(consequence(
@@ -3118,8 +3125,10 @@ mod tests {
             Consequence::MissenseVariant,
             Some("R/G"),
         ));
+        // Ineligible: no transcript consequences at all
+        let v_empty = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
 
-        let mut batch = vec![v_hit, v_rev, v_intron, v_no_aa, v_del];
+        let mut batch = vec![v_hit, v_rev, v_intron, v_no_aa, v_non_acgt, v_del, v_empty];
         plugin.run_batch(&mut batch).unwrap();
         assert_eq!(
             batch[0].transcript_consequences[0]
@@ -3138,10 +3147,12 @@ mod tests {
         assert!(batch[2].transcript_consequences[0].plugin_data.is_empty());
         assert!(batch[3].transcript_consequences[0].plugin_data.is_empty());
         assert!(batch[4].transcript_consequences[0].plugin_data.is_empty());
+        assert!(batch[5].transcript_consequences[0].plugin_data.is_empty());
+        assert!(batch[6].transcript_consequences.is_empty());
 
         // With `pep_match=0,consequence=ALL`, a row without `amino_acids` is
-        // still eligible and annotated, while a multi-transcript variant with
-        // an intronic row before a missense row annotates both matching rows.
+        // still eligible and annotated, while RegulatoryFeature and
+        // MotifFeature rows stay excluded.
         let plugin_all = load(
             Some(Assembly::Grch38),
             &[
@@ -3160,7 +3171,12 @@ mod tests {
         let mut reg = consequence("ENSR1", Consequence::RegulatoryRegionVariant, None);
         reg.feature_type = FeatureType::RegulatoryFeature;
         v_reg_only.transcript_consequences.push(reg);
-        let mut batch_all = vec![v_all, v_reg_only];
+        let mut v_motif_only =
+            InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        let mut motif = consequence("ENSM1", Consequence::TfBindingSiteVariant, None);
+        motif.feature_type = FeatureType::MotifFeature;
+        v_motif_only.transcript_consequences.push(motif);
+        let mut batch_all = vec![v_all, v_reg_only, v_motif_only];
         plugin_all.run_batch(&mut batch_all).unwrap();
         assert_eq!(
             batch_all[0].transcript_consequences[0]
@@ -3170,6 +3186,89 @@ mod tests {
             Some("0.05")
         );
         assert!(batch_all[1].transcript_consequences[0]
+            .plugin_data
+            .is_empty());
+        assert!(batch_all[2].transcript_consequences[0]
+            .plugin_data
+            .is_empty());
+
+        // Also exercise the `.vpd` BinaryStore prefetch branch (both non-empty
+        // and all-filtered empty regions).
+        use crate::binary_store::{BinaryStoreWriter, ContentIdentity};
+        let header: Arc<Vec<String>> = Arc::new(
+            HEADER
+                .trim_start_matches('#')
+                .split('\t')
+                .map(str::to_string)
+                .collect(),
+        );
+        let to_rec = |line: String| {
+            let columns: Vec<String> = line.split('\t').map(str::to_string).collect();
+            let start: u64 = columns[1].parse().unwrap();
+            TabixRecord {
+                chr: columns[0].clone(),
+                start,
+                end: start,
+                columns,
+                header: Some(Arc::clone(&header)),
+            }
+        };
+        let vpd_path = file.with_extension("vpd");
+        BinaryStoreWriter::new(vpd_path)
+            .write(
+                &header,
+                &[
+                    ("1".to_string(), vec![to_rec(detection_row())]),
+                    (
+                        "21".to_string(),
+                        vec![to_rec(row(
+                            ("21", 100, 100),
+                            ("A", "G"),
+                            ("R", "G"),
+                            "ENST1",
+                            "0.05",
+                            ".",
+                        ))],
+                    ),
+                ],
+                &TabixConfig::default(),
+                &ContentIdentity::of_file(&file).unwrap(),
+            )
+            .unwrap();
+        std::fs::remove_file(format!("{}.tbi", file.display())).unwrap();
+        let vpd_plugin = load(
+            Some(Assembly::Grch38),
+            &[file.to_str().unwrap(), "SIFT_score", "pep_match=1"],
+        )
+        .unwrap();
+        let mut vpd_hit = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        vpd_hit.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::MissenseVariant,
+            Some("R/G"),
+        ));
+        let mut vpd_skip = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        vpd_skip.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::IntronVariant,
+            None,
+        ));
+        let mut vpd_batch = vec![vpd_hit, vpd_skip.clone()];
+        vpd_plugin.run_batch(&mut vpd_batch).unwrap();
+        assert_eq!(
+            vpd_batch[0].transcript_consequences[0]
+                .plugin_data
+                .get("SIFT_score")
+                .map(String::as_str),
+            Some("0.05")
+        );
+        assert!(vpd_batch[1].transcript_consequences[0]
+            .plugin_data
+            .is_empty());
+        // All-filtered batch short-circuits without querying BinaryStore.
+        let mut vpd_empty_batch = vec![vpd_skip];
+        vpd_plugin.run_batch(&mut vpd_empty_batch).unwrap();
+        assert!(vpd_empty_batch[0].transcript_consequences[0]
             .plugin_data
             .is_empty());
     }

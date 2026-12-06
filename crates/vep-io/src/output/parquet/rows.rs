@@ -70,6 +70,7 @@ impl ParquetOutputFormatter {
                 let compiled = fields::compile_field(name, &options);
                 let always_clean = match compiled {
                     fields::CompiledField::Core(core) => core.is_always_vcf_clean(&options),
+                    fields::CompiledField::MaxAfPops => true,
                     _ => false,
                 };
                 ColumnSpec {
@@ -962,5 +963,68 @@ mod tests {
         let batch2 = batch_of(&f, &v2);
         assert_eq!(text_cell(&batch2, "MY_PLUG", 0).as_deref(), Some(""));
         assert_eq!(text_cell(&batch2, "ABSENT_PLUG", 0), None);
+    }
+
+    #[test]
+    fn parquet_frequency_cache_resets_across_reused_stack_slot_and_multiallelic() {
+        let mut opts = FieldOptions::default();
+        opts.check_existing = true;
+        opts.af = true;
+        opts.af_1kg = true;
+        opts.max_af = true;
+        let f = formatter(opts);
+        let make = |alt: &[u8], afr: &str| {
+            let mut v = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), alt.to_vec());
+            v.most_severe_consequence = Some(Consequence::IntergenicVariant);
+            let mut cv = vep_core::variant::ColocatedVariant::default();
+            cv.id = "rs1".into();
+            cv.start = 100;
+            cv.end = 100;
+            cv.allele_string = Some("A/G/T".into());
+            cv.matched_alleles = vec![vep_core::variant::MatchedAllele {
+                input_allele: String::from_utf8_lossy(alt).into_owned(),
+                input_index: 0,
+                record_allele: String::from_utf8_lossy(alt).into_owned(),
+                record_index: 1,
+            }];
+            cv.frequency_strings
+                .insert("AF".into(), format!("{}:0.1", String::from_utf8_lossy(alt)));
+            cv.frequency_strings.insert(
+                "AFR".into(),
+                format!("{}:{afr}", String::from_utf8_lossy(alt)),
+            );
+            v.colocated_variants.push(cv);
+            v
+        };
+        let mut builder = RowBatchBuilder::new(Arc::clone(&f));
+        let mut slot = make(b"G", "0.25");
+        builder.push_record(&[&slot], &mut Vec::new());
+        slot = make(b"G", "0.75");
+        builder.push_record(&[&slot], &mut Vec::new());
+        let v_t = make(b"T", "0.5");
+        builder.push_record(&[&slot, &v_t], &mut Vec::new());
+        let batch = builder.finish().rows;
+        let f64_cell = |column: &str, row: usize| -> Option<f64> {
+            let array = batch
+                .column_by_name(column)
+                .unwrap()
+                .as_primitive::<arrow_array::types::Float64Type>();
+            (!array.is_null(row)).then(|| array.value(row))
+        };
+        let f64_list_cell = |column: &str, row: usize| -> Vec<Option<f64>> {
+            let list = batch.column_by_name(column).unwrap().as_list::<i32>();
+            let values = list.value(row);
+            let prim = values.as_primitive::<arrow_array::types::Float64Type>();
+            (0..prim.len())
+                .map(|i| (!prim.is_null(i)).then(|| prim.value(i)))
+                .collect()
+        };
+        assert_eq!(f64_list_cell("AFR_AF", 0), vec![Some(0.25)]);
+        assert_eq!(f64_cell("MAX_AF", 0), Some(0.25));
+        assert_eq!(text_cell(&batch, "MAX_AF_POPS", 0).as_deref(), Some("AFR"));
+        assert_eq!(f64_list_cell("AFR_AF", 1), vec![Some(0.75)]);
+        assert_eq!(f64_cell("MAX_AF", 1), Some(0.75));
+        assert_eq!(f64_list_cell("AFR_AF", 2), vec![Some(0.75)]);
+        assert_eq!(f64_list_cell("AFR_AF", 3), vec![Some(0.5)]);
     }
 }

@@ -112,19 +112,93 @@ fn compile_column_slots(columns: &VariationColumns) -> Vec<ColumnSlot> {
         .collect()
 }
 
+/// One raw line entry inside a [`PrefetchedRecords::Raw`] chunked byte arena.
+struct PrefetchedEntry {
+    start: u64,
+    chunk: u32,
+    offset: u32,
+    len: u32,
+}
+
+/// Prefetched variation records for one chromosome: either compact raw BGZF
+/// line bytes parsed lazily on lookup (avoiding eager 27-column `HashMap`
+/// allocations across in-flight batches), or pre-parsed records from the
+/// line-by-line fallback.
+enum PrefetchedRecords {
+    Raw {
+        file_chr: Box<[u8]>,
+        chunks: Vec<Vec<u8>>,
+        entries: Vec<PrefetchedEntry>,
+    },
+    Parsed(Vec<CachedVariation>),
+}
+
 /// One chromosome's share of a batch's prefetch on the indexed layout: the
-/// batch's merged start windows and the parsed records sorted by start
-/// (preserving file order for ties).
+/// batch's merged start windows and its records sorted by start (preserving
+/// file order for ties).
 struct PrefetchedChromosome {
     windows: Vec<(u64, u64)>,
-    records: Vec<CachedVariation>,
+    records: PrefetchedRecords,
 }
 
 impl PrefetchedChromosome {
-    fn records_in(&self, low: u64, high: u64) -> &[CachedVariation] {
-        let start_idx = self.records.partition_point(|r| r.start < low);
-        let end_idx = self.records.partition_point(|r| r.start <= high);
-        &self.records[start_idx..end_idx]
+    fn records_in(
+        &self,
+        low: u64,
+        high: u64,
+        slots: &[ColumnSlot],
+        old_maf: bool,
+        read_frequencies: bool,
+    ) -> Vec<CachedVariation> {
+        if low > high {
+            return Vec::new();
+        }
+        match &self.records {
+            PrefetchedRecords::Raw {
+                file_chr,
+                chunks,
+                entries,
+            } => {
+                let start_idx = entries.partition_point(|e| e.start < low);
+                let end_idx = entries.partition_point(|e| e.start <= high);
+                let mut out = Vec::with_capacity(end_idx - start_idx);
+                for entry in &entries[start_idx..end_idx] {
+                    let start = entry.offset as usize;
+                    let end = start + entry.len as usize;
+                    let raw_line = &chunks[entry.chunk as usize][start..end];
+                    if let Some(record) =
+                        parse_raw_tabix_line(slots, raw_line, file_chr, old_maf, read_frequencies)
+                    {
+                        out.push(record);
+                    }
+                }
+                out
+            }
+            PrefetchedRecords::Parsed(records) => {
+                let start_idx = records.partition_point(|r| r.start < low);
+                let end_idx = records.partition_point(|r| r.start <= high);
+                records[start_idx..end_idx].to_vec()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn record_count_in(&self, low: u64, high: u64) -> usize {
+        if low > high {
+            return 0;
+        }
+        match &self.records {
+            PrefetchedRecords::Raw { entries, .. } => {
+                let start_idx = entries.partition_point(|e| e.start < low);
+                let end_idx = entries.partition_point(|e| e.start <= high);
+                end_idx - start_idx
+            }
+            PrefetchedRecords::Parsed(records) => {
+                let start_idx = records.partition_point(|r| r.start < low);
+                let end_idx = records.partition_point(|r| r.start <= high);
+                end_idx - start_idx
+            }
+        }
     }
 }
 
@@ -409,7 +483,9 @@ impl VariationSource {
             } else {
                 region_window(start, end)
             };
-            windows_by_chr.entry(chr).or_default().push(window);
+            if window.0 <= window.1 {
+                windows_by_chr.entry(chr).or_default().push(window);
+            }
         }
         if !self.tabix {
             return Ok(Prefetch {
@@ -429,19 +505,27 @@ impl VariationSource {
             windows.sort_unstable();
             let windows = merge_windows(&windows);
             let handle = self.handle(chr, path)?;
-            let mapped = handle
-                .query_windows_raw_map(chr, &windows, &|line, _start, file_chr| {
-                    parse_raw_tabix_line(
-                        &self.column_slots,
-                        line,
-                        file_chr,
-                        self.old_maf,
-                        self.read_frequencies,
-                    )
-                })
+            let raw = handle
+                .query_windows_raw_lines(chr, &windows)
                 .map_err(|error| cache_file_error(error, format!("reading {}", path.display())))?;
-            let mut records: Vec<CachedVariation> = match mapped {
-                Some(records) => records,
+            let records = match raw {
+                Some((file_chr, chunks, raw_entries)) => {
+                    let mut entries: Vec<PrefetchedEntry> = raw_entries
+                        .into_iter()
+                        .map(|(start, chunk, offset, len)| PrefetchedEntry {
+                            start,
+                            chunk,
+                            offset,
+                            len,
+                        })
+                        .collect();
+                    entries.sort_by_key(|e| e.start);
+                    PrefetchedRecords::Raw {
+                        file_chr,
+                        chunks,
+                        entries,
+                    }
+                }
                 None => {
                     let windows_per_run =
                         windows.len().div_ceil(rayon::current_num_threads().max(1));
@@ -452,10 +536,11 @@ impl VariationSource {
                         .map_err(|error| {
                             cache_file_error(error, format!("reading {}", path.display()))
                         })?;
-                    self.parse_tabix_records(queried.iter().flatten())
+                    let mut parsed = self.parse_tabix_records(queried.iter().flatten());
+                    parsed.sort_by_key(|r| r.start);
+                    PrefetchedRecords::Parsed(parsed)
                 }
             };
-            records.sort_by_key(|r| r.start);
             prefetched.insert(chr.to_string(), PrefetchedChromosome { windows, records });
         }
         Ok(Prefetch {
@@ -601,13 +686,22 @@ impl VariationSource {
         low: u64,
         high: u64,
     ) -> anyhow::Result<Vec<CachedVariation>> {
+        if low > high {
+            return Ok(Vec::new());
+        }
         let Some(path) = &files.all_vars else {
             return Ok(Vec::new());
         };
         let prefetched = self.prefetched.read().unwrap();
         if let Some(chromosome) = prefetched.get(chr) {
             if windows_cover(&chromosome.windows, low, high) {
-                return Ok(chromosome.records_in(low, high).to_vec());
+                return Ok(chromosome.records_in(
+                    low,
+                    high,
+                    &self.column_slots,
+                    self.old_maf,
+                    self.read_frequencies,
+                ));
             }
         }
         drop(prefetched);
@@ -632,7 +726,12 @@ impl VariationSource {
                 // The tabix engine moves a record's chromosome out of
                 // `columns` into `chr`.
                 fields[0] = &record.chr;
-                parse_record(&self.columns, &fields, self.old_maf)
+                parse_record_with_frequencies(
+                    &self.columns,
+                    &fields,
+                    self.old_maf,
+                    self.read_frequencies,
+                )
             })
             .collect()
     }
@@ -708,7 +807,12 @@ impl VariationSource {
                 )
             })?;
             let fields: Vec<&str> = text.trim_end_matches(['\n', '\r']).split(' ').collect();
-            if let Some(record) = parse_record(&self.columns, &fields, self.old_maf) {
+            if let Some(record) = parse_record_with_frequencies(
+                &self.columns,
+                &fields,
+                self.old_maf,
+                self.read_frequencies,
+            ) {
                 records.push(record);
             }
         }
@@ -856,19 +960,25 @@ impl Read for WholeFile<'_> {
 /// (`VariationTabix.pm:229`). An insertion's end precedes its start by one,
 /// so its window is the two bases it lies between.
 fn start_window(start: u64, end: u64) -> (u64, u64) {
-    (start.saturating_sub(1), end + 1)
+    (start.saturating_sub(1), end.saturating_add(1))
 }
 
 /// The span a variant at `start..=end` reads on the region layout: its own,
 /// ends in order, widened by the one-base margin of
 /// `AnnotationType/Variation.pm:243-245`.
 fn region_window(start: u64, end: u64) -> (u64, u64) {
-    (start.min(end).saturating_sub(1), start.max(end) + 1)
+    (
+        start.min(end).saturating_sub(1),
+        start.max(end).saturating_add(1),
+    )
 }
 
 /// Whether one of `windows`, sorted and merged ([`merge_windows`]), holds
 /// `low..=high`: only the first window ending at or past `high` can.
 fn windows_cover(windows: &[(u64, u64)], low: u64, high: u64) -> bool {
+    if low > high {
+        return false;
+    }
     let first = windows.partition_point(|&(_, window_high)| window_high < high);
     windows
         .get(first)
@@ -879,8 +989,11 @@ fn windows_cover(windows: &[(u64, u64)], low: u64, high: u64) -> bool {
 pub(crate) fn merge_windows(windows: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut merged: Vec<(u64, u64)> = Vec::new();
     for &(low, high) in windows {
+        if low > high {
+            continue;
+        }
         match merged.last_mut() {
-            Some(last) if low <= last.1 + 1 => last.1 = last.1.max(high),
+            Some(last) if low <= last.1.saturating_add(1) => last.1 = last.1.max(high),
             _ => merged.push((low, high)),
         }
     }
@@ -972,11 +1085,14 @@ fn parse_raw_tabix_line(
                 }
             } else {
                 let suffix_start = line.iter().rposition(|&b| b < 0x80).map_or(0, |i| i + 1);
-                if let Ok(suffix) = std::str::from_utf8(&line[suffix_start..]) {
-                    let trimmed_len = suffix_start + suffix.trim_end().len();
-                    if trimmed_len < line.len() {
-                        line = &line[..trimmed_len];
-                        continue;
+                if let Some(chunk) = line[suffix_start..].utf8_chunks().last() {
+                    if chunk.invalid().is_empty() && !chunk.valid().is_empty() {
+                        let valid = chunk.valid();
+                        let trimmed_len = valid.trim_end().len();
+                        if trimmed_len < valid.len() {
+                            line = &line[..line.len() - (valid.len() - trimmed_len)];
+                            continue;
+                        }
                     }
                 }
             }
@@ -986,12 +1102,13 @@ fn parse_raw_tabix_line(
     if line.is_empty() || line[0] == b'#' {
         return None;
     }
-    // Verify chromosome (column 0) matches `file_chr` before allocating.
+    // Verify chromosome (column 0, trailing `\r` stripped like `TabixAnnotator`)
+    // matches `file_chr` before allocating.
     let first_tab = line.find_byte(b'\t');
-    let chr_bytes = match first_tab {
+    let chr_bytes = trim_trailing_cr(match first_tab {
         Some(pos) => &line[..pos],
         None => line,
-    };
+    });
     if chr_bytes != file_chr {
         return None;
     }
@@ -1009,7 +1126,7 @@ fn parse_raw_tabix_line(
         if done {
             break;
         }
-        let cell = match rest.find_byte(b'\t') {
+        let cell = trim_trailing_cr(match rest.find_byte(b'\t') {
             Some(pos) => {
                 let c = &rest[..pos];
                 rest = &rest[pos + 1..];
@@ -1019,7 +1136,7 @@ fn parse_raw_tabix_line(
                 done = true;
                 rest
             }
-        };
+        });
         if cell == b"." {
             continue;
         }
@@ -1079,13 +1196,25 @@ fn parse_raw_tabix_line(
         record.clinvar = Some(Box::new(clinvar));
     }
     if old_maf && read_frequencies {
-        for population in OLD_MAF_POPULATIONS {
-            if let Some(value) = record.frequencies.get_mut(population) {
-                *value = old_maf_rewrite(value);
-            }
-        }
+        rewrite_old_maf(&mut record.frequencies);
     }
     Some(record)
+}
+
+#[inline]
+fn trim_trailing_cr(mut bytes: &[u8]) -> &[u8] {
+    while let Some(b'\r') = bytes.last() {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+fn rewrite_old_maf(frequencies: &mut std::collections::HashMap<String, String>) {
+    for population in OLD_MAF_POPULATIONS {
+        if let Some(value) = frequencies.get_mut(population) {
+            *value = old_maf_rewrite(value);
+        }
+    }
 }
 
 /// Parses one record's fields into a variant, as
@@ -1110,6 +1239,15 @@ pub(crate) fn parse_record(
     columns: &VariationColumns,
     fields: &[&str],
     old_maf: bool,
+) -> Option<CachedVariation> {
+    parse_record_with_frequencies(columns, fields, old_maf, true)
+}
+
+fn parse_record_with_frequencies(
+    columns: &VariationColumns,
+    fields: &[&str],
+    old_maf: bool,
+    read_frequencies: bool,
 ) -> Option<CachedVariation> {
     let mut record = CachedVariation::default();
     record.strand = 1;
@@ -1151,21 +1289,19 @@ pub(crate) fn parse_record(
             "pubmed" => record.pubmed = Some(value.to_string()),
             "var_synonyms" => record.var_synonyms = Some(value.to_string()),
             population => {
-                record
-                    .frequencies
-                    .insert(population.to_string(), value.to_string());
+                if read_frequencies {
+                    record
+                        .frequencies
+                        .insert(population.to_string(), value.to_string());
+                }
             }
         }
     }
     record.start = start?;
     record.end = end.unwrap_or(record.start);
     record.clinvar = (clinvar != ClinVarDetail::default()).then(|| Box::new(clinvar));
-    if old_maf {
-        for population in OLD_MAF_POPULATIONS {
-            if let Some(value) = record.frequencies.get_mut(population) {
-                *value = old_maf_rewrite(value);
-            }
-        }
+    if old_maf && read_frequencies {
+        rewrite_old_maf(&mut record.frequencies);
     }
     Some(record)
 }
@@ -1596,7 +1732,7 @@ mod tests {
             assert_eq!(prefetched["21"].windows, [(500, 501), (899, 901)]);
             // rs_mid starts inside the first window, so it is in memory; the
             // SNV's window begins one base before it and reads the file.
-            assert_eq!(prefetched["21"].records_in(500, 500).len(), 1);
+            assert_eq!(prefetched["21"].record_count_in(500, 500), 1);
         }
         let prefetched: Vec<Vec<CachedVariation>> = variants
             .iter()
@@ -2513,6 +2649,15 @@ mod tests {
         }
         // Wrong chromosome is rejected before parsing.
         assert!(parse_raw_tabix_line(&slots, RS2838519.as_bytes(), b"22", false, true).is_none());
+        // Interior `\r` before `\t` in chr and start cells matches TabixAnnotator.
+        let cr_cells = b"21\r\trs_cr\t.\t.\t304\r\t.\tA/G\n";
+        let got_cr = parse_raw_tabix_line(&slots, cr_cells, b"21", false, true).unwrap();
+        assert_eq!(got_cr.variation_name, "rs_cr");
+        assert_eq!(got_cr.start, 304);
+        // Invalid UTF-8 immediately before trailing NBSP still strips the NBSP.
+        let bad_utf8_nbsp = b"21\trs_bad\t.\t.\t305\t.\tA/G\t.\t\xff\xc2\xa0\n";
+        let got_bad = parse_raw_tabix_line(&slots, bad_utf8_nbsp, b"21", false, true).unwrap();
+        assert_eq!(got_bad.clin_sig.as_deref(), Some("\u{fffd}"));
         // read_frequencies = false omits frequencies while keeping non-frequency fields.
         let no_freq =
             parse_raw_tabix_line(&slots, RS2838519.as_bytes(), b"21", false, false).unwrap();
@@ -2522,5 +2667,39 @@ mod tests {
             no_freq.pubmed.as_deref(),
             Some("21297633,21102463,20217071,23028907,26084578,24480412,23598818,23522783")
         );
+    }
+
+    #[test]
+    fn inverted_and_max_windows_never_panic_or_swap_bounds() {
+        assert!(!windows_cover(&[(99, 601)], 499, 301));
+        assert_eq!(
+            merge_windows(&[(350, 450), (499, 301), (499, 550)]),
+            vec![(350, 450), (499, 550)]
+        );
+        assert_eq!(start_window(u64::MAX, u64::MAX), (u64::MAX - 1, u64::MAX));
+        assert_eq!(region_window(u64::MAX, u64::MAX), (u64::MAX - 1, u64::MAX));
+        assert_eq!(
+            merge_windows(&[(1, u64::MAX), (5, 10)]),
+            vec![(1, u64::MAX)]
+        );
+
+        let cols = columns(GRCH38_COLS);
+        let slots = compile_column_slots(&cols);
+        let raw_line = b"21\trs_mid\t.\t.\t400\t.\tA/G\n";
+        let chr = PrefetchedChromosome {
+            windows: vec![(99, 601)],
+            records: PrefetchedRecords::Raw {
+                file_chr: b"21".to_vec().into_boxed_slice(),
+                chunks: vec![raw_line.to_vec()],
+                entries: vec![PrefetchedEntry {
+                    start: 400,
+                    chunk: 0,
+                    offset: 0,
+                    len: raw_line.len() as u32,
+                }],
+            },
+        };
+        assert!(chr.records_in(499, 301, &slots, false, true).is_empty());
+        assert_eq!(chr.records_in(400, 400, &slots, false, true).len(), 1);
     }
 }

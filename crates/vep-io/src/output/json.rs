@@ -31,20 +31,6 @@ use super::fields::{self, rendered_terms, FieldOptions, DEFAULT_OUTPUT_COLS};
 use super::frequency::{self, FrequencyGroups};
 use super::OutputFormatter;
 
-/// Bitmask encoding for `Option<&[RowKind]>` on streamable JSON plugin keys.
-const JSON_ROW_KIND_UNRESTRICTED: u8 = 0x80;
-
-#[inline]
-fn json_row_kind_bit(kind: RowKind) -> u8 {
-    match kind {
-        RowKind::Transcript => 1 << 0,
-        RowKind::RegulatoryFeature => 1 << 1,
-        RowKind::MotifFeature => 1 << 2,
-        RowKind::Intergenic => 1 << 3,
-        _ => 1 << 4,
-    }
-}
-
 /// Pre-classified flat scalar plugin field eligible for direct JSON streaming:
 /// its lower-cased JSON key and allowed [`RowKind`] bitmask.
 struct StreamablePluginKey {
@@ -1798,10 +1784,7 @@ fn build_streamable_plugins(
         {
             continue;
         }
-        let row_kind_mask = match options.plugin_row_kinds.get(name) {
-            None => JSON_ROW_KIND_UNRESTRICTED,
-            Some(list) => list.iter().fold(0u8, |m, &k| m | json_row_kind_bit(k)),
-        };
+        let row_kind_mask = fields::plugin_row_kind_mask(options, name);
         map.insert(
             Box::from(name),
             StreamablePluginKey {
@@ -2650,7 +2633,7 @@ impl JsonOutputFormatter {
         };
         if has_var_plugins {
             let kind = RowKind::of_row(tc.map(|x| x.feature_type));
-            let kind_bit = json_row_kind_bit(kind);
+            let kind_bit = fields::row_kind_bit(kind);
             let check_intergenic_keys =
                 kind != RowKind::Intergenic && !variant.intergenic_row_plugin_keys.is_empty();
             for (k, v) in &variant.plugin_data {
@@ -2659,9 +2642,7 @@ impl JsonOutputFormatter {
                     let _ = serde_json::to_writer(&mut *jb.0, &obj);
                     return;
                 };
-                let kind_ok = meta.row_kind_mask == JSON_ROW_KIND_UNRESTRICTED
-                    || (meta.row_kind_mask & kind_bit) != 0;
-                if kind_ok
+                if (meta.row_kind_mask & kind_bit) != 0
                     && (!check_intergenic_keys
                         || !variant.intergenic_row_plugin_keys.iter().any(|ik| ik == k))
                 {

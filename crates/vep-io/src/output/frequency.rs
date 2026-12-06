@@ -439,6 +439,7 @@ pub(crate) struct VariantFrequencyCache {
     columns: [Vec<String>; NUM_FREQ_COLUMNS],
     max_af: Option<String>,
     max_af_pops: Vec<&'static str>,
+    cv_pops: Vec<&'static str>,
 }
 
 impl Default for VariantFrequencyCache {
@@ -455,6 +456,7 @@ impl VariantFrequencyCache {
             columns: std::array::from_fn(|_| Vec::new()),
             max_af: None,
             max_af_pops: Vec::new(),
+            cv_pops: Vec::new(),
         }
     }
 
@@ -498,8 +500,6 @@ impl VariantFrequencyCache {
         let reads_unmatched = groups.reads_unmatched();
 
         let mut row_max: Option<(f64, String)> = None;
-        let mut row_pops: Vec<&'static str> = Vec::new();
-        let mut cv_pops: Vec<&'static str> = Vec::new();
 
         for cv in &variant.colocated_variants {
             if cv.frequency_strings.is_empty() {
@@ -536,7 +536,7 @@ impl VariantFrequencyCache {
             }
             let mut cv_max = 0.0f64;
             let mut cv_max_text = String::new();
-            cv_pops.clear();
+            self.cv_pops.clear();
 
             let mut bits = present_mask;
             while bits != 0 {
@@ -558,35 +558,36 @@ impl VariantFrequencyCache {
                     if value > cv_max {
                         cv_max = value;
                         cv_max_text = cached_text.unwrap_or_else(|| freq.text());
-                        cv_pops.clear();
-                        cv_pops.push(col_name);
+                        self.cv_pops.clear();
+                        self.cv_pops.push(col_name);
                     } else if value == cv_max {
-                        if cv_pops.is_empty() {
+                        if self.cv_pops.is_empty() {
                             cv_max_text.clear();
                             cv_max_text.push('0');
                         }
-                        cv_pops.push(col_name);
+                        self.cv_pops.push(col_name);
                     }
                 }
             }
 
-            if want_max_af && !cv_pops.is_empty() {
+            if want_max_af && !self.cv_pops.is_empty() {
                 match row_max {
                     Some((current, _)) if cv_max < current => {}
                     Some((current, _)) if cv_max == current => {
-                        row_pops.extend_from_slice(&cv_pops);
+                        self.max_af_pops.extend_from_slice(&self.cv_pops);
                     }
                     _ => {
                         row_max = Some((cv_max, cv_max_text));
-                        row_pops.clear();
-                        row_pops.extend_from_slice(&cv_pops);
+                        self.max_af_pops.clear();
+                        self.max_af_pops.extend_from_slice(&self.cv_pops);
                     }
                 }
             }
         }
         if let Some((_, text)) = row_max {
             self.max_af = Some(text);
-            self.max_af_pops = row_pops;
+        } else {
+            self.max_af_pops.clear();
         }
     }
 
@@ -1341,5 +1342,120 @@ mod tests {
             }
             cache.reset();
         }
+    }
+
+    #[test]
+    fn frequency_tables_match_frequency_keys_and_reset_clears_reused_slot() {
+        // Verify FREQ_COLUMN_NAMES, frequency_column_index, and MAX_AF_COL_MASK
+        // stay locked to FREQUENCY_KEYS and MAX_AF_POPULATIONS across all 28 columns.
+        let mut from_keys: Vec<&'static str> = Vec::new();
+        for &(_, cols) in FREQUENCY_KEYS {
+            for &col in cols {
+                if !from_keys.contains(&col) {
+                    from_keys.push(col);
+                }
+            }
+        }
+        assert_eq!(from_keys.as_slice(), &FREQ_COLUMN_NAMES);
+        for (idx, &col) in FREQ_COLUMN_NAMES.iter().enumerate() {
+            assert_eq!(frequency_column_index(col), Some(idx));
+            let field = if col == "AF" {
+                "AF".to_string()
+            } else {
+                format!("{col}_AF")
+            };
+            assert_eq!(frequency_column(&field), Some(col));
+        }
+        let max_af_from_mask: Vec<&'static str> = FREQ_COLUMN_NAMES
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| (MAX_AF_COL_MASK & (1u32 << idx)) != 0)
+            .map(|(_, &name)| name)
+            .collect();
+        assert_eq!(max_af_from_mask, *MAX_AF_POPULATIONS);
+
+        // Verify reported_mask against FREQUENCY_KEYS for all 64 group combinations.
+        for bits in 0u8..64 {
+            let g = FrequencyGroups {
+                af: (bits & 1) != 0,
+                af_1kg: (bits & 2) != 0,
+                af_gnomad: (bits & 4) != 0,
+                af_gnomade: (bits & 8) != 0,
+                af_gnomadg: (bits & 16) != 0,
+                max_af: (bits & 32) != 0,
+            };
+            let mask = reported_mask(&g);
+            for (idx, &col) in FREQ_COLUMN_NAMES.iter().enumerate() {
+                let expected = FREQUENCY_KEYS.iter().any(|&(group, cols)| {
+                    cols.contains(&col)
+                        && match group {
+                            "af" => g.af,
+                            "af_1kg" => g.af_1kg,
+                            "af_gnomad" => g.af_gnomad,
+                            "af_gnomade" => g.af_gnomade,
+                            "af_gnomadg" => g.af_gnomadg,
+                            _ => false,
+                        }
+                });
+                assert_eq!(
+                    (mask & (1u32 << idx)) != 0,
+                    expected,
+                    "bits={bits:#08b} col={col}"
+                );
+            }
+        }
+
+        // Verify every one of the 28 columns through VariantFrequencyCache and
+        // confirm reset() invalidates same-address stack reuse (ABA guard).
+        let all_pairs: Vec<(&str, &str)> = FREQ_COLUMN_NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, &col)| {
+                let val = if i == 27 { "G:0.99" } else { "G:0.01" };
+                (col, val)
+            })
+            .collect();
+        let mut slot = row("A", "G", vec![known("A/G", &[("G", "G")], &all_pairs)]);
+        let groups = FrequencyGroups {
+            af: true,
+            af_1kg: true,
+            af_gnomad: true,
+            af_gnomade: true,
+            af_gnomadg: true,
+            max_af: true,
+        };
+        let mut cache = VariantFrequencyCache::new();
+        cache.ensure_populated(&slot, &groups);
+        for idx in 0..NUM_FREQ_COLUMNS {
+            let mut out = Vec::new();
+            cache.write_column(&mut out, idx, "&");
+            let expected = match idx {
+                0 => "0.0100",
+                27 => "0.99",
+                _ => "0.01",
+            };
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+        }
+        let mut max_out = Vec::new();
+        cache.write_max_af(&mut max_out);
+        assert_eq!(String::from_utf8(max_out).unwrap(), "0.99");
+
+        // Overwrite the exact same stack slot with a different variant and reset.
+        slot = row(
+            "A",
+            "G",
+            vec![known("A/G", &[("G", "G")], &[("AFR", "G:0.42")])],
+        );
+        cache.reset();
+        cache.ensure_populated(&slot, &groups);
+        let mut afr_out = Vec::new();
+        cache.write_column(&mut afr_out, 1, "&");
+        assert_eq!(String::from_utf8(afr_out).unwrap(), "0.42");
+        let mut sas_out = Vec::new();
+        cache.write_column(&mut sas_out, 27, "&");
+        assert!(sas_out.is_empty(), "stale slot value leaked after reset()");
+        let mut max_out2 = Vec::new();
+        cache.write_max_af(&mut max_out2);
+        assert_eq!(String::from_utf8(max_out2).unwrap(), "0.42");
     }
 }

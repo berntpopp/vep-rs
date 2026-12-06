@@ -60,6 +60,7 @@ impl TabOutputFormatter {
                 let comp = fields::compile_field(c, &options);
                 let always_clean = match comp {
                     fields::CompiledField::Core(core) => core.is_always_vcf_clean(&options),
+                    fields::CompiledField::MaxAfPops => true,
                     _ => false,
                 };
                 TabCompiledColumn {
@@ -721,5 +722,64 @@ mod tests {
         let mut buf = Vec::new();
         f.write_header(&mut buf).unwrap();
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn tab_frequency_cache_resets_across_reused_stack_slot_and_multiallelic() {
+        let mut opts = FieldOptions::default();
+        opts.check_existing = true;
+        opts.af = true;
+        opts.af_1kg = true;
+        opts.max_af = true;
+        let f = TabOutputFormatter::new(
+            opts,
+            vec![],
+            Some(vec![
+                "Allele".into(),
+                "AF".into(),
+                "AFR_AF".into(),
+                "MAX_AF".into(),
+                "MAX_AF_POPS".into(),
+            ]),
+            vec![],
+            true,
+        );
+        let make = |alt: &[u8], afr: &str| {
+            let mut v = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), alt.to_vec());
+            v.most_severe_consequence = Some(Consequence::IntergenicVariant);
+            let mut cv = vep_core::variant::ColocatedVariant::default();
+            cv.id = "rs1".into();
+            cv.start = 100;
+            cv.end = 100;
+            cv.allele_string = Some("A/G/T".into());
+            cv.matched_alleles = vec![vep_core::variant::MatchedAllele {
+                input_allele: String::from_utf8_lossy(alt).into_owned(),
+                input_index: 0,
+                record_allele: String::from_utf8_lossy(alt).into_owned(),
+                record_index: 1,
+            }];
+            cv.frequency_strings
+                .insert("AF".into(), format!("{}:0.1", String::from_utf8_lossy(alt)));
+            cv.frequency_strings.insert(
+                "AFR".into(),
+                format!("{}:{afr}", String::from_utf8_lossy(alt)),
+            );
+            v.colocated_variants.push(cv);
+            v
+        };
+        let mut slot = make(b"G", "0.25");
+        let first = assert_byte_path_matches(&f, &[&slot]);
+        assert_eq!(first, "G\t0.1000\t0.25\t0.25\tAFR\n");
+        // Overwrite the exact same stack address to verify per-record reset().
+        slot = make(b"G", "0.75");
+        let second = assert_byte_path_matches(&f, &[&slot]);
+        assert_eq!(second, "G\t0.1000\t0.75\t0.75\tAFR\n");
+        // Multi-allelic record in one call.
+        let v_t = make(b"T", "0.5");
+        let multi = assert_byte_path_matches(&f, &[&slot, &v_t]);
+        assert_eq!(
+            multi,
+            "G\t0.1000\t0.75\t0.75\tAFR\nT\t0.1000\t0.5\t0.5\tAFR\n"
+        );
     }
 }

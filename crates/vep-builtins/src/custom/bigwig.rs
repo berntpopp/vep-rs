@@ -467,93 +467,102 @@ impl BigWigSource {
     }
 
     /// The annotations of the variants of one chromosome that the per-record
-    /// walk covers, read in one query per cluster of windows within
-    /// [`CLUSTER_GAP`] of each other, each variant's records being the cluster's
-    /// intervals that reach into its window, clipped to it: the intervals a
-    /// query over the window alone returns.
+    /// Reads and matches the batch's records across all chromosomes in one
+    /// parallel pool: each chromosome's windows are grouped into clusters
+    /// within [`CLUSTER_GAP`] and [`MAX_CLUSTER_SPAN`], then all clusters are
+    /// executed across pooled reopened readers.
     fn annotate_clusters(
         &self,
-        chromosome: &Chromosome,
-        windows: &mut [Window],
+        mut by_chromosome: Vec<(&Chromosome, Vec<Window>)>,
         variants: &[InputVariant],
         annotated: &mut Prefetched,
     ) -> Result<(), CustomError> {
-        windows.sort_unstable_by_key(|&(_, start, _)| start);
-        let mut clusters: Vec<(u32, u32, &[Window])> = Vec::new();
-        let mut first = 0;
-        while first < windows.len() {
-            let (_, cluster_start, mut cluster_end) = windows[first];
-            let mut past = first + 1;
-            while past < windows.len()
-                && windows[past].1 <= cluster_end.saturating_add(CLUSTER_GAP)
-                && windows[past].2.saturating_sub(cluster_start) <= MAX_CLUSTER_SPAN
-            {
-                cluster_end = cluster_end.max(windows[past].2);
-                past += 1;
-            }
-            clusters.push((cluster_start, cluster_end, &windows[first..past]));
-            first = past;
+        for (_, windows) in &mut by_chromosome {
+            windows.sort_unstable_by_key(|&(_, start, _)| start);
         }
-        let run_chunk = |chunk: &[(u32, u32, &[Window])]| -> Result<Prefetched, CustomError> {
-            let mut reader = self.checkout_reader()?;
-            let mut out = Vec::new();
-            let mut intervals = Vec::new();
-            let mut res = Ok(());
-            for &(cluster_start, cluster_end, slice) in chunk {
-                intervals.clear();
-                if cluster_end > cluster_start {
-                    match reader
-                        .get_interval(&chromosome.name, cluster_start, cluster_end)
-                        .map_err(|e| self.read_error(e))
-                    {
-                        Ok(iter) => {
-                            for item in iter {
-                                match item {
-                                    Ok(v) => intervals.push(v),
-                                    Err(e) => {
-                                        res = Err(self.read_error(e));
-                                        break;
+        let mut clusters: Vec<(&Chromosome, u32, u32, &[Window])> = Vec::new();
+        for (chromosome, windows) in &by_chromosome {
+            let mut first = 0;
+            while first < windows.len() {
+                let (_, cluster_start, mut cluster_end) = windows[first];
+                let mut past = first + 1;
+                while past < windows.len()
+                    && windows[past].1 <= cluster_end.saturating_add(CLUSTER_GAP)
+                    && windows[past].2.saturating_sub(cluster_start) <= MAX_CLUSTER_SPAN
+                {
+                    cluster_end = cluster_end.max(windows[past].2);
+                    past += 1;
+                }
+                clusters.push((
+                    chromosome,
+                    cluster_start,
+                    cluster_end,
+                    &windows[first..past],
+                ));
+                first = past;
+            }
+        }
+        let run_chunk =
+            |chunk: &[(&Chromosome, u32, u32, &[Window])]| -> Result<Prefetched, CustomError> {
+                let mut reader = self.checkout_reader()?;
+                let mut out = Vec::new();
+                let mut intervals = Vec::new();
+                let mut res = Ok(());
+                for &(chromosome, cluster_start, cluster_end, slice) in chunk {
+                    intervals.clear();
+                    if cluster_end > cluster_start {
+                        match reader
+                            .get_interval(&chromosome.name, cluster_start, cluster_end)
+                            .map_err(|e| self.read_error(e))
+                        {
+                            Ok(iter) => {
+                                for item in iter {
+                                    match item {
+                                        Ok(v) => intervals.push(v),
+                                        Err(e) => {
+                                            res = Err(self.read_error(e));
+                                            break;
+                                        }
                                     }
                                 }
+                                if res.is_err() {
+                                    break;
+                                }
                             }
-                            if res.is_err() {
+                            Err(e) => {
+                                res = Err(e);
                                 break;
                             }
                         }
-                        Err(e) => {
-                            res = Err(e);
-                            break;
+                    }
+                    let mut cursor = 0usize;
+                    for &(index, start, end) in slice {
+                        let annotation = if end <= start {
+                            self.annotate_window(chromosome, &variants[index], std::iter::empty())
+                        } else {
+                            while cursor < intervals.len() && intervals[cursor].end <= start {
+                                cursor += 1;
+                            }
+                            let in_window = intervals[cursor..]
+                                .iter()
+                                .take_while(|interval| interval.start < end)
+                                .map(|interval| Value {
+                                    start: interval.start.max(start),
+                                    end: interval.end.min(end),
+                                    value: interval.value,
+                                });
+                            self.annotate_window(chromosome, &variants[index], in_window)
+                        };
+                        if let Some(annotation) = annotation {
+                            out.push((index, annotation));
                         }
                     }
                 }
-                let mut cursor = 0usize;
-                for &(index, start, end) in slice {
-                    let annotation = if end <= start {
-                        self.annotate_window(chromosome, &variants[index], std::iter::empty())
-                    } else {
-                        while cursor < intervals.len() && intervals[cursor].end <= start {
-                            cursor += 1;
-                        }
-                        let in_window = intervals[cursor..]
-                            .iter()
-                            .take_while(|interval| interval.start < end)
-                            .map(|interval| Value {
-                                start: interval.start.max(start),
-                                end: interval.end.min(end),
-                                value: interval.value,
-                            });
-                        self.annotate_window(chromosome, &variants[index], in_window)
-                    };
-                    if let Some(annotation) = annotation {
-                        out.push((index, annotation));
-                    }
+                if res.is_ok() {
+                    self.return_reader(reader);
                 }
-            }
-            if res.is_ok() {
-                self.return_reader(reader);
-            }
-            res.map(|()| out)
-        };
+                res.map(|()| out)
+            };
         let threads = rayon::current_num_threads();
         if clusters.len() >= 2 && threads > 1 {
             let chunk_len = clusters.len().div_ceil(threads * 2).max(1);
@@ -675,7 +684,7 @@ impl CustomSource for BigWigSource {
         let mut long_spans: Vec<(usize, &Chromosome)> = Vec::new();
         let mut windows_by_chromosome: HashMap<&str, (&Chromosome, Vec<Window>)> = HashMap::new();
         for (index, variant) in variants.iter().enumerate() {
-            if variant.vep_skip {
+            if variant.vep_skip || variant.oversize_sv {
                 continue;
             }
             let chr = if variant.original_chr.is_empty() {
@@ -722,9 +731,11 @@ impl CustomSource for BigWigSource {
             }
             res?;
         }
-        for (chromosome, mut windows) in windows_by_chromosome.into_values() {
-            self.annotate_clusters(chromosome, &mut windows, variants, &mut annotated)?;
-        }
+        self.annotate_clusters(
+            windows_by_chromosome.into_values().collect(),
+            variants,
+            &mut annotated,
+        )?;
         annotated.sort_unstable_by_key(|(index, _)| *index);
         Ok(PrefetchData::new(annotated))
     }
@@ -1177,6 +1188,12 @@ mod tests {
                 .collect();
             let together = annotate(&source, &mut batch);
             assert_eq!(together, alone, "{argument}");
+
+            // Variants past `--max_sv_size` (`oversize_sv`) are skipped just as
+            // every other `--custom` source skips them (`custom/source.rs`).
+            let mut oversize = variant("21", 100, 102);
+            oversize.oversize_sv = true;
+            assert!(annotate(&source, &mut [oversize])[0].is_empty());
         }
     }
 }
