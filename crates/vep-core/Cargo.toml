@@ -15,7 +15,6 @@ exclude = ["tests/"]
 thiserror = { workspace = true }
 serde = { workspace = true }
 indexmap = { workspace = true }
-rustc-hash = { workspace = true }
 flate2 = { workspace = true }
 smallvec = { workspace = true }
 sha2 = { workspace = true }

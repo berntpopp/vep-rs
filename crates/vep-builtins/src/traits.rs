@@ -764,7 +764,7 @@ mod tests {
         );
         assert_eq!(parallel_raised, serial_raised);
         assert_eq!(parallel_raised.len(), 2 * 39);
-        let fields = |variants: &[InputVariant]| -> Vec<vep_core::variant::PluginData> {
+        let fields = |variants: &[InputVariant]| -> Vec<IndexMap<String, String>> {
             variants
                 .iter()
                 .flat_map(|v| {

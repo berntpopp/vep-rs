@@ -172,11 +172,6 @@ impl WrittenEnd {
 /// before the column.
 pub type PluginRecord = indexmap::IndexMap<String, Option<String>>;
 
-/// A variant's or a row's plugin values by field name, in the order the
-/// plugins wrote them, hashed with FxHash: the writers look up every column by
-/// name on every row.
-pub type PluginData = indexmap::IndexMap<String, String, rustc_hash::FxBuildHasher>;
-
 /// A single-allele input variant to be annotated.
 ///
 /// Represents one allele of one VCF record after multi-allelic splitting.
@@ -356,7 +351,7 @@ pub struct InputVariant {
     /// Variant-level plugin data is included in the Extra column for every
     /// transcript consequence line.
     #[serde(default, skip_serializing_if = "indexmap::IndexMap::is_empty")]
-    pub plugin_data: PluginData,
+    pub plugin_data: indexmap::IndexMap<String, String>,
     /// The keys of [`Self::plugin_data`] whose empty value is Ensembl VEP's
     /// empty string, an empty tab cell and `""` in JSON, rather than its
     /// undefined value, `-` and no key: a record-level plugin reading a table
@@ -735,7 +730,7 @@ impl Default for InputVariant {
             raw_input_bytes: None,
             existing_variation: Vec::new(),
             overlapping_svs: Vec::new(),
-            plugin_data: Default::default(),
+            plugin_data: indexmap::IndexMap::new(),
             plugin_empty_strings: Vec::new(),
             plugin_records: indexmap::IndexMap::new(),
             custom_annotations: Vec::new(),
@@ -867,7 +862,7 @@ impl InputVariant {
             raw_input_bytes: None,
             existing_variation: Vec::new(),
             overlapping_svs: Vec::new(),
-            plugin_data: Default::default(),
+            plugin_data: indexmap::IndexMap::new(),
             plugin_empty_strings: Vec::new(),
             plugin_records: indexmap::IndexMap::new(),
             custom_annotations: Vec::new(),
@@ -2212,7 +2207,7 @@ mod tests {
     use crate::consequence::FeatureType;
 
     /// The writers print plugin values in the order the plugins wrote them,
-    /// so the FxHash map keeps that order through lookups, a rewrite and the
+    /// so the map keeps that order through lookups, a rewrite and the
     /// JSON serialization.
     #[test]
     fn plugin_values_keep_the_order_the_plugins_wrote_them() {

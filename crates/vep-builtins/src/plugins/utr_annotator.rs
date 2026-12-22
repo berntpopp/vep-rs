@@ -1607,7 +1607,7 @@ mod tests {
             reference: &str,
             alternate: &str,
             consequences: &[Consequence],
-        ) -> vep_core::variant::PluginData {
+        ) -> IndexMap<String, String> {
             let mut variant = self.variant(index, reference, alternate, consequences);
             self.plugin
                 .run_batch(std::slice::from_mut(&mut variant))
@@ -1679,10 +1679,7 @@ mod tests {
 
         /// The 5' UTR rows of many insertions, each the bases written before
         /// its UTR index, annotated as one batch.
-        fn insertion_rows(
-            &self,
-            insertions: &[(usize, String)],
-        ) -> Vec<vep_core::variant::PluginData> {
+        fn insertion_rows(&self, insertions: &[(usize, String)]) -> Vec<IndexMap<String, String>> {
             let mut variants: Vec<InputVariant> = insertions
                 .iter()
                 .map(|(index, bases)| {
@@ -1702,7 +1699,7 @@ mod tests {
         index: usize,
         reference: &str,
         alternate: &str,
-    ) -> vep_core::variant::PluginData {
+    ) -> IndexMap<String, String> {
         fixture.annotate(
             index,
             reference,
@@ -1719,7 +1716,7 @@ mod tests {
         class: VariantClass,
         span: (u64, u64),
         record: impl FnOnce(&mut InputVariant),
-    ) -> vep_core::variant::PluginData {
+    ) -> IndexMap<String, String> {
         let mut variant = InputVariant::new(
             "21".into(),
             span.0,
@@ -1746,11 +1743,7 @@ mod tests {
     }
 
     /// The row of a symbolic deletion of UTR indices `first..=last`.
-    fn symbolic_deletion(
-        fixture: &Fixture,
-        first: usize,
-        last: usize,
-    ) -> vep_core::variant::PluginData {
+    fn symbolic_deletion(fixture: &Fixture, first: usize, last: usize) -> IndexMap<String, String> {
         symbolic_row(
             fixture,
             VariantClass::StructuralDeletion,
@@ -1768,7 +1761,7 @@ mod tests {
         index: usize,
         length: u64,
         record: impl FnOnce(&mut InputVariant),
-    ) -> vep_core::variant::PluginData {
+    ) -> IndexMap<String, String> {
         // The base before the insertion in genomic order.
         let position = if fixture.strand < 0 {
             fixture.genomic(index)
@@ -1836,7 +1829,7 @@ mod tests {
         ])
     }
 
-    fn counts_of(out: &vep_core::variant::PluginData) -> (&str, &str, &str) {
+    fn counts_of(out: &IndexMap<String, String>) -> (&str, &str, &str) {
         (
             out[EXISTING_UORFS_KEY].as_str(),
             out[EXISTING_OUT_OF_FRAME_KEY].as_str(),
