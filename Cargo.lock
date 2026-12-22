@@ -2897,9 +2897,11 @@ name = "vep-fasta"
 version = "1.1.0"
 dependencies = [
  "flate2",
+ "libdeflater",
  "memmap2",
  "noodles",
  "noodles-bgzf",
+ "rustc-hash",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
