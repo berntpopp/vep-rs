@@ -5445,9 +5445,10 @@ fn one_turn_on(variant: &InputVariant, length: u64) -> InputVariant {
     moved
 }
 
-/// Least capacity a variant's `transcript_consequences` takes with its first
-/// row: a locus overlaps a handful of transcripts and rarely more than sixteen.
-const TRANSCRIPT_ROWS_CAPACITY: usize = 16;
+/// Capacity a variant's `transcript_consequences` takes at its first row: most
+/// loci overlap a handful of transcripts, so reserving four avoids excess
+/// pre-allocation per variant across large batches.
+const TRANSCRIPT_ROWS_CAPACITY: usize = 4;
 
 /// Transcripts a variant's search lists without a heap allocation; the list
 /// holds one borrowed handle a transcript.
@@ -10510,7 +10511,9 @@ mod tests {
     fn annotate_variant_reserves_its_rows_once_and_keeps_the_search_order() {
         let config = vep_effects::EffectsConfig::default();
         let cases = [
-            (1, 16),
+            (1, TRANSCRIPT_ROWS_CAPACITY),
+            (TRANSCRIPT_ROWS_CAPACITY, TRANSCRIPT_ROWS_CAPACITY),
+            (TRANSCRIPT_ROWS_CAPACITY + 1, TRANSCRIPT_ROWS_CAPACITY * 2),
             (16, 16),
             (17, 32),
             (OVERLAPPING_INLINE, 32),

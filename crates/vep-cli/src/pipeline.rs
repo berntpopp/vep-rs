@@ -3308,9 +3308,106 @@ fn parse_lines(
         individuals,
     } = lines;
     let line_parse = c.line_parse(individuals.as_deref());
+    let rules = c.skip_rules();
+    let mut units = std::mem::take(&mut spare.units);
+    let mut variants = spare.variants.pop().unwrap_or_default();
+    units.clear();
+    variants.clear();
+
+    let threads = c.pool.current_num_threads();
+    if items.len() >= 256 && threads > 1 {
+        // Parse and validate (`place_parsed_line`) in parallel chunks so
+        // `vep-prefetch` does not run `SkipRules::validate` serially over all
+        // records of a whole-genome batch.
+        let chunk_len = items.len().div_ceil(threads * 2).max(128);
+        type ChunkParsed = (Vec<Unit>, Vec<InputVariant>, Vec<(usize, SkipReport)>);
+        let chunks: Vec<anyhow::Result<ChunkParsed>> = c.pool.install(|| {
+            items
+                .par_chunks(chunk_len)
+                .enumerate()
+                .map(|(chunk_idx, slice)| {
+                    let start = chunk_idx * chunk_len;
+                    let mut c_units = Vec::with_capacity(slice.len());
+                    let mut c_variants = Vec::with_capacity(slice.len());
+                    let mut c_skips: Vec<(usize, SkipReport)> = Vec::new();
+                    for (local_i, item) in slice.iter().enumerate() {
+                        match item {
+                            Item::Text(span) => c_units.push(Unit::Text(span.clone())),
+                            Item::Data { span, .. } => {
+                                #[cfg(test)]
+                                panic_on_a_marked_parse_line(&text[span.clone()]);
+                                let parsed = line_parse.parse(&text[span.clone()]);
+                                let item_idx = start + local_i;
+                                let mut sink = |reported: Reported<'_>| {
+                                    c_skips.push((item_idx, reported.owned()));
+                                };
+                                place_parsed_line(
+                                    item,
+                                    parsed,
+                                    &text,
+                                    &rules,
+                                    &mut c_units,
+                                    &mut c_variants,
+                                    &mut sink,
+                                )?;
+                            }
+                        }
+                    }
+                    Ok((c_units, c_variants, c_skips))
+                })
+                .collect()
+        });
+        let chunks: Vec<ChunkParsed> = chunks.into_iter().collect::<anyhow::Result<Vec<_>>>()?;
+        let total_units: usize = chunks.iter().map(|(u, _, _)| u.len()).sum();
+        let total_variants: usize = chunks.iter().map(|(_, v, _)| v.len()).sum();
+        units.reserve(total_units);
+        variants.reserve(total_variants);
+        let mut held = reports.iter().peekable();
+        for (chunk_idx, (c_units, c_variants, c_skips)) in chunks.into_iter().enumerate() {
+            let chunk_start = chunk_idx * chunk_len;
+            let chunk_end = (chunk_start + chunk_len).min(items.len());
+            let mut skips_iter = c_skips.into_iter().peekable();
+            while held.peek().is_some_and(|&&(at, _)| at < chunk_end) || skips_iter.peek().is_some()
+            {
+                let take_held = match (held.peek(), skips_iter.peek()) {
+                    (Some(&&(h_at, _)), Some(&(s_at, _))) if h_at < chunk_end => h_at <= s_at,
+                    (Some(&&(h_at, _)), None) => h_at < chunk_end,
+                    _ => false,
+                };
+                if take_held {
+                    let (_, found) = held.next().expect("peeked");
+                    report(found.as_reported());
+                } else if let Some((_, skip)) = skips_iter.next() {
+                    report(skip.as_reported());
+                }
+            }
+            let base = variants.len();
+            for unit in c_units {
+                match unit {
+                    Unit::Text(span) => units.push(Unit::Text(span)),
+                    Unit::Record(r) => units.push(Unit::Record(r.start + base..r.end + base)),
+                }
+            }
+            variants.extend(c_variants);
+        }
+        for (_, found) in held {
+            report(found.as_reported());
+        }
+        items.clear();
+        return Ok(ParsedBatch {
+            seq,
+            text,
+            items,
+            units,
+            variants,
+            reports: Vec::new(),
+        });
+    }
+
     let parsed: Vec<ParsedLine<'_>> = c.pool.install(|| {
         items
             .par_iter()
+            .with_min_len(64)
             .map(|item| match item {
                 Item::Data { span, .. } => {
                     #[cfg(test)]
@@ -3322,11 +3419,6 @@ fn parse_lines(
             .collect()
     });
 
-    let rules = c.skip_rules();
-    let mut units = std::mem::take(&mut spare.units);
-    let mut variants = spare.variants.pop().unwrap_or_default();
-    units.clear();
-    variants.clear();
     let mut held = reports.iter().peekable();
     for (index, (item, result)) in items.drain(..).zip(parsed).enumerate() {
         while let Some((_, found)) = held.next_if(|(at, _)| *at <= index) {
@@ -10425,5 +10517,112 @@ mod tests {
             runs_reset_by_a_drop(&units, &variants, &keep, &no_rowless_drop),
             [true, true]
         );
+    }
+
+    #[test]
+    fn parallel_parse_lines_matches_serial_with_interleaved_skips() {
+        let transcripts = LazyTranscriptIndexes::from_indexes(std::collections::HashMap::from([(
+            "21".to_string(),
+            crate::transcript_index::TranscriptIndex::new(Vec::new(), 5_000, 5_000),
+        )]));
+        let resources = crate::runner::resources_over(Arc::new(transcripts));
+        let stats = PipelineStats::new();
+        let filter_config = FilterConfig::default();
+        let extra_plan = ExtraFieldsPlan::new(vep_io::output::fields::FieldOptions::default());
+        let write_ctx = WriteContext {
+            filter_config: &filter_config,
+            filters_active: false,
+            output_format: "vep",
+            vcf_formatter: None,
+            json_formatter: None,
+            #[cfg(feature = "parquet")]
+            parquet_formatter: None,
+            tab_formatter: None,
+            extra_plan: &extra_plan,
+        };
+        let run_with = |pool: &Arc<rayon::ThreadPool>, batch: LineBatch| {
+            let c = Coordinator {
+                pool,
+                use_parallel: pool.current_num_threads() > 1,
+                resources: &resources,
+                stats: &stats,
+                stats_enabled: false,
+                run_stats: None,
+                write_ctx: &write_ctx,
+                capture_raw_input: false,
+                delimiter: &Delimiter::Tab,
+                process_ref_homs: false,
+                dont_skip: false,
+                max_sv_size: Some(10_000_000),
+                minimal: false,
+                checks: &crate::validate::NO_CHECKS,
+                progress: false,
+                mode: PipelineMode::Batched,
+                depth: PIPELINE_DEPTH,
+                task_records: None,
+            };
+            let mut reps = Vec::new();
+            let parsed = parse_lines(batch, &c, &mut Spare::default(), &mut |rep| {
+                reps.push(rep.owned())
+            })
+            .unwrap();
+            (parsed, reps)
+        };
+        let make_batch = || {
+            let mut batch = LineBatch::new(0, LineBuffers::default(), None);
+            batch.push_text(b"#CHROM\tPOS");
+            for i in 1..=320u64 {
+                if i % 50 == 0 {
+                    batch.push_text(b"#comment");
+                } else if i % 37 == 0 {
+                    batch.push_data(b"21\tbad\t.\tA\tG\t.\tPASS\t.", b"", None, i);
+                } else if i % 29 == 0 {
+                    batch.push_data(
+                        format!("21\t{}\t.\tA\tG,T\t.\tPASS\t.", 1000 + i).as_bytes(),
+                        b"",
+                        None,
+                        i,
+                    );
+                } else {
+                    batch.push_data(
+                        format!("21\t{}\t.\tA\tG\t.\tPASS\t.", 1000 + i).as_bytes(),
+                        b"",
+                        None,
+                        i,
+                    );
+                }
+                if i % 60 == 0 {
+                    let at = batch.items.len();
+                    batch
+                        .reports
+                        .push((at, SkipReport::Warning(format!("held-at-{i}"))));
+                }
+            }
+            batch
+        };
+        let pool1 = crate::annotator::build_thread_pool(1).unwrap();
+        let pool4 = crate::annotator::build_thread_pool(4).unwrap();
+        let (b1, r1) = run_with(&pool1, make_batch());
+        let (b4, r4) = run_with(&pool4, make_batch());
+        let unit_shape = |u: &Unit| match u {
+            Unit::Text(r) => (false, r.clone()),
+            Unit::Record(r) => (true, r.clone()),
+        };
+        assert_eq!(
+            b1.units.iter().map(unit_shape).collect::<Vec<_>>(),
+            b4.units.iter().map(unit_shape).collect::<Vec<_>>()
+        );
+        assert_eq!(b1.variants.len(), b4.variants.len());
+        for (v1, v4) in b1.variants.iter().zip(&b4.variants) {
+            assert_eq!(
+                (&v1.chr, v1.start, &v1.alt_alleles, v1.input_record),
+                (&v4.chr, v4.start, &v4.alt_alleles, v4.input_record)
+            );
+        }
+        assert_eq!(r1.len(), r4.len());
+        assert!(!r1.is_empty());
+        for (a, b) in r1.iter().zip(&r4) {
+            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        }
     }
 }
