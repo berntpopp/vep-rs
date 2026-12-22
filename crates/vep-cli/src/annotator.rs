@@ -1264,8 +1264,7 @@ pub fn annotate_batch(
         );
     }
     if let Some(source) = &resources.variation_source {
-        if let Err(error) = source.prefetch(batch.iter().map(|v| (v.chr.as_str(), v.start, v.end)))
-        {
+        if let Err(error) = source.prefetch(variation_matcher::colocation_spans(batch)) {
             failure.record(format!("{error:#}"));
         }
     }

@@ -55,6 +55,16 @@ impl ColocationRules {
     }
 }
 
+/// The spans of `batch` whose known variants [`annotate_colocated`] looks up,
+/// for the read-ahead of the variation files. A structural variant has none
+/// (`VariationTabix.pm:118`), and its span can cover millions of known variants.
+pub(crate) fn colocation_spans(batch: &[InputVariant]) -> impl Iterator<Item = (&str, u64, u64)> {
+    batch
+        .iter()
+        .filter(|variant| !variant.is_structural)
+        .map(|variant| (variant.chr.as_str(), variant.start, variant.end))
+}
+
 /// Attaches the known variants of `source` co-located with `variant`:
 /// `colocated_variants` holds every match of the input record, in the cache's
 /// order, and `existing_variation` the names that print on this allele's rows,

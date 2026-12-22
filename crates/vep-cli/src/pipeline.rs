@@ -2588,12 +2588,7 @@ fn stage_batch(
             if let Some(source) = source {
                 c.pool
                     .install(|| {
-                        source.prefetch(
-                            batch
-                                .variants
-                                .iter()
-                                .map(|v| (v.chr.as_str(), v.start, v.end)),
-                        )
+                        source.prefetch(variation_matcher::colocation_spans(&batch.variants))
                     })
                     .map_err(|error| crate::config::CliError::new("cache", format!("{error:#}")))?;
             }

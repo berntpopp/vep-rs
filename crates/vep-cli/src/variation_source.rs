@@ -85,6 +85,13 @@ pub(crate) struct Prefetch {
     regions: Vec<ParsedRegion>,
 }
 
+#[cfg(test)]
+impl Prefetch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.indexed.is_empty() && self.regions.is_empty()
+    }
+}
+
 /// The parsed region files of the region layout: the ones the current batch's
 /// prefetch loaded, kept until the next batch as Ensembl VEP keeps the regions
 /// its buffer touches (`AnnotationSource.pm:109-145`, `clean_cache` at
