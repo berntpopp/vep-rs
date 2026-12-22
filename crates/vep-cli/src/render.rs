@@ -109,24 +109,36 @@ fn render_text_record<'a>(
 ) -> anyhow::Result<()> {
     // Bytes rather than text, so a VCF input's line that is not UTF-8 keeps
     // the bytes it was read from.
-    let lines = match ctx.output_format {
-        "vcf" => ctx.vcf_formatter.map(|f| f.format_record_bytes(record)),
-        "json" => ctx.json_formatter.map(|f| f.format_record_bytes(record)),
+    match ctx.output_format {
+        "vcf" => {
+            if let Some(formatter) = ctx.vcf_formatter {
+                if !record.is_empty() {
+                    formatter.append_record_bytes(out, record, rows);
+                    out.push(b'\n');
+                }
+            }
+            Ok(())
+        }
+        "json" => {
+            if let Some(formatter) = ctx.json_formatter {
+                for line in formatter
+                    .format_record_bytes(record)
+                    .map_err(|e| anyhow::anyhow!("{}", e))?
+                {
+                    out.extend_from_slice(&line);
+                    out.push(b'\n');
+                }
+            }
+            Ok(())
+        }
         "tab" => {
             if let Some(formatter) = ctx.tab_formatter {
                 render_tab_record(out, record, formatter, rows);
             }
-            return Ok(());
+            Ok(())
         }
-        _ => return render_default_record(out, record, ctx.extra_plan, rows),
-    };
-    if let Some(lines) = lines {
-        for line in lines.map_err(|e| anyhow::anyhow!("{}", e))? {
-            out.extend_from_slice(&line);
-            out.push(b'\n');
-        }
+        _ => render_default_record(out, record, ctx.extra_plan, rows),
     }
-    Ok(())
 }
 
 /// Where an allele's rows left the columns that depend on the allele alone, as

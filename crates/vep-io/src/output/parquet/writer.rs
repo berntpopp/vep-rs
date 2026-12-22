@@ -146,6 +146,7 @@ pub struct ParquetDirectoryWriter {
     /// position, kept out of the last encode because a later record can
     /// still annotate before them; they lead the next block.
     held: Option<RecordBatch>,
+    pool: Option<Arc<ThreadPool>>,
     encoder: Encoder,
 }
 
@@ -331,11 +332,14 @@ impl Part {
         {
             let (own, rest) = std::mem::take(&mut writers).split_at_mut(leaves);
             writers = rest;
-            tasks.push((field, array, own));
+            tasks.push((array.get_array_memory_size(), field, array, own));
         }
+        // Schedule heaviest columns (e.g. wide string columns under Zstd-9) first
+        // so parallel encoding finishes with a shorter straggler tail.
+        tasks.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
         tasks
             .into_par_iter()
-            .try_for_each(|(field, array, writers)| {
+            .try_for_each(|(_, field, array, writers)| {
                 for (leaf, writer) in compute_leaves(field, array)?.iter().zip(writers) {
                     writer.write(leaf)?;
                 }
@@ -353,14 +357,23 @@ impl Part {
         let Some(row_group) = self.row_group.take() else {
             return Ok(());
         };
-        let chunks: Vec<ArrowColumnChunk> = row_group
+        let mut indexed: Vec<(usize, usize, ArrowColumnWriter)> = row_group
             .writers
+            .into_iter()
+            .enumerate()
+            .map(|(idx, w)| (idx, w.get_estimated_total_bytes(), w))
+            .collect();
+        // Close largest columns first on the thread pool, then restore column
+        // order before appending so the output Parquet file is byte-identical.
+        indexed.sort_unstable_by_key(|b| std::cmp::Reverse(b.1));
+        let mut closed: Vec<(usize, ArrowColumnChunk)> = indexed
             .into_par_iter()
-            .map(ArrowColumnWriter::close)
+            .map(|(idx, _, w)| w.close().map(|chunk| (idx, chunk)))
             .collect::<Result<_, _>>()
             .map_err(parquet_error)?;
+        closed.sort_unstable_by_key(|(idx, _)| *idx);
         let mut writer = self.file.next_row_group().map_err(parquet_error)?;
-        for chunk in chunks {
+        for (_, chunk) in closed {
             chunk
                 .append_to_row_group(&mut writer)
                 .map_err(parquet_error)?;
@@ -483,14 +496,15 @@ impl ParquetDirectoryWriter {
             boundary_queued: false,
             last_queued: None,
             held: None,
+            pool: None,
             encoder: Encoder::Here(Box::new(parts)),
         })
     }
 
     /// Moves the parts' side onto a thread of its own, which encodes each
     /// block on `pool` while this writer takes the next rows; the channel
-    /// between them holds one block, so at most one block encodes at a time
-    /// and at most one waits. The parts come out as they do from the calling
+    /// between them holds two blocks so the writer keeps filling while the
+    /// encoder compresses. The parts come out as they do from the calling
     /// thread, since the same blocks reach the same parts' side in the same
     /// order. A writer whose parts' side already runs on a thread, or has
     /// stopped, is left as it is.
@@ -502,7 +516,8 @@ impl ParquetDirectoryWriter {
         let Encoder::Here(parts) = std::mem::replace(&mut self.encoder, not_started) else {
             unreachable!("the parts' side runs here");
         };
-        let (blocks, queue) = mpsc::sync_channel(1);
+        self.pool = Some(Arc::clone(&pool));
+        let (blocks, queue) = mpsc::sync_channel(2);
         let thread = thread::Builder::new()
             .name(ENCODER_THREAD.into())
             .spawn(move || encode_blocks(queue, parts, pool))?;
@@ -633,6 +648,26 @@ impl ParquetDirectoryWriter {
         }
         let block = if batches.len() == 1 {
             batches.pop().expect("one batch")
+        } else if let Some(pool) = &self.pool {
+            let num_cols = self.schema.fields().len();
+            if num_cols == 0 {
+                arrow_select::concat::concat_batches(&self.schema, &batches)
+                    .map_err(parquet_error)?
+            } else {
+                let columns: Vec<arrow_array::ArrayRef> = pool
+                    .install(|| {
+                        (0..num_cols)
+                            .into_par_iter()
+                            .map(|col_idx| {
+                                let arrays: Vec<&dyn arrow_array::Array> =
+                                    batches.iter().map(|b| b.column(col_idx).as_ref()).collect();
+                                arrow_select::concat::concat(&arrays)
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .map_err(parquet_error)?;
+                RecordBatch::try_new(Arc::clone(&self.schema), columns).map_err(parquet_error)?
+            }
         } else {
             arrow_select::concat::concat_batches(&self.schema, &batches).map_err(parquet_error)?
         };
