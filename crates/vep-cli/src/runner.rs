@@ -2747,7 +2747,11 @@ impl Runner {
 
         info!("Transcript cache: {} (lazy per-chromosome)", self.cache.dir);
 
-        let variation_source = open_variation_source(&self.config, &self.cache)?;
+        let variation_source = open_variation_source(
+            &self.config,
+            &self.cache,
+            variation_source_reads_frequencies(&self.config),
+        )?;
         let sv_source = open_sv_source(&self.config, self.cache.assembly.as_deref())?;
         if sv_source.is_some() {
             self.print_notices(&[crate::sv_source::DUMP_LACKS_NOTICE]);
@@ -3697,6 +3701,22 @@ fn reference_contig_entry(
     synonyms.source_chr_name(name, holds)
 }
 
+/// Whether the run's flags, output format, or plugins can read population
+/// frequencies from the variation cache.
+fn variation_source_reads_frequencies(config: &Config) -> bool {
+    config.af
+        || config.af_1kg
+        || config.af_gnomad
+        || config.af_gnomade
+        || config.af_gnomadg
+        || config.max_af
+        || config.check_frequency
+        || config.old_maf
+        || config.output_format == "json"
+        || config.fields.is_some()
+        || !config.plugin.is_empty()
+}
+
 /// The variation source a run reads its co-located variants from: `None`
 /// without `--check_existing` (which the frequency and PubMed flags imply,
 /// `Config.pm:449-452`); otherwise the resolved cache's variation files, opened
@@ -3709,6 +3729,7 @@ fn reference_contig_entry(
 pub(crate) fn open_variation_source(
     config: &Config,
     cache: &ResolvedCache,
+    read_frequencies: bool,
 ) -> anyhow::Result<Option<Arc<VariationSource>>> {
     if !config.check_existing {
         return Ok(None);
@@ -3722,7 +3743,8 @@ pub(crate) fn open_variation_source(
         config.old_maf,
         Arc::clone(&cache.manifest),
     )
-    .map_err(|error| CliError::new("cache", format!("{error:#}")))?;
+    .map_err(|error| CliError::new("cache", format!("{error:#}")))?
+    .map(|source| source.with_read_frequencies(read_frequencies));
     match source {
         Some(source) => {
             info!("Variation cache: {cache_dir} (lazy per-chromosome)");
@@ -11350,5 +11372,39 @@ mod tests {
             Some(500)
         );
         assert_eq!(config_from(&[]).max_sv_size, Some(10_000_000));
+    }
+
+    #[test]
+    fn variation_source_reads_frequencies_covers_every_frequency_consumer() {
+        assert!(!variation_source_reads_frequencies(&config_from(&[
+            "--check_existing"
+        ])));
+        assert!(!variation_source_reads_frequencies(&config_from(&[
+            "--check_existing",
+            "--pubmed",
+            "--var_synonyms",
+            "--tab",
+        ])));
+        for argv in [
+            &["--af"][..],
+            &["--af_1kg"][..],
+            &["--af_gnomad"][..],
+            &["--af_gnomade"][..],
+            &["--af_gnomadg"][..],
+            &["--max_af"][..],
+            &["--check_frequency"][..],
+            &["--filter_common"][..],
+            &["--check_existing", "--old_maf"][..],
+            &["--everything"][..],
+            &["--check_existing", "--json"][..],
+            &["--check_existing", "--output_format", "JSON"][..],
+            &["--check_existing", "--tab", "--fields", "Location,AF"][..],
+            &["--check_existing", "--plugin", "LoFtool"][..],
+        ] {
+            assert!(
+                variation_source_reads_frequencies(&config_from(argv)),
+                "expected read_frequencies=true for {argv:?}"
+            );
+        }
     }
 }

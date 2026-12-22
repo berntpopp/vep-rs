@@ -473,7 +473,10 @@ impl Annotator {
                 Ok(())
             },
         )?;
-        let variation_source = crate::runner::open_variation_source(config, &cache)?;
+        // Library callers may pass annotated variants to `JsonOutputFormatter`
+        // or inspect `ColocatedVariant::frequency_strings` directly regardless
+        // of CLI output flags, so always keep frequencies populated.
+        let variation_source = crate::runner::open_variation_source(config, &cache, true)?;
         let sv_source = crate::runner::open_sv_source(config, cache.assembly.as_deref())?;
         if sv_source.is_some() {
             log_notices(&[crate::sv_source::DUMP_LACKS_NOTICE]);

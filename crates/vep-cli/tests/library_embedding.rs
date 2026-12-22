@@ -526,3 +526,74 @@ fn a_callers_own_line_settings_start_from_the_default_run_and_reach_the_parser()
     assert!(!minimal.is_empty());
     assert!(minimal.iter().all(|allele| allele.minimised));
 }
+
+/// Library embedders building `Annotator::from_config` with `--check_existing`
+/// alone (default `output_format = "vep"`, no `--af*` or `--json`) still
+/// receive populated `ColocatedVariant.frequency_strings` when inspecting
+/// variants directly or formatting them through `JsonOutputFormatter`.
+#[test]
+fn annotator_check_existing_without_json_or_af_flags_keeps_frequencies() {
+    let corpora = corpora();
+    let corpus = corpora
+        .iter()
+        .find(|c| c.release == "116" && c.name == "GRCh38-colocated")
+        .expect("tests/golden/116/GRCh38-colocated");
+    let mut argv = vec!["vep".to_string(), "--offline".to_string()];
+    argv.extend(corpus.cache_args());
+    argv.extend([
+        "--species".to_string(),
+        "homo_sapiens".to_string(),
+        "--assembly".to_string(),
+        corpus.assembly.clone(),
+        "--check_existing".to_string(),
+    ]);
+    let config = Config::from_argv(argv).unwrap();
+    assert_eq!(config.output_format, "vep");
+    assert!(!config.af);
+    let annotator = Annotator::from_config(&config).unwrap();
+    let formatter = JsonOutputFormatter::new(
+        Default::default(),
+        annotator.plugin_header_fields(),
+        Some(corpus.assembly.clone()),
+    );
+
+    let mut saw_freq_map = false;
+    let mut saw_json_frequencies = false;
+    for line in input_records(corpus) {
+        let mut record = parse_vcf_line(&line, true).unwrap();
+        annotator.annotate_batch(&mut record);
+        if record.iter().any(|v| {
+            v.colocated_variants
+                .iter()
+                .any(|cv| !cv.frequency_strings.is_empty())
+        }) {
+            saw_freq_map = true;
+            let alleles: Vec<&InputVariant> = record.iter().collect();
+            let json = serde_json::to_string(&formatter.format_record_value(&alleles)).unwrap();
+            if json.contains("\"frequencies\":") {
+                saw_json_frequencies = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_freq_map,
+        "Annotator::from_config with --check_existing must populate frequency_strings"
+    );
+    assert!(
+        saw_json_frequencies,
+        "JsonOutputFormatter must see frequencies on Annotator --check_existing records"
+    );
+
+    // Structural variants passed to `Annotator::annotate_batch` with
+    // `--check_existing` skip variation-cache prefetch and remain free of
+    // small-variant co-locations.
+    let mut sv = parse_vcf_line(
+        "21\t1000000\tsv_del\tN\t<DEL>\t.\t.\tSVTYPE=DEL;END=5000000",
+        true,
+    )
+    .unwrap();
+    assert!(sv.iter().all(|v| v.is_structural));
+    annotator.annotate_batch(&mut sv);
+    assert!(sv.iter().all(|v| v.colocated_variants.is_empty()));
+}

@@ -1299,6 +1299,90 @@ impl TabixAnnotator {
         }
     }
 
+    /// Collect raw BGZF-inflated lines whose start lies in any of `windows`
+    /// (sorted, disjoint) on `chr` into a chunked byte arena without
+    /// materializing `TabixRecord` or per-row heap allocations.
+    ///
+    /// Returns `Ok(Some((file_chr, chunks, entries)))` where each entry is
+    /// `(start, chunk_idx, offset, len)` indexing into `chunks[chunk_idx]`, or
+    /// `Ok(None)` when the reader needs the line-by-line fallback (byte column
+    /// decoders, `rows_as_tabix_indexes_them`, non-start-only index, or
+    /// damaged/unclosed blocks).
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn query_windows_raw_lines(
+        &self,
+        chr: &str,
+        windows: &[(u64, u64)],
+    ) -> Result<Option<(Box<[u8]>, Vec<Vec<u8>>, Vec<(u64, u32, u32, u32)>)>, PluginError> {
+        if !self.byte_columns.is_empty() || self.rows_as_tabix_indexes_them {
+            return Ok(None);
+        }
+        if windows.is_empty() {
+            return Ok(Some((Box::default(), Vec::new(), Vec::new())));
+        }
+        #[derive(Default)]
+        struct RawChunk {
+            bytes: Vec<u8>,
+            entries: Vec<(u64, u32, u32)>,
+            overflow: bool,
+        }
+        let Some((file_chr, raw_chunks)) = self.query_windows_in_slices_with(
+            chr,
+            windows,
+            SLICE_BYTES,
+            None,
+            &RawChunk::default,
+            &|chunk, line, start, target_chr| {
+                if chunk.overflow
+                    || self.line_chr_bytes_with_start(line) != Some(target_chr.as_ref())
+                {
+                    return;
+                }
+                let (Ok(offset), Ok(len)) =
+                    (u32::try_from(chunk.bytes.len()), u32::try_from(line.len()))
+                else {
+                    chunk.overflow = true;
+                    return;
+                };
+                if offset.checked_add(len).is_none() {
+                    chunk.overflow = true;
+                    return;
+                }
+                chunk.bytes.extend_from_slice(line);
+                chunk.entries.push((start, offset, len));
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut chunks = Vec::new();
+        let mut entries = Vec::new();
+        for chunk in raw_chunks {
+            if chunk.overflow {
+                return Ok(None);
+            }
+            if chunk.entries.is_empty() {
+                continue;
+            }
+            let Ok(chunk_idx) = u32::try_from(chunks.len()) else {
+                return Ok(None);
+            };
+            chunks.push(chunk.bytes);
+            entries.extend(
+                chunk
+                    .entries
+                    .into_iter()
+                    .map(|(start, offset, len)| (start, chunk_idx, offset, len)),
+            );
+        }
+        Ok(Some((
+            file_chr.as_slice().to_vec().into_boxed_slice(),
+            chunks,
+            entries,
+        )))
+    }
+
     /// Map rows whose start lies in any of `windows` (sorted, disjoint) on `chr`
     /// directly from raw BGZF-inflated bytes without materializing `TabixRecord`.
     ///
