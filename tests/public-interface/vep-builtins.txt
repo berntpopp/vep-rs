@@ -176,7 +176,7 @@ auto traits	vep_builtins::tabix::BatchQueryResult	RefUnwindSafe, Send, Sync, Unp
 struct	vep_builtins::tabix::BatchQueryResult	struct; named fields, some private
 method	vep_builtins::tabix::BatchQueryResult::from_records	fn(records_by_pos: std::collections::hash::map::HashMap<alloc::string::String, alloc::collections::btree::map::BTreeMap<u64, alloc::vec::Vec<vep_builtins::tabix::TabixRecord>>>) -> Self
 method	vep_builtins::tabix::BatchQueryResult::lookup	fn(&self, chr: &str, start: u64, end: u64) -> alloc::vec::Vec<&vep_builtins::tabix::TabixRecord>
-auto traits	vep_builtins::tabix::TabixAnnotator	!RefUnwindSafe, Send, Sync, Unpin, !UnwindSafe
+auto traits	vep_builtins::tabix::TabixAnnotator	RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 implementation	vep_builtins::tabix::TabixAnnotator	impl vep_builtins::annotation_store::AnnotationStore for vep_builtins::tabix::TabixAnnotator
 struct	vep_builtins::tabix::TabixAnnotator	struct; named fields, some private
 method	vep_builtins::tabix::TabixAnnotator::header	fn(&self) -> core::option::Option<&[alloc::string::String]>

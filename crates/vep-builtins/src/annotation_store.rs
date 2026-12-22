@@ -62,6 +62,12 @@ pub trait AnnotationStore: Send + Sync {
             frame.set_reference(fasta);
         }
     }
+
+    /// The underlying [`TabixAnnotator`] when this store reads a tabix table.
+    #[doc(hidden)]
+    fn as_tabix(&self) -> Option<&TabixAnnotator> {
+        None
+    }
 }
 
 /// Try to find a pre-converted binary store (`.vpd`) for a tabix file path.
@@ -283,6 +289,10 @@ impl AnnotationStore for crate::tabix::TabixAnnotator {
 
     fn mitochondrial_frame_mut(&mut self) -> Option<&mut MitochondrialFrame> {
         Some(self.frame_mut())
+    }
+
+    fn as_tabix(&self) -> Option<&TabixAnnotator> {
+        Some(self)
     }
 }
 

@@ -136,28 +136,21 @@ struct Contig {
 }
 
 impl Contig {
-    fn of(records: BTreeMap<u64, Vec<TabixRecord>>, layout: Layout) -> Self {
+    /// The rows of `records`, each filed under the key beside it in `keys`.
+    fn of((keys, records): (Vec<u64>, Vec<TabixRecord>), layout: Layout) -> Self {
         let mut longest_span = 0;
-        let rows = records
-            .into_iter()
-            .map(|(filed_at, records)| {
-                let rows = records
-                    .iter()
-                    .map(|record| {
-                        longest_span = longest_span.max(record.end.saturating_sub(record.start));
-                        let text = |index| cell(record, index).map(Box::from);
-                        GeneRow {
-                            end: record.end,
-                            transcript: text(layout.transcript),
-                            gene_id: text(layout.gene_id),
-                            loeuf: text(layout.loeuf),
-                            loeuf_split: layout.loeuf < split_field_count(&record.columns),
-                        }
-                    })
-                    .collect();
-                (filed_at, rows)
-            })
-            .collect();
+        let mut rows: BTreeMap<u64, Vec<GeneRow>> = BTreeMap::new();
+        for (filed_at, record) in keys.into_iter().zip(&records) {
+            longest_span = longest_span.max(record.end.saturating_sub(record.start));
+            let text = |index| cell(record, index).map(Box::from);
+            rows.entry(filed_at).or_default().push(GeneRow {
+                end: record.end,
+                transcript: text(layout.transcript),
+                gene_id: text(layout.gene_id),
+                loeuf: text(layout.loeuf),
+                loeuf_split: layout.loeuf < split_field_count(&record.columns),
+            });
+        }
         Self { rows, longest_span }
     }
 

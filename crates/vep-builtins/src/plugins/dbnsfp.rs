@@ -1068,6 +1068,18 @@ impl BuiltinPlugin for DbNsfpPlugin {
             return Ok(None);
         };
         // Only a single-base substitution is annotated, so only those are read.
+        if let Some(tabix) = store.as_tabix() {
+            let batch = tabix.query_batch_snv_filtered(
+                variants
+                    .iter()
+                    .filter(|v| self.annotates_variant(v) && v.start == v.end)
+                    .map(|v| (table_contig(v, self.assembly), v.start, v.end, v)),
+                None,
+                self.alt_col,
+                None,
+            )?;
+            return Ok(Some(PrefetchData::new(batch)));
+        }
         let regions: Vec<(&str, u64, u64)> = variants
             .iter()
             .filter(|v| self.annotates_variant(v) && v.start == v.end)

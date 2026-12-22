@@ -2845,6 +2845,27 @@ fn link_target(path: &Path) -> Result<PathBuf, PluginError> {
     })
 }
 
+/// `slice.partition_point(pred)` biased toward small offsets from the start of
+/// `slice`, via exponential doubling then binary search.
+#[inline]
+pub(crate) fn gallop_partition_point<T>(slice: &[T], mut pred: impl FnMut(&T) -> bool) -> usize {
+    let len = slice.len();
+    if len == 0 || !pred(&slice[0]) {
+        return 0;
+    }
+    let mut lo = 0usize;
+    let mut step = 1usize;
+    while let Some(next) = lo.checked_add(step).filter(|&i| i < len) {
+        if pred(&slice[next]) {
+            lo = next;
+            step = step.saturating_mul(2);
+        } else {
+            return lo + 1 + slice[lo + 1..next].partition_point(pred);
+        }
+    }
+    lo + 1 + slice[lo + 1..].partition_point(pred)
+}
+
 /// Merge overlapping/adjacent intervals with a 1000bp gap, as `tabix::merge_intervals` does.
 fn merge_intervals(intervals: &[(u64, u64)]) -> Vec<(u64, u64)> {
     if intervals.is_empty() {
@@ -4553,6 +4574,21 @@ mod tests {
     fn merge_intervals_within_gap() {
         let merged = merge_intervals(&[(100, 200), (800, 900)]);
         assert_eq!(merged, vec![(100, 900)]);
+    }
+
+    #[test]
+    fn gallop_partition_point_matches_slice_partition_point() {
+        for len in 0..=65 {
+            let data: Vec<u64> = (0..len as u64).map(|i| i * 2).collect();
+            for target in 0..=(len as u64 * 2 + 2) {
+                let expected = data.partition_point(|&v| v < target);
+                assert_eq!(
+                    gallop_partition_point(&data, |&v| v < target),
+                    expected,
+                    "len={len} target={target}"
+                );
+            }
+        }
     }
 
     /// Build a one-record store keyed on `stored_chr`.
