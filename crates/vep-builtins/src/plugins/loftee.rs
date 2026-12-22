@@ -1079,7 +1079,7 @@ impl LofteePlugin {
         }
 
         // Without structural context, emit nothing rather than a wrong call.
-        let Some(ctx) = tc.loftee_ctx.as_deref() else {
+        let Some(ctx) = tc.loftee_context() else {
             return Ok(out);
         };
 

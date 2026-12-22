@@ -91,16 +91,28 @@ impl BuiltinPlugin for NmdPlugin {
         parse_none(self.name(), params)
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn run_into(
+        &self,
+        consequence: &TranscriptConsequence,
+        variant: &InputVariant,
+        out: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), PluginError> {
+        if escapes_nmd(consequence, variant) {
+            out.push((OUTPUT_FIELD.to_string(), ESCAPING.to_string(), false));
+        }
+        Ok(())
+    }
+
     fn run(
         &self,
         consequence: &TranscriptConsequence,
         variant: &InputVariant,
     ) -> Result<IndexMap<String, String>, PluginError> {
-        let mut result = IndexMap::new();
-        if escapes_nmd(consequence, variant) {
-            result.insert(OUTPUT_FIELD.to_string(), ESCAPING.to_string());
-        }
-        Ok(result)
+        crate::traits::run_into_map(self, consequence, variant)
     }
 }
 
@@ -123,7 +135,7 @@ fn escapes_nmd(consequence: &TranscriptConsequence, variant: &InputVariant) -> b
     let Some(cds_end) = cds_end(consequence, variant) else {
         return false;
     };
-    let Some(ctx) = consequence.loftee_ctx.as_deref() else {
+    let Some(ctx) = consequence.loftee_context() else {
         return false;
     };
     cds_end <= FIRST_CODING_BASES

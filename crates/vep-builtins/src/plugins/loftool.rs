@@ -101,16 +101,28 @@ impl BuiltinPlugin for LoFtoolPlugin {
         Ok(())
     }
 
-    fn run(
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn run_into(
         &self,
         consequence: &TranscriptConsequence,
         _variant: &InputVariant,
-    ) -> Result<IndexMap<String, String>, PluginError> {
-        let mut result = IndexMap::new();
+        out: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), PluginError> {
         if let Some(score) = self.score_of(consequence) {
-            result.insert(OUTPUT_FIELD.to_string(), score.to_string());
+            out.push((OUTPUT_FIELD.to_string(), score.to_string(), false));
         }
-        Ok(result)
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        consequence: &TranscriptConsequence,
+        variant: &InputVariant,
+    ) -> Result<IndexMap<String, String>, PluginError> {
+        crate::traits::run_into_map(self, consequence, variant)
     }
 }
 

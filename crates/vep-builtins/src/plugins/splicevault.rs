@@ -490,40 +490,54 @@ impl BuiltinPlugin for SpliceVaultPlugin {
         Ok(Some(PrefetchData::new(batches)))
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
+        &self,
+        variants: &mut [InputVariant],
+        _offset: usize,
+        data: &PrefetchData,
+    ) -> Result<(), PluginError> {
+        let batches: &Vec<BatchQueryResult> = data.downcast_ref()?;
+        if batches.iter().all(BatchQueryResult::is_empty) {
+            return Ok(());
+        }
+        let mut records: Vec<(&str, Vec<&TabixRecord>)> = self
+            .sources
+            .iter()
+            .map(|source| (source.file.as_str(), Vec::new()))
+            .collect();
+        let mut first_error = None;
+        for variant in variants.iter_mut() {
+            if !self.annotates_variant(variant) {
+                continue;
+            }
+            let (start, end) = Self::window(variant);
+            let contig = table_contig(variant, self.assembly);
+            let mut any = false;
+            for ((_, rows), batch) in records.iter_mut().zip(batches.iter()) {
+                rows.clear();
+                rows.extend(batch.lookup_iter(contig, start, end));
+                any |= !rows.is_empty();
+            }
+            if !any {
+                continue;
+            }
+            if let Err(error) = self.annotate_variant(variant, &records) {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     fn annotate(
         &self,
         variants: &mut [InputVariant],
         data: PrefetchData,
     ) -> Result<(), PluginError> {
-        let batches: Vec<BatchQueryResult> = data.downcast()?;
-        if batches.iter().all(BatchQueryResult::is_empty) {
-            return Ok(());
-        }
-        let mut failure = None;
-        for variant in variants.iter_mut().filter(|v| self.annotates_variant(v)) {
-            let (start, end) = Self::window(variant);
-            let records: Vec<(&str, Vec<&TabixRecord>)> = self
-                .sources
-                .iter()
-                .zip(&batches)
-                .map(|(source, batch)| {
-                    (
-                        source.file.as_str(),
-                        batch.lookup(table_contig(variant, self.assembly), start, end),
-                    )
-                })
-                .collect();
-            if records.iter().all(|(_, rows)| rows.is_empty()) {
-                continue;
-            }
-            if let Err(error) = self.annotate_variant(variant, &records) {
-                failure.get_or_insert(error);
-            }
-        }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {

@@ -80,17 +80,29 @@ impl BuiltinPlugin for TssDistancePlugin {
         Ok(())
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn run_into(
+        &self,
+        consequence: &TranscriptConsequence,
+        variant: &InputVariant,
+        out: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), PluginError> {
+        let distance = tss_distance(consequence, variant);
+        if distance > 0 || self.both_direction {
+            out.push((OUTPUT_FIELD.to_string(), distance.to_string(), false));
+        }
+        Ok(())
+    }
+
     fn run(
         &self,
         consequence: &TranscriptConsequence,
         variant: &InputVariant,
     ) -> Result<IndexMap<String, String>, PluginError> {
-        let mut result = IndexMap::new();
-        let distance = tss_distance(consequence, variant);
-        if distance > 0 || self.both_direction {
-            result.insert(OUTPUT_FIELD.to_string(), distance.to_string());
-        }
-        Ok(result)
+        crate::traits::run_into_map(self, consequence, variant)
     }
 }
 

@@ -116,10 +116,11 @@ use crate::input_shape::CpuTopology;
 use crate::pick::{self, FilterConfig};
 use crate::render::{fills_rows, render_record, ChunkOutput};
 use crate::runner::{
-    annotate_batch, annotate_one, apply_record_rules, check_variation_reads,
-    count_indels_on_edited_models, fetch_batch, install_prefetch, mark_oversize_sv,
-    note_notations_the_reference_lacks, prewarm_chromosomes, warn_transcript_assembly_mismatches,
-    AnnotationResources, BatchPrefetch, PipelineStats, RecordWarnings,
+    annotate_batch, annotate_consequences_only, annotate_one, apply_record_rules,
+    check_variation_reads, count_indels_on_edited_models, fetch_batch, install_prefetch,
+    mark_oversize_sv, note_notations_the_reference_lacks, prewarm_chromosomes,
+    warn_transcript_assembly_mismatches, AnnotationResources, BatchPrefetch, PipelineStats,
+    RecordWarnings,
 };
 use crate::stats::RunAccumulators;
 use crate::transcript_index::{BatchTranscripts, LazyTranscriptIndexes, Reach, ShardUnreadable};
@@ -2656,6 +2657,7 @@ fn coordinate(
     // plugins keeps the batch-wide annotate and render phases; a `--custom`
     // source reads its file the same way.
     let fused = !c.resources.plugins_active() && !c.resources.custom_sources_active();
+    let can_fuse_plugins = c.resources.can_fuse_builtin_plugins();
     for staged in rx {
         let Staged {
             mut batch,
@@ -2684,15 +2686,69 @@ fn coordinate(
             }
             let mut warnings = RecordWarnings::default();
             if !batch.variants.is_empty() {
-                warnings = annotate_batch(
-                    &mut batch.variants,
-                    c.resources,
-                    c.pool,
-                    c.use_parallel,
-                    c.stats,
-                    c.stats_enabled,
-                    prefetch,
-                )?;
+                let mut annotated = false;
+                if can_fuse_plugins {
+                    if let Some(mut plugin_prefetch) = prefetch.take_plugins() {
+                        let registry = c.resources.builtin_plugins();
+                        if registry.can_fuse_batch(&plugin_prefetch) {
+                            return fused_plugins_render_batch(
+                                &mut batch,
+                                &transcripts,
+                                c,
+                                &mut spare,
+                                None,
+                                plugin_prefetch,
+                            );
+                        }
+                        // At least one plugin reads consequences in prefetch:
+                        // run consequences first, fill remaining prefetches,
+                        // then fuse plugins + post-checks + render + drop.
+                        let csq_warnings = annotate_consequences_only(
+                            &mut batch.variants,
+                            c.resources,
+                            &transcripts,
+                            c.pool,
+                            c.use_parallel,
+                            c.stats,
+                            c.stats_enabled,
+                        )?;
+                        c.pool.install(|| {
+                            registry.fill_missing_prefetch(&batch.variants, &mut plugin_prefetch)
+                        });
+                        if registry.can_fuse_batch(&plugin_prefetch) {
+                            return fused_plugins_render_batch(
+                                &mut batch,
+                                &transcripts,
+                                c,
+                                &mut spare,
+                                Some(csq_warnings),
+                                plugin_prefetch,
+                            );
+                        }
+                        // A prefetch slot returned `Err`: finish via the standard
+                        // retry path for exact failure reporting.
+                        warnings = csq_warnings;
+                        let (outcome, raised) = c.pool.install(|| {
+                            vep_core::warning_hold::holding(|| {
+                                registry.annotate_batch(&mut batch.variants, plugin_prefetch)
+                            })
+                        });
+                        crate::annotator::report_plugin_failures(outcome);
+                        warnings.place(&batch.variants, raised);
+                        annotated = true;
+                    }
+                }
+                if !annotated {
+                    warnings = annotate_batch(
+                        &mut batch.variants,
+                        c.resources,
+                        c.pool,
+                        c.use_parallel,
+                        c.stats,
+                        c.stats_enabled,
+                        prefetch,
+                    )?;
+                }
                 // The record step runs once the record rules have given every
                 // record its verdict, the intergenic rows included.
                 if c.write_ctx.filters_active {
@@ -2809,9 +2865,13 @@ fn frequency_filter_stage(
     if let Some(source) = source {
         if !batch.variants.is_empty() {
             c.pool.install(|| {
-                batch.variants.par_iter_mut().for_each(|variant| {
-                    variation_matcher::annotate_colocated(variant, source, rules, &failure);
-                });
+                batch
+                    .variants
+                    .par_iter_mut()
+                    .with_min_len(64)
+                    .for_each(|variant| {
+                        variation_matcher::annotate_colocated(variant, source, rules, &failure);
+                    });
             });
             check_variation_reads(&failure)?;
         }
@@ -3501,8 +3561,11 @@ fn fused_chunk_units(units: usize, c: &Coordinator<'_>) -> usize {
 
 /// The built-in units per task for a batch of `units` on `workers` threads.
 fn built_in_chunk_units(units: usize, workers: usize) -> usize {
-    (units / (workers.max(1) * FUSED_TASKS_PER_WORKER))
-        .clamp(FUSED_CHUNK_MIN_RECORDS, RENDER_CHUNK_RECORDS)
+    let target_tasks = workers
+        .max(1)
+        .saturating_mul(FUSED_TASKS_PER_WORKER)
+        .min(512);
+    (units / target_tasks).clamp(FUSED_CHUNK_MIN_RECORDS, RENDER_CHUNK_RECORDS)
 }
 
 /// The end, in the batch's variants, of the last record among `units`, or
@@ -3549,9 +3612,7 @@ fn fused_task(
         transcripts,
         failure,
     } = reads;
-    let ctx = c.write_ctx;
     let resources = c.resources;
-    let filter = ctx.filters_active.then_some(ctx.filter_config);
     let mut csqs = 0u64;
     let mut warnings = RecordWarnings::default();
     for (index, variant) in slice.iter_mut().enumerate() {
@@ -3562,14 +3623,38 @@ fn fused_task(
     // A task's slice is whole records (the chunk ends at a unit end), so the
     // record rules and the record step run over it in place.
     apply_record_rules(slice, None);
-    if let Some(filter_config) = filter {
-        pick::apply_to_batch_reporting(slice, filter_config, &mut |index, text| {
-            warnings.push(index, text)
-        });
+    let chunk = finish_and_render_chunk(
+        units,
+        slice,
+        offset,
+        text,
+        c,
+        reserve,
+        transcripts,
+        &mut |index, text| warnings.push(index, text),
+    )?;
+    Ok((chunk, csqs, warnings.into_texts()))
+}
+
+/// Runs post-annotation filtering/checks, renders `units` from `slice`, and
+/// drops `slice`'s variants on the worker thread.
+#[allow(clippy::too_many_arguments)]
+fn finish_and_render_chunk(
+    units: &[Unit],
+    slice: &mut [InputVariant],
+    offset: usize,
+    text: &[u8],
+    c: &Coordinator<'_>,
+    reserve: usize,
+    transcripts: &BatchTranscripts,
+    report_warning: &mut impl FnMut(usize, String),
+) -> anyhow::Result<Chunk> {
+    let ctx = c.write_ctx;
+    let resources = c.resources;
+    if ctx.filters_active {
+        pick::apply_to_batch_reporting(slice, ctx.filter_config, report_warning);
     }
-    warn_transcript_assembly_mismatches(slice, resources, &mut |index, text| {
-        warnings.push(index, text)
-    });
+    warn_transcript_assembly_mismatches(slice, resources, report_warning);
     count_indels_on_edited_models(slice, resources);
     note_notations_the_reference_lacks(slice, resources, transcripts);
     let mut out = ChunkOutput::new(ctx, reserve);
@@ -3602,7 +3687,7 @@ fn fused_task(
     for variant in slice.iter_mut() {
         drop(std::mem::take(variant));
     }
-    Ok((out.finish(), csqs, warnings.into_texts()))
+    Ok(out.finish())
 }
 
 /// Annotates, filters, renders and frees a batch in one pass over the pool,
@@ -3670,6 +3755,124 @@ fn annotate_render_batch(
         spare.chunk_reserve = mean + mean / 4;
     }
     Ok((Rendered::batch(*seq, chunks), warnings))
+}
+
+/// Fuses all built-in chunk-capable plugins, filtering, post-annotation checks,
+/// rendering, and worker-thread variant drop into a single parallel pass over
+/// `c.pool`. When `precomputed_csq_warnings` is `None`, consequence annotation
+/// and `apply_record_rules` also run inside the same pass.
+fn fused_plugins_render_batch(
+    batch: &mut ParsedBatch,
+    transcripts: &BatchTranscripts,
+    c: &Coordinator<'_>,
+    spare: &mut Spare,
+    precomputed_csq_warnings: Option<RecordWarnings>,
+    mut plugin_prefetch: vep_builtins::registry::PluginPrefetch,
+) -> anyhow::Result<(Rendered, Vec<String>)> {
+    let ParsedBatch {
+        seq,
+        text,
+        units,
+        variants,
+        ..
+    } = batch;
+    let annotate_consequences = precomputed_csq_warnings.is_none();
+    let batch_len = variants.len();
+    let input_records: Vec<u64> = variants.iter().map(|v| v.input_record).collect();
+    let reserve = spare.chunk_reserve;
+    let tasks = unit_chunks(units, variants, fused_chunk_units(units.len(), c));
+    let text: &Vec<u8> = text;
+    let failure = ReadFailure::default();
+    let resources = c.resources;
+    let (session, raised_ahead) = resources
+        .builtin_plugins()
+        .start_fused_session(&mut plugin_prefetch, batch_len);
+
+    type FusedPluginResult = (
+        Chunk,
+        u64,
+        Vec<(usize, String)>,
+        vep_builtins::registry::FusedChunkReport,
+        Vec<(usize, String)>,
+    );
+    let results: Vec<FusedPluginResult> = c.pool.install(|| {
+        tasks
+            .into_par_iter()
+            .map(
+                |(chunk, slice, offset)| -> anyhow::Result<FusedPluginResult> {
+                    #[cfg(test)]
+                    panic_on_a_marked_record(slice);
+                    let mut csqs = 0u64;
+                    let mut csq_warnings: Vec<(usize, String)> = Vec::new();
+                    if annotate_consequences {
+                        for (local_i, variant) in slice.iter_mut().enumerate() {
+                            let (n, events) = crate::warnings::holding_events(|| {
+                                annotate_one(variant, resources, transcripts, &failure)
+                            });
+                            csqs += n;
+                            for msg in events {
+                                csq_warnings.push((offset + local_i, msg));
+                            }
+                        }
+                        apply_record_rules(slice, None);
+                    }
+                    let plugin_report = session.run_chunk(slice, offset);
+                    let mut post_warnings: Vec<(usize, String)> = Vec::new();
+                    let rendered = finish_and_render_chunk(
+                        chunk,
+                        slice,
+                        offset,
+                        text,
+                        c,
+                        reserve,
+                        transcripts,
+                        &mut |local_i, msg| post_warnings.push((offset + local_i, msg)),
+                    )?;
+                    Ok((rendered, csqs, csq_warnings, plugin_report, post_warnings))
+                },
+            )
+            .collect::<anyhow::Result<Vec<_>>>()
+    })?;
+
+    if annotate_consequences {
+        check_variation_reads(&failure)?;
+    }
+
+    let mut chunks = Vec::with_capacity(results.len());
+    let mut total_csqs = 0u64;
+    let mut warnings = precomputed_csq_warnings.unwrap_or_default();
+    let mut plugin_reports = Vec::with_capacity(results.len());
+    let mut all_post_warnings: Vec<(usize, String)> = Vec::new();
+    for (chunk, csqs, csq_w, report, post_w) in results {
+        chunks.push(chunk);
+        total_csqs += csqs;
+        for (idx, msg) in csq_w {
+            warnings.push(idx, msg);
+        }
+        plugin_reports.push(report);
+        all_post_warnings.extend(post_w);
+    }
+    let (outcome, all_held) = session.finish(plugin_reports, raised_ahead);
+    crate::annotator::report_plugin_failures(outcome);
+    warnings.place_by_ids(&input_records, all_held);
+    for (idx, msg) in all_post_warnings {
+        warnings.push(idx, msg);
+    }
+    if plugin_prefetch.has_multiple_heavy() {
+        c.pool.install(|| {
+            vep_builtins::registry::BuiltinRegistry::drop_prefetch(plugin_prefetch);
+        });
+    } else {
+        drop(plugin_prefetch);
+    }
+    if annotate_consequences && c.stats_enabled {
+        c.stats.record(batch_len as u64, total_csqs);
+    }
+    if !chunks.is_empty() {
+        let mean = chunks.iter().map(Chunk::text_len).sum::<usize>() / chunks.len();
+        spare.chunk_reserve = mean + mean / 4;
+    }
+    Ok((Rendered::batch(*seq, chunks), warnings.into_texts()))
 }
 
 /// Cuts a batch into one task per `chunk_units` units, each with the mutable
@@ -9501,7 +9704,7 @@ mod tests {
                 for chr in reached {
                     prewarmer.reached(chr);
                 }
-                let mut started: Vec<String> = prewarmer.started.into_iter().collect();
+                let mut started: Vec<String> = prewarmer.started.iter().cloned().collect();
                 started.sort();
                 (at_spawn.len(), started)
             })

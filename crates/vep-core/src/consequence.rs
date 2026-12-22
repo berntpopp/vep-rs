@@ -1346,6 +1346,30 @@ impl Default for TranscriptConsequence {
 }
 
 impl TranscriptConsequence {
+    /// Structural exon/intron context for built-in plugins: prefers an
+    /// explicitly attached `loftee_ctx` (used by unit tests, dylib plugins, and
+    /// `Annotator`) and otherwise reads the context cached once on `transcript`.
+    #[doc(hidden)]
+    pub fn loftee_context(&self) -> Option<&LofteeContext> {
+        self.loftee_ctx
+            .as_deref()
+            .or_else(|| self.transcript.as_deref().map(Transcript::loftee_context))
+    }
+
+    /// Exon stable IDs in rank order for `NearestExonJB`: prefers an explicitly
+    /// attached `exon_ids` slice and otherwise reads `transcript.exon_ids`.
+    #[doc(hidden)]
+    pub fn exon_ids_slice(&self) -> &[Arc<str>] {
+        self.exon_ids
+            .as_deref()
+            .or_else(|| {
+                self.transcript
+                    .as_deref()
+                    .and_then(|t| t.exon_ids.as_deref())
+            })
+            .unwrap_or(&[])
+    }
+
     /// Stores `value` under `key` as a plugin's value on this row, over any
     /// value an earlier plugin left there, as Ensembl VEP's `run_plugins`
     /// assigns each key of a plugin's result over the line's hash in load order

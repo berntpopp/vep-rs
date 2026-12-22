@@ -56,6 +56,7 @@
 //! Per-transcript plugin: returns annotation from [`crate::BuiltinPlugin::run`]
 //! via the default [`crate::BuiltinPlugin::run_batch`] dispatcher.
 
+use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::fmt::Write;
 
@@ -190,23 +191,35 @@ impl BuiltinPlugin for NearestExonJbPlugin {
         };
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn run_into(
+        &self,
+        consequence: &TranscriptConsequence,
+        variant: &InputVariant,
+        out: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), PluginError> {
+        if variant.is_structural {
+            return Ok(());
+        }
+        let Some(ctx) = consequence.loftee_context() else {
+            return Ok(());
+        };
+        let items = self.items(ctx, consequence, variant);
+        if !items.is_empty() {
+            out.push((OUTPUT_FIELD.to_string(), items, false));
+        }
+        Ok(())
+    }
+
     fn run(
         &self,
         consequence: &TranscriptConsequence,
         variant: &InputVariant,
     ) -> Result<IndexMap<String, String>, PluginError> {
-        let mut result = IndexMap::new();
-        if variant.is_structural {
-            return Ok(result);
-        }
-        let Some(ctx) = consequence.loftee_ctx.as_deref() else {
-            return Ok(result);
-        };
-        let items = self.items(ctx, consequence, variant);
-        if !items.is_empty() {
-            result.insert(OUTPUT_FIELD.to_string(), items);
-        }
-        Ok(result)
+        crate::traits::run_into_map(self, consequence, variant)
     }
 }
 
@@ -233,7 +246,10 @@ impl NearestExonJbPlugin {
         if exons.is_empty() && self.intronic {
             exons = flanking_exons(ctx, consequence);
         }
-        let junctions: Vec<NearestJunction<'_>> = exons
+        if exons.is_empty() {
+            return String::new();
+        }
+        let junctions: SmallVec<[NearestJunction<'_>; 4]> = exons
             .into_iter()
             .map(|(index, exon)| nearest_junction(exon, index, variant))
             .collect();
@@ -248,7 +264,7 @@ impl NearestExonJbPlugin {
             Some(distance) if (distance as f64) < self.max_range => Some(distance),
             _ => self.at_range,
         };
-        let ids = consequence.exon_ids.as_deref().unwrap_or(&[]);
+        let ids = consequence.exon_ids_slice();
         let mut items = String::new();
         for junction in junctions
             .iter()
@@ -286,7 +302,10 @@ fn plugin_span(variant: &InputVariant) -> (u64, u64) {
 /// `_overlapped_exons` (`BaseTranscriptVariation.pm:848-870`): the exons
 /// overlapping the span, each stretched by 12 bases when the transcript has an
 /// intron of at most 13 bases.
-fn overlapped_exons<'a>(ctx: &'a LofteeContext, variant: &InputVariant) -> Vec<(usize, &'a Exon)> {
+fn overlapped_exons<'a>(
+    ctx: &'a LofteeContext,
+    variant: &InputVariant,
+) -> SmallVec<[(usize, &'a Exon); 4]> {
     let stretch = if ctx.introns.iter().any(|intron| {
         intron.start <= intron.end && intron.end - intron.start <= FRAMESHIFT_INTRON_SPAN
     }) {
@@ -310,30 +329,34 @@ fn overlapped_exons<'a>(ctx: &'a LofteeContext, variant: &InputVariant) -> Vec<(
 fn flanking_exons<'a>(
     ctx: &'a LofteeContext,
     consequence: &TranscriptConsequence,
-) -> Vec<(usize, &'a Exon)> {
+) -> SmallVec<[(usize, &'a Exon); 4]> {
     let Some(intron) = consequence.intron.as_deref() else {
-        return Vec::new();
+        return SmallVec::new();
     };
     if !consequence
         .consequences
         .contains(&Consequence::IntronVariant)
     {
-        return Vec::new();
+        return SmallVec::new();
     }
     // Perl numifies the column's first field, so `3-4/10` reads as intron 3.
-    let digits: String = intron.chars().take_while(char::is_ascii_digit).collect();
-    let Ok(number) = digits.parse::<usize>() else {
-        return Vec::new();
+    let digit_end = intron
+        .as_bytes()
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let Ok(number) = intron[..digit_end].parse::<usize>() else {
+        return SmallVec::new();
     };
     let Some(before) = number.checked_sub(1) else {
-        return Vec::new();
+        return SmallVec::new();
     };
-    match (ctx.exons.get(before), ctx.exons.get(number)) {
-        (Some(exon_before), Some(exon_after)) => {
-            vec![(before, exon_before), (number, exon_after)]
-        }
-        _ => Vec::new(),
+    let mut out = SmallVec::new();
+    if let (Some(exon_before), Some(exon_after)) = (ctx.exons.get(before), ctx.exons.get(number)) {
+        out.push((before, exon_before));
+        out.push((number, exon_after));
     }
+    out
 }
 
 /// `NearestExonJB.pm:225-239`: the shorter of the span's start to the exon's

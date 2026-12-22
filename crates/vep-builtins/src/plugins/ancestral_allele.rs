@@ -30,7 +30,6 @@
 use std::collections::HashMap;
 
 use indexmap::IndexMap;
-use rayon::prelude::*;
 use vep_core::codon::reverse_complement;
 use vep_core::consequence::{RowKind, TranscriptConsequence};
 use vep_core::coordinate::Strand;
@@ -188,20 +187,26 @@ impl BuiltinPlugin for AncestralAllelePlugin {
         Ok(())
     }
 
-    fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn run_chunk(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
         let Some(source) = &self.source else {
             return Ok(());
         };
-        // Each variant reads the FASTA alone, so the variants run side by side
-        // on the run's pool.
-        variants
-            .par_iter_mut()
+        for variant in variants
+            .iter_mut()
             .filter(|variant| !variant.variant_class.is_structural())
-            .for_each(|variant| {
-                let value = source.ancestral_allele(variant);
-                variant.set_plugin_value(FIELD.to_string(), value, false, self.feature_types());
-            });
+        {
+            let value = source.ancestral_allele(variant);
+            variant.set_plugin_value(FIELD.to_string(), value, false, self.feature_types());
+        }
         Ok(())
+    }
+
+    fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+        crate::traits::run_chunk_in_parallel(self, variants)
     }
 
     fn run(

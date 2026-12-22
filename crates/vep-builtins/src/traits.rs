@@ -114,6 +114,53 @@ pub struct RunContext<'a> {
     pub plugin_dirs: &'a [String],
 }
 
+/// Thread-local buffer for holding stderr lines emitted by `print_on_stderr`
+/// during parallel chunk execution so they replay in exact `(plugin, chunk)`
+/// order, matching single-threaded execution.
+pub(crate) mod stderr_hold {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HELD: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn record_if_held(line: &str) -> bool {
+        HELD.with(|slot| {
+            if let Some(buf) = slot.borrow_mut().as_mut() {
+                buf.push(line.to_string());
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub(crate) fn holding<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        struct Guard(Option<Option<Vec<String>>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    HELD.with(|slot| *slot.borrow_mut() = prev);
+                }
+            }
+        }
+        let prev = HELD.with(|slot| slot.borrow_mut().replace(Vec::new()));
+        let mut guard = Guard(Some(prev));
+        let value = f();
+        let prev = guard.0.take().flatten();
+        let captured = HELD
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), prev))
+            .unwrap_or_default();
+        (value, captured)
+    }
+
+    pub(crate) fn flush(lines: Vec<String>) {
+        for line in lines {
+            super::print_on_stderr(&line);
+        }
+    }
+}
+
 /// Prints `line` on standard error alone, the channel a bare `warn` in an
 /// Ensembl VEP plugin reaches: printed under `--quiet` too and never in the
 /// warnings file, which carries the run's own warnings and is compared with
@@ -121,7 +168,9 @@ pub struct RunContext<'a> {
 /// called [`vep_core::stderr::drop_refused_writes`], as the `vep` binary does;
 /// in any other process the line is written as `eprintln!` writes it.
 pub(crate) fn print_on_stderr(line: &str) {
-    vep_core::stderr::write(format_args!("{line}\n"));
+    if !stderr_hold::record_if_held(line) {
+        vep_core::stderr::write(format_args!("{line}\n"));
+    }
 }
 
 /// [`print_on_stderr`] of `WARNING: <text>`, the shape of most such lines.
@@ -132,15 +181,16 @@ pub(crate) fn warn_on_stderr(text: &str) {
 /// Type-erased container for data returned by [`BuiltinPlugin::prefetch`].
 ///
 /// Each plugin stores its own concrete type (e.g., `BatchQueryResult`) inside
-/// the `Box<dyn Any>` and downcasts it in [`BuiltinPlugin::annotate`]. This
-/// keeps the trait free of backend-specific types.
+/// the `Box<dyn Any>` and downcasts it in [`BuiltinPlugin::annotate`] or
+/// [`BuiltinPlugin::annotate_chunk`]. This keeps the trait free of
+/// backend-specific types.
 #[non_exhaustive]
 #[doc(hidden)]
-pub struct PrefetchData(pub Box<dyn std::any::Any + Send>);
+pub struct PrefetchData(pub Box<dyn std::any::Any + Send + Sync>);
 
 impl PrefetchData {
     /// Create a new `PrefetchData` wrapping a concrete value.
-    pub fn new<T: std::any::Any + Send + 'static>(data: T) -> Self {
+    pub fn new<T: std::any::Any + Send + Sync + 'static>(data: T) -> Self {
         Self(Box::new(data))
     }
 
@@ -153,6 +203,13 @@ impl PrefetchData {
             .downcast::<T>()
             .map(|b| *b)
             .map_err(|_| PluginError::Run("prefetch data type mismatch".into()))
+    }
+
+    /// Borrow the inner data as a concrete type for shared chunk annotation.
+    pub fn downcast_ref<T: 'static>(&self) -> Result<&T, PluginError> {
+        self.0
+            .downcast_ref::<T>()
+            .ok_or_else(|| PluginError::Run("prefetch data type mismatch".into()))
     }
 }
 
@@ -464,15 +521,71 @@ pub trait BuiltinPlugin: sealed::Sealed + Send + Sync {
     ) -> Result<(IndexMap<String, String>, Vec<String>), PluginError> {
         Ok((self.run(consequence, variant)?, Vec::new()))
     }
+
+    /// Writes the `(key, value, empty_string)` pairs for one transcript row
+    /// into a caller-reused sink `out`, avoiding a temporary per-row map.
+    fn run_into(
+        &self,
+        consequence: &TranscriptConsequence,
+        variant: &InputVariant,
+        out: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), PluginError> {
+        let (fields, empty_strings) = self.run_naming_empty_strings(consequence, variant)?;
+        out.reserve(fields.len());
+        for (key, value) in fields {
+            let empty_string = empty_strings.contains(&key);
+            out.push((key, value, empty_string));
+        }
+        Ok(())
+    }
+
+    /// Whether this plugin supports fused chunk execution via
+    /// [`annotate_chunk`](Self::annotate_chunk) / [`run_chunk`](Self::run_chunk).
+    fn supports_chunk_execution(&self) -> bool {
+        false
+    }
+
+    /// Called once on the calling thread before a fused batch's chunks run.
+    fn begin_batch(&self) {}
+
+    /// Post-processes the warnings this plugin raised across a fused batch's
+    /// chunks, in variant order, before they join the caller's hold.
+    fn finish_batch_warnings(
+        &self,
+        raised: Vec<vep_core::warning_hold::Held>,
+    ) -> Vec<vep_core::warning_hold::Held> {
+        raised
+    }
+
+    /// Applies shared prefetched `data` to a contiguous chunk `variants`
+    /// starting at batch index `offset`, running serially on the caller's
+    /// thread so neighboring plugins can fuse into one rayon barrier.
+    fn annotate_chunk(
+        &self,
+        _variants: &mut [InputVariant],
+        _offset: usize,
+        _data: &PrefetchData,
+    ) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    /// Single-phase batch annotation over a contiguous chunk `variants`,
+    /// running serially on the caller's thread so neighboring plugins can fuse
+    /// into one rayon barrier.
+    fn run_chunk(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
+        run_rows_chunk(self, variants)
+    }
 }
 
-/// The default [`BuiltinPlugin::run_batch`] over one variant: every row the
-/// plugin annotates gets the fields its `run` returns, and the first failure
-/// comes back after the variant's last row. The warnings the rows raise go on
-/// under the variant's input record (`about_record`).
-fn run_rows<P: BuiltinPlugin + ?Sized>(
+/// The default [`BuiltinPlugin::run_batch`] over one variant using a reused
+/// sink `buf`: every row the plugin annotates gets the fields `run_into`
+/// writes, and the first failure comes back after the variant's last row. The
+/// warnings the rows raise go on under the variant's input record
+/// (`about_record`).
+fn run_rows_with_buf<P: BuiltinPlugin + ?Sized>(
     plugin: &P,
     variant: &mut InputVariant,
+    buf: &mut Vec<(String, String, bool)>,
 ) -> Result<(), PluginError> {
     if !plugin.annotates_variant(variant) {
         return Ok(());
@@ -483,13 +596,16 @@ fn run_rows<P: BuiltinPlugin + ?Sized>(
             if !plugin.annotates_row(&variant.transcript_consequences[tc_idx]) {
                 continue;
             }
+            buf.clear();
             let row = &variant.transcript_consequences[tc_idx];
-            match plugin.run_naming_empty_strings(row, variant) {
-                Ok((fields, empty_strings)) => {
-                    let row = &mut variant.transcript_consequences[tc_idx];
-                    for (key, value) in fields {
-                        let empty_string = empty_strings.contains(&key);
-                        row.set_plugin_value(key, value, empty_string);
+            match plugin.run_into(row, variant, buf) {
+                Ok(()) => {
+                    if !buf.is_empty() {
+                        let row = &mut variant.transcript_consequences[tc_idx];
+                        row.plugin_data.reserve(buf.len());
+                        for (key, value, empty_string) in buf.drain(..) {
+                            row.set_plugin_value(key, value, empty_string);
+                        }
                     }
                 }
                 Err(error) => {
@@ -501,18 +617,129 @@ fn run_rows<P: BuiltinPlugin + ?Sized>(
     first_failure.map_or(Ok(()), Err)
 }
 
+/// Single-variant wrapper over [`run_rows_with_buf`].
+fn run_rows<P: BuiltinPlugin + ?Sized>(
+    plugin: &P,
+    variant: &mut InputVariant,
+) -> Result<(), PluginError> {
+    let mut buf = Vec::new();
+    run_rows_with_buf(plugin, variant, &mut buf)
+}
+
+/// Serial chunk walk of [`run_rows_with_buf`], reusing one sink buffer across
+/// every variant and row in `variants`.
+pub(crate) fn run_rows_chunk<P: BuiltinPlugin + ?Sized>(
+    plugin: &P,
+    variants: &mut [InputVariant],
+) -> Result<(), PluginError> {
+    let mut buf = Vec::new();
+    let mut first_failure = None;
+    for variant in variants.iter_mut() {
+        if let Err(error) = run_rows_with_buf(plugin, variant, &mut buf) {
+            first_failure.get_or_insert(error);
+        }
+    }
+    first_failure.map_or(Ok(()), Err)
+}
+
+/// Runs [`BuiltinPlugin::run_into`] and collects the pairs into an `IndexMap`
+/// for callers of [`BuiltinPlugin::run`].
+pub(crate) fn run_into_map<P: BuiltinPlugin + ?Sized>(
+    plugin: &P,
+    consequence: &TranscriptConsequence,
+    variant: &InputVariant,
+) -> Result<IndexMap<String, String>, PluginError> {
+    let mut buf = Vec::new();
+    plugin.run_into(consequence, variant, &mut buf)?;
+    let mut result = IndexMap::with_capacity(buf.len());
+    for (key, value, _) in buf {
+        result.insert(key, value);
+    }
+    Ok(result)
+}
+
+/// Flushes per-chunk stderr lines in chunk order and returns the first error.
+fn finish_parallel_chunks(
+    results: Vec<(Result<(), PluginError>, Vec<String>)>,
+) -> Result<(), PluginError> {
+    let mut first_err = None;
+    for (res, stderr_lines) in results {
+        stderr_hold::flush(stderr_lines);
+        if first_err.is_none() && res.is_err() {
+            first_err = Some(res);
+        }
+    }
+    first_err.unwrap_or(Ok(()))
+}
+
+/// Runs [`BuiltinPlugin::annotate_chunk`] across `variants` in parallel chunks,
+/// preserving warning and stderr order and returning the first error in variant order.
+pub(crate) fn annotate_in_chunks<P: BuiltinPlugin + ?Sized>(
+    plugin: &P,
+    variants: &mut [InputVariant],
+    data: &PrefetchData,
+) -> Result<(), PluginError> {
+    let threads = rayon::current_num_threads().max(1);
+    if variants.len() <= 64 || threads == 1 {
+        return plugin.annotate_chunk(variants, 0, data);
+    }
+    let chunk_len = variants.len().div_ceil(threads * 2).clamp(64, 512);
+    let results = map_in_order(
+        variants.par_chunks_mut(chunk_len).enumerate(),
+        |(chunk_idx, chunk)| {
+            stderr_hold::holding(|| plugin.annotate_chunk(chunk, chunk_idx * chunk_len, data))
+        },
+    );
+    finish_parallel_chunks(results)
+}
+
+/// Runs [`BuiltinPlugin::run_chunk`] across `variants` in parallel chunks,
+/// preserving warning and stderr order and returning the first error in variant order.
+pub(crate) fn run_chunk_in_parallel<P: BuiltinPlugin + ?Sized>(
+    plugin: &P,
+    variants: &mut [InputVariant],
+) -> Result<(), PluginError> {
+    let threads = rayon::current_num_threads().max(1);
+    if variants.len() <= 64 || threads == 1 {
+        return plugin.run_chunk(variants);
+    }
+    let chunk_len = variants.len().div_ceil(threads * 2).clamp(64, 512);
+    let results = map_in_order(variants.par_chunks_mut(chunk_len), |chunk| {
+        stderr_hold::holding(|| plugin.run_chunk(chunk))
+    });
+    finish_parallel_chunks(results)
+}
+
 /// The default [`BuiltinPlugin::run_batch`] with the variants spread over the
-/// current rayon pool, for a plugin whose `run` reads shared data alone: the
-/// fields, the warnings and the failure returned are the serial default's,
-/// the first failure in variant order (`map_in_order`).
+/// current rayon pool in coarse chunks, preserving warnings, stderr, and first
+/// failure in variant order.
 pub(crate) fn run_batch_in_parallel<P: BuiltinPlugin + ?Sized>(
     plugin: &P,
     variants: &mut [InputVariant],
 ) -> Result<(), PluginError> {
-    map_in_order(variants.par_iter_mut(), |variant| run_rows(plugin, variant))
-        .into_iter()
-        .find(Result::is_err)
-        .unwrap_or(Ok(()))
+    let threads = rayon::current_num_threads().max(1);
+    if variants.len() <= 64 || threads == 1 {
+        let mut first_err = None;
+        for variant in variants.iter_mut() {
+            if let Err(err) = run_rows(plugin, variant) {
+                first_err.get_or_insert(err);
+            }
+        }
+        return first_err.map_or(Ok(()), Err);
+    }
+    let chunk_len = variants.len().div_ceil(threads * 2).clamp(64, 512);
+    let results = map_in_order(variants.par_chunks_mut(chunk_len), |chunk| {
+        stderr_hold::holding(|| {
+            let mut first_err = None;
+            for variant in chunk.iter_mut() {
+                if let Err(err) = run_rows(plugin, variant) {
+                    first_err.get_or_insert(err);
+                }
+            }
+            first_err.map_or(Ok(()), Err)
+        })
+    });
+    finish_parallel_chunks(results)
 }
 
 /// The default reading of [`BuiltinPlugin::remote_data_file`]: the URL
@@ -1035,5 +1262,39 @@ mod tests {
         };
         assert_eq!(marked(&variants[0]), [true, false, true, false]);
         assert_eq!(marked(&variants[1]), [true]);
+    }
+
+    #[test]
+    fn stderr_hold_captures_lines_in_order() {
+        let ((), lines) = stderr_hold::holding(|| {
+            print_on_stderr("first line");
+            print_on_stderr("second line");
+        });
+        assert_eq!(lines, vec!["first line", "second line"]);
+    }
+
+    #[test]
+    fn stderr_hold_nested_and_panic_unwind() {
+        let (inner_lines, outer_lines) = stderr_hold::holding(|| {
+            print_on_stderr("outer-before");
+            let ((), inner) = stderr_hold::holding(|| {
+                print_on_stderr("inner-line");
+            });
+            print_on_stderr("outer-after");
+            let panicked = std::panic::catch_unwind(|| {
+                let _ = stderr_hold::holding(|| {
+                    print_on_stderr("panicking-inner");
+                    panic!("boom");
+                });
+            });
+            assert!(panicked.is_err());
+            print_on_stderr("outer-after-panic");
+            inner
+        });
+        assert_eq!(inner_lines, vec!["inner-line"]);
+        assert_eq!(
+            outer_lines,
+            vec!["outer-before", "outer-after", "outer-after-panic"]
+        );
     }
 }

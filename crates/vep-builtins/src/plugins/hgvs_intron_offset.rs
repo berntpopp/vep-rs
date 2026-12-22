@@ -72,20 +72,32 @@ impl BuiltinPlugin for HgvsIntronOffsetPlugin {
         true
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn run_into(
+        &self,
+        consequence: &TranscriptConsequence,
+        variant: &InputVariant,
+        out: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), PluginError> {
+        if variant.is_structural || consequence.hgvsc.is_none() {
+            return Ok(());
+        }
+        if let Some((start, end)) = consequence.hgvs_intron_offsets {
+            out.push((START_FIELD.to_string(), start.to_string(), false));
+            out.push((END_FIELD.to_string(), end.to_string(), false));
+        }
+        Ok(())
+    }
+
     fn run(
         &self,
         consequence: &TranscriptConsequence,
         variant: &InputVariant,
     ) -> Result<IndexMap<String, String>, PluginError> {
-        let mut result = IndexMap::new();
-        if variant.is_structural || consequence.hgvsc.is_none() {
-            return Ok(result);
-        }
-        if let Some((start, end)) = consequence.hgvs_intron_offsets {
-            result.insert(START_FIELD.to_string(), start.to_string());
-            result.insert(END_FIELD.to_string(), end.to_string());
-        }
-        Ok(result)
+        crate::traits::run_into_map(self, consequence, variant)
     }
 }
 
