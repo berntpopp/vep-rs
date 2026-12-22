@@ -78,7 +78,7 @@
 //! table through tabix, which needs the table's `.tbi` beside it
 //! (`crate::annotation_store::open_backend`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as FmtWrite;
 use std::fs::File;
@@ -339,6 +339,14 @@ impl ContentIdentity {
         })
     }
 
+    /// The SHA256 of the first [`SAMPLE_BYTES`] of the open `file` of `length`
+    /// bytes and then of its last [`SAMPLE_BYTES`], bound to the open handle
+    /// without re-opening the path by name.
+    #[doc(hidden)]
+    pub fn sampled_of_handle(file: &File, length: u64) -> io::Result<Digest> {
+        sampled_digest(file, length)
+    }
+
     /// The SHA256 of the first [`SAMPLE_BYTES`] of the file at `path` and
     /// then of its last [`SAMPLE_BYTES`] (the two overlap in a file shorter
     /// than twice that, and are the whole file in one shorter than it).
@@ -571,17 +579,22 @@ impl VpdIndex {
     /// Refuses a data file `data`, or a table at `table`, whose length or,
     /// in an index that records it, sampled digest is not the one the index
     /// records, naming which. The lengths are compared first.
-    fn check_sampled(&self, vpd_path: &Path, data: &[u8], table: &Path) -> Result<(), PluginError> {
+    fn check_sampled(
+        &self,
+        vpd_path: &Path,
+        data: &File,
+        data_len: u64,
+        table: &Path,
+    ) -> Result<(), PluginError> {
         let (data_binding, source_binding) = bindings(vpd_path, table);
         let unreadable = |e| unreadable_table(table, e);
-        self.data.same_length(data.len() as u64, &data_binding)?;
+        self.data.same_length(data_len, &data_binding)?;
         let table_length = std::fs::metadata(table).map_err(unreadable)?.len();
         self.source.same_length(table_length, &source_binding)?;
         if self.version == UNSAMPLED_INDEX_VERSION {
             return Ok(());
         }
-        let data_sample =
-            sampled_digest(io::Cursor::new(data), data.len() as u64).map_err(read_err)?;
+        let data_sample = sampled_digest(data, data_len).map_err(read_err)?;
         self.data.same_sample(&data_sample, &data_binding)?;
         let table_sample = ContentIdentity::sampled_of_file(table).map_err(unreadable)?;
         self.source.same_sample(&table_sample, &source_binding)
@@ -653,14 +666,18 @@ fn unreadable_table(table: &Path, e: io::Error) -> PluginError {
     ))
 }
 
-/// A store's two files as one open mapped them. [`BinaryAnnotator::checked`]
+/// A store's two files as one open read them. [`BinaryAnnotator::checked`]
 /// reads nothing else of the store, so the bytes it checks are the bytes the
 /// queries answer from, whatever is renamed over the paths afterwards.
 struct StoreFiles {
     index: Mmap,
+    #[cfg(not(unix))]
     data: Mmap,
-    /// The handle `data` was mapped from.
+    /// The open handle of the `.vpd` data file; on Unix queries read records
+    /// directly via stateless `pread` (`FileExt::read_at`) so `.vpd` pages stay
+    /// out of the process's page tables (`RssFile`).
     data_file: File,
+    data_len: u64,
     /// The handle `index` was mapped from.
     index_file: File,
 }
@@ -702,13 +719,34 @@ impl StoreFiles {
                 vpdi_path.display()
             ))
         })?;
+        #[cfg(unix)]
+        let _ = index.advise(memmap2::Advice::Random);
         let file = std::fs::File::open(vpd_path).map_err(|e| {
             PluginError::Init(format!(
                 "failed to open binary data file {}: {e}",
                 vpd_path.display()
             ))
         })?;
-        // SAFETY: file is not modified while mapped.
+        let data_len = file
+            .metadata()
+            .map_err(|e| {
+                PluginError::Init(format!(
+                    "failed to stat binary data file {}: {e}",
+                    vpd_path.display()
+                ))
+            })?
+            .len();
+        #[cfg(unix)]
+        {
+            (&file).read(&mut [0u8; 1]).map_err(|e| {
+                PluginError::Init(format!(
+                    "failed to read binary data file {}: {e}",
+                    vpd_path.display()
+                ))
+            })?;
+            crate::tabix::read_without_readahead(&file);
+        }
+        #[cfg(not(unix))]
         let data = unsafe { Mmap::map(&file) }.map_err(|e| {
             PluginError::Init(format!(
                 "failed to mmap binary data file {}: {e}",
@@ -717,21 +755,30 @@ impl StoreFiles {
         })?;
         Ok(Self {
             index,
+            #[cfg(not(unix))]
             data,
             data_file: file,
+            data_len,
             index_file,
         })
     }
 }
 
-/// Memory-mapped binary annotation store.
+/// Binary annotation store with mmap-backed index lookups.
 ///
 /// Provides the same query interface as [`TabixAnnotator`](crate::TabixAnnotator)
 /// but backed by a preprocessed binary format. Records are found by binary
 /// search over the memory-mapped `.vpdi` position entries and read from the
-/// memory-mapped data file.
+/// `.vpd` data file via buffered `pread` on Unix (keeping data pages out of
+/// process `RssFile`) or mmap on other platforms.
 pub struct BinaryAnnotator {
-    /// Memory-mapped `.vpd` data file.
+    /// Open `.vpd` data file handle used for stateless `pread` on Unix.
+    #[cfg(unix)]
+    data_file: File,
+    #[cfg(unix)]
+    data_len: u64,
+    /// Memory-mapped `.vpd` data file on non-Unix platforms.
+    #[cfg(not(unix))]
     data: Mmap,
     /// Memory-mapped `.vpdi` index file, which `index` points into.
     index_bytes: Mmap,
@@ -800,7 +847,7 @@ impl BinaryAnnotator {
         if let Some(unordered) = unordered {
             return Err(unordered);
         }
-        index.check_sampled(vpd_path, &files.data, table)?;
+        index.check_sampled(vpd_path, &files.data_file, files.data_len, table)?;
         index.check_whole(vpd_path, &files.data_file, table)
     }
 
@@ -920,15 +967,21 @@ impl BinaryAnnotator {
         }
 
         let table = &config.file_path;
-        index.check_sampled(vpd_path, &files.data, table)?;
+        index.check_sampled(vpd_path, &files.data_file, files.data_len, table)?;
         if index.version == UNSAMPLED_INDEX_VERSION {
             index.check_whole(vpd_path, &files.data_file, table)?;
         }
 
-        let (column_names, _header_end) = Self::parse_data_header(&files.data)?;
+        let (column_names, _header_end) =
+            Self::parse_data_header_from_file(&files.data_file, files.data_len)?;
         let column_names = Arc::new(column_names);
 
         Ok(Self {
+            #[cfg(unix)]
+            data_file: files.data_file,
+            #[cfg(unix)]
+            data_len: files.data_len,
+            #[cfg(not(unix))]
             data: files.data,
             index_bytes: files.index,
             index,
@@ -1057,93 +1110,114 @@ impl BinaryAnnotator {
         })
     }
 
-    /// Parse the `.vpd` data file header to extract column names.
-    fn parse_data_header(data: &[u8]) -> Result<(Vec<String>, usize), PluginError> {
-        if data.len() < 10 {
+    /// Parse the `.vpd` data file header from an open file handle to extract
+    /// column names without mapping the data file.
+    fn parse_data_header_from_file(
+        file: &File,
+        data_len: u64,
+    ) -> Result<(Vec<String>, usize), PluginError> {
+        if data_len < 10 {
             return Err(PluginError::Init("binary data file too small".into()));
         }
-
-        let mut offset = 0;
-
-        if &data[offset..offset + 4] != VPD_MAGIC {
+        (&*file)
+            .seek(io::SeekFrom::Start(0))
+            .map_err(|e| PluginError::Init(format!("failed to read binary data header: {e}")))?;
+        let mut reader = io::BufReader::new(file);
+        let mut fixed = [0u8; 10];
+        reader
+            .read_exact(&mut fixed)
+            .map_err(|e| PluginError::Init(format!("failed to read binary data header: {e}")))?;
+        if &fixed[0..4] != VPD_MAGIC {
             return Err(PluginError::Init(format!(
                 "invalid data file magic: expected VPDA, got {:?}",
-                &data[offset..offset + 4]
+                &fixed[0..4]
             )));
         }
-        offset += 4;
-
-        let version = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+        let version = u32::from_le_bytes(fixed[4..8].try_into().unwrap());
         if version != DATA_FORMAT_VERSION {
             return Err(PluginError::Init(format!(
                 "unsupported data file version: {version}"
             )));
         }
-        offset += 4;
-
-        let col_count = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
-        offset += 2;
-
+        let col_count = u16::from_le_bytes(fixed[8..10].try_into().unwrap()) as usize;
+        let mut offset = 10usize;
         let mut column_names = Vec::with_capacity(col_count);
         for _ in 0..col_count {
-            if offset + 2 > data.len() {
+            if (offset as u64) + 2 > data_len {
                 return Err(PluginError::Init("truncated column name table".into()));
             }
-            let name_len =
-                u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
+            let mut len_bytes = [0u8; 2];
+            reader
+                .read_exact(&mut len_bytes)
+                .map_err(|_| PluginError::Init("truncated column name table".into()))?;
+            let name_len = u16::from_le_bytes(len_bytes) as usize;
             offset += 2;
-            if offset + name_len > data.len() {
+            if (offset as u64) + (name_len as u64) > data_len {
                 return Err(PluginError::Init("truncated column name".into()));
             }
-            let name = String::from_utf8(data[offset..offset + name_len].to_vec())
+            let mut name_buf = vec![0u8; name_len];
+            reader
+                .read_exact(&mut name_buf)
+                .map_err(|_| PluginError::Init("truncated column name".into()))?;
+            let name = String::from_utf8(name_buf)
                 .map_err(|e| PluginError::Init(format!("invalid column name: {e}")))?;
             offset += name_len;
             column_names.push(name);
         }
-
         Ok((column_names, offset))
     }
 
-    /// Read a record at a given byte offset in the data file: `None`, with the
+    fn open_window(&self) -> DataWindow<'_> {
+        #[cfg(unix)]
+        {
+            DataWindow::new(&self.data_file, self.data_len)
+        }
+        #[cfg(not(unix))]
+        {
+            DataWindow::new(&self.data)
+        }
+    }
+
+    /// Read a record at a given byte offset through `win`: `None`, with the
     /// offset of the next record, for a record ending before `reaches`, whose
     /// fields are stepped over unread.
-    fn read_record_at(
-        &self,
+    fn read_record_from_window(
+        win: &mut DataWindow<'_>,
         offset: u64,
         reaches: u64,
-    ) -> Result<(Option<TabixRecord>, usize), PluginError> {
-        let data = &self.data[..];
-        let offset = match usize::try_from(offset) {
-            Ok(offset) if offset.checked_add(18).is_some_and(|end| end <= data.len()) => offset,
-            _ => return Err(PluginError::Run("record offset out of bounds".into())),
-        };
+        header: &Arc<Vec<String>>,
+        hint_end: u64,
+    ) -> Result<(Option<TabixRecord>, u64), PluginError> {
+        let data_len = win.data_len();
+        if offset.checked_add(18).is_none_or(|end| end > data_len) {
+            return Err(PluginError::Run("record offset out of bounds".into()));
+        }
+        let hdr = win.read_bytes(offset, 18, hint_end)?;
+        let position = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let end_position = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let field_count = u16::from_le_bytes(hdr[16..18].try_into().unwrap()) as usize;
 
-        let mut pos = offset;
-
-        let position = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
-        pos += 8;
-
-        let end_position = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
-        pos += 8;
-
-        let field_count = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
-        pos += 2;
-
+        let mut pos = offset + 18;
         let wanted = end_position >= reaches;
         let mut columns = Vec::with_capacity(if wanted { field_count } else { 0 });
         for _ in 0..field_count {
-            if pos + 2 > data.len() {
+            if pos + 2 > data_len {
                 return Err(PluginError::Run("truncated field in record".into()));
             }
-            let value_len = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
+            let len_bytes = win.read_bytes(pos, 2, hint_end)?;
+            let value_len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
             pos += 2;
-            if pos + value_len > data.len() {
+            if pos + (value_len as u64) > data_len {
                 return Err(PluginError::Run("truncated field value".into()));
             }
             if wanted {
-                columns.push(String::from_utf8_lossy(&data[pos..pos + value_len]).to_string());
+                let raw = win.read_bytes(pos, value_len, hint_end)?;
+                columns.push(match std::str::from_utf8(raw) {
+                    Ok(s) => s.to_owned(),
+                    Err(_) => String::from_utf8_lossy(raw).into_owned(),
+                });
             }
-            pos += value_len;
+            pos += value_len as u64;
         }
         if !wanted {
             return Ok((None, pos));
@@ -1151,13 +1225,12 @@ impl BinaryAnnotator {
 
         // `chr` is not stored per record; it comes from the index via the caller.
         let record = TabixRecord {
-            chr: String::new(), // filled in by caller
+            chr: String::new(),
             start: position,
             end: end_position,
             columns,
-            header: Some(Arc::clone(&self.column_names)),
+            header: Some(Arc::clone(header)),
         };
-
         Ok((Some(record), pos))
     }
 
@@ -1219,6 +1292,13 @@ impl BinaryAnnotator {
         self.chr_range_rows(chr_index, chr_name, start, end, usize::MAX)
     }
 
+    /// The chromosome's fixed-size `(position, offset, record_count)` index entries.
+    fn chr_entries(&self, chr_index: &ChrIndex) -> &[[u8; POSITION_ENTRY_BYTES]] {
+        self.index_bytes[chr_index.entries_at..][..chr_index.count * POSITION_ENTRY_BYTES]
+            .as_chunks::<POSITION_ENTRY_BYTES>()
+            .0
+    }
+
     /// [`Self::query_chr_range`], the read ending once `limit` records are
     /// held.
     fn chr_range_rows(
@@ -1229,27 +1309,28 @@ impl BinaryAnnotator {
         end: u64,
         limit: usize,
     ) -> Result<Vec<TabixRecord>, PluginError> {
-        let entries = &self.index_bytes[chr_index.entries_at..]
-            [..chr_index.count * POSITION_ENTRY_BYTES]
-            .as_chunks::<POSITION_ENTRY_BYTES>()
-            .0;
-        let position =
-            |entry: &[u8; POSITION_ENTRY_BYTES]| u64::from_le_bytes(entry[..8].try_into().unwrap());
+        let entries = self.chr_entries(chr_index);
         let reach = start.saturating_sub(chr_index.longest_span);
-        let lo = entries.partition_point(|entry| position(entry) < reach);
-        // Entries out of order, which only `verify` refuses, can place `hi`
-        // below `lo`; the slice stays in bounds, the rows found are its own.
-        let hi = entries
-            .partition_point(|entry| position(entry) <= end)
-            .max(lo);
+        let lo = entries.partition_point(|entry| entry_pos(entry) < reach);
+        // Searching from `lo` stays in bounds even on out-of-order entries
+        // (which only `verify` refuses) and gallops past the short span in O(log span).
+        let hi = lo + gallop_partition_point(&entries[lo..], |entry| entry_pos(entry) <= end);
 
+        let mut win = self.open_window();
+        let hint_end = entries_hint_end(&entries[lo..hi]);
         let mut records = Vec::new();
         for entry in &entries[lo..hi] {
-            let mut offset = u64::from_le_bytes(entry[8..16].try_into().unwrap());
-            let record_count = u32::from_le_bytes(entry[16..].try_into().unwrap());
+            let mut offset = entry_offset(entry);
+            let record_count = entry_count(entry);
             for _ in 0..record_count {
-                let (record, next_offset) = self.read_record_at(offset, start)?;
-                offset = next_offset as u64;
+                let (record, next_offset) = Self::read_record_from_window(
+                    &mut win,
+                    offset,
+                    start,
+                    &self.column_names,
+                    hint_end,
+                )?;
+                offset = next_offset;
                 if let Some(mut record) = record {
                     record.chr = chr_name.to_string();
                     records.push(record);
@@ -1261,6 +1342,281 @@ impl BinaryAnnotator {
         }
 
         Ok(records)
+    }
+
+    /// Query a contiguous slice of sorted, non-overlapping merged intervals for
+    /// one chromosome with a monotonic O(1)-direct-step index cursor, skipping
+    /// records already collected by `initial_previous_end` or an earlier
+    /// interval in the slice.
+    fn query_merged_chunk(
+        &self,
+        chr_index: &ChrIndex,
+        chr_name: &str,
+        intervals: &[(u64, u64)],
+        initial_previous_end: Option<u64>,
+        header: &Arc<Vec<String>>,
+    ) -> Result<Vec<TabixRecord>, PluginError> {
+        let entries = self.chr_entries(chr_index);
+        let mut win = self.open_window();
+        let mut records = Vec::new();
+        let mut previous_end = initial_previous_end;
+        let mut cursor = 0usize;
+        let mut has_cursor = false;
+        let chunk_max_offset = intervals
+            .last()
+            .and_then(|&(_, last_end)| {
+                let idx = entries.partition_point(|entry| entry_pos(entry) <= last_end);
+                idx.checked_sub(1)
+                    .map(|i| entry_offset(&entries[i]).saturating_add(4096))
+            })
+            .unwrap_or(0);
+
+        for &(m_start, m_end) in intervals {
+            // A record starting at or before `previous_end` and reaching
+            // `m_start` already overlapped the previous region and was
+            // collected there; raise the index floor past `previous_end`.
+            let reach = m_start
+                .saturating_sub(chr_index.longest_span)
+                .max(previous_end.map_or(0, |end| end.saturating_add(1)));
+            let lo = find_entry_lo(entries, cursor, has_cursor, reach);
+            has_cursor = true;
+            let hi = lo + gallop_partition_point(&entries[lo..], |entry| entry_pos(entry) <= m_end);
+            cursor = lo;
+
+            let hint_end = entries_hint_end(&entries[lo..hi]).max(chunk_max_offset);
+            for entry in &entries[lo..hi] {
+                let mut offset = entry_offset(entry);
+                let record_count = entry_count(entry);
+                for _ in 0..record_count {
+                    let (record, next_offset) =
+                        Self::read_record_from_window(&mut win, offset, m_start, header, hint_end)?;
+                    offset = next_offset;
+                    if let Some(mut record) = record {
+                        if previous_end.is_some_and(|end| record.start <= end) {
+                            continue;
+                        }
+                        record.chr = chr_name.to_string();
+                        records.push(record);
+                    }
+                }
+            }
+            previous_end = Some(m_end);
+        }
+
+        Ok(records)
+    }
+}
+
+/// Minimum merged intervals on one chromosome before `query_batch` fans out
+/// across the rayon pool.
+const PARALLEL_MIN_INTERVALS: usize = 128;
+
+#[inline]
+fn entry_pos(entry: &[u8; POSITION_ENTRY_BYTES]) -> u64 {
+    u64::from_le_bytes(entry[..8].try_into().unwrap())
+}
+
+#[inline]
+fn entry_offset(entry: &[u8; POSITION_ENTRY_BYTES]) -> u64 {
+    u64::from_le_bytes(entry[8..16].try_into().unwrap())
+}
+
+#[inline]
+fn entry_count(entry: &[u8; POSITION_ENTRY_BYTES]) -> u32 {
+    u32::from_le_bytes(entry[16..].try_into().unwrap())
+}
+
+/// Suggested end offset for a buffered `pread` covering `slice` of entries.
+#[inline]
+fn entries_hint_end(slice: &[[u8; POSITION_ENTRY_BYTES]]) -> u64 {
+    match slice.last() {
+        Some(last) => entry_offset(last).saturating_add(4096),
+        None => 0,
+    }
+}
+
+/// Find the first entry with `position >= reach` starting from `cursor`.
+///
+/// Valid `.vpdi` entries hold strictly increasing distinct positions, so
+/// `pos(cursor + d) >= pos(cursor) + d` always holds. On dense every-bp stores
+/// (`gnomADc`, `CADD` SNV) probing `cursor + (reach - cur_pos)` hits in O(1)
+/// without faulting intermediate `.vpdi` pages, and otherwise bounds the gallop.
+#[inline]
+fn find_entry_lo(
+    entries: &[[u8; POSITION_ENTRY_BYTES]],
+    cursor: usize,
+    has_cursor: bool,
+    reach: u64,
+) -> usize {
+    if !has_cursor {
+        return entries.partition_point(|entry| entry_pos(entry) < reach);
+    }
+    if cursor >= entries.len() {
+        return entries.len();
+    }
+    let cur_pos = entry_pos(&entries[cursor]);
+    if reach <= cur_pos {
+        return cursor;
+    }
+    if let Ok(d) = usize::try_from(reach - cur_pos) {
+        if let Some(probe) = cursor.checked_add(d).filter(|&p| p < entries.len()) {
+            let probe_pos = entry_pos(&entries[probe]);
+            if probe_pos == reach && entry_pos(&entries[probe - 1]) < reach {
+                return probe;
+            }
+            if probe_pos >= reach {
+                return cursor
+                    + gallop_partition_point(&entries[cursor..probe], |entry| {
+                        entry_pos(entry) < reach
+                    });
+            }
+        }
+    }
+    cursor + gallop_partition_point(&entries[cursor..], |entry| entry_pos(entry) < reach)
+}
+
+#[cfg(unix)]
+thread_local! {
+    static VPD_WINDOW_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Maximum buffer capacity retained in `VPD_WINDOW_BUF` between queries.
+#[cfg(unix)]
+const VPD_WINDOW_BUF_CAP: usize = 128 * 1024;
+
+/// Buffered reader window over `.vpd` data: stateless `pread` on Unix (keeping
+/// data pages out of process `RssFile`) and zero-copy slice on other platforms.
+struct DataWindow<'a> {
+    #[cfg(unix)]
+    file: &'a File,
+    #[cfg(unix)]
+    file_len: u64,
+    #[cfg(unix)]
+    buf: Vec<u8>,
+    #[cfg(unix)]
+    start: u64,
+    #[cfg(unix)]
+    len: usize,
+    #[cfg(not(unix))]
+    bytes: &'a [u8],
+}
+
+#[cfg(unix)]
+impl Drop for DataWindow<'_> {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        if buf.capacity() > VPD_WINDOW_BUF_CAP {
+            buf = Vec::new();
+        }
+        let _ = VPD_WINDOW_BUF.try_with(|slot| {
+            if let Ok(mut cached) = slot.try_borrow_mut() {
+                if buf.capacity() > cached.capacity() {
+                    *cached = buf;
+                }
+            }
+        });
+    }
+}
+
+impl<'a> DataWindow<'a> {
+    #[cfg(unix)]
+    fn new(file: &'a File, file_len: u64) -> Self {
+        let buf = VPD_WINDOW_BUF
+            .try_with(|slot| {
+                slot.try_borrow_mut()
+                    .map(|mut b| std::mem::take(&mut *b))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        Self {
+            file,
+            file_len,
+            buf,
+            start: 0,
+            len: 0,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+
+    #[inline]
+    fn data_len(&self) -> u64 {
+        #[cfg(unix)]
+        {
+            self.file_len
+        }
+        #[cfg(not(unix))]
+        {
+            self.bytes.len() as u64
+        }
+    }
+
+    #[inline]
+    fn read_bytes(
+        &mut self,
+        offset: u64,
+        needed: usize,
+        hint_end: u64,
+    ) -> Result<&[u8], PluginError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            if needed == 0 {
+                return Ok(&[]);
+            }
+            if offset >= self.start {
+                if let Ok(rel) = usize::try_from(offset - self.start) {
+                    if rel.checked_add(needed).is_some_and(|end| end <= self.len) {
+                        return Ok(&self.buf[rel..rel + needed]);
+                    }
+                }
+            }
+            let avail = self.file_len.saturating_sub(offset);
+            let want = hint_end
+                .saturating_sub(offset)
+                .clamp(4096, 65536)
+                .max(needed as u64)
+                .min(avail) as usize;
+            if self.buf.len() < want {
+                self.buf.resize(want, 0);
+            }
+            let mut filled = 0usize;
+            while filled < want {
+                match self
+                    .file
+                    .read_at(&mut self.buf[filled..want], offset + filled as u64)
+                {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(PluginError::Run(format!(
+                            "failed to read binary data record: {e}"
+                        )))
+                    }
+                }
+            }
+            self.start = offset;
+            self.len = filled;
+            if filled < needed {
+                return Err(PluginError::Run("truncated field value".into()));
+            }
+            Ok(&self.buf[..needed])
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = hint_end;
+            let start = usize::try_from(offset)
+                .map_err(|_| PluginError::Run("record offset out of bounds".into()))?;
+            let end = start
+                .checked_add(needed)
+                .filter(|&e| e <= self.bytes.len())
+                .ok_or_else(|| PluginError::Run("truncated field value".into()))?;
+            Ok(&self.bytes[start..end])
+        }
     }
 }
 
@@ -1280,38 +1636,62 @@ impl AnnotationStore for BinaryAnnotator {
             by_chr.entry(chr).or_default().push((start, end));
         }
 
-        let mut all_records: HashMap<String, BTreeMap<u64, Vec<TabixRecord>>> = HashMap::new();
+        let mut all_records: HashMap<String, Vec<TabixRecord>> = HashMap::new();
 
         for (chr, mut intervals) in by_chr {
             let Some((file_chr, chr_index)) = self.resolve_chromosome(chr)? else {
                 continue;
             };
 
-            intervals.sort_by_key(|&(s, _)| s);
+            intervals.sort_unstable_by_key(|&(s, _)| s);
             let merged = merge_intervals(&intervals);
 
-            let mut previous_end: Option<u64> = None;
-            for &(m_start, m_end) in &merged {
-                let records = self.query_chr_range(chr_index, file_chr, m_start, m_end)?;
-                for record in records {
-                    // A record starting at or before the previous region's end
-                    // and reaching into this one overlaps both, and the previous
-                    // region's read already collected it.
-                    if previous_end.is_some_and(|end| record.start <= end) {
-                        continue;
-                    }
-                    all_records
-                        .entry(chr.to_string())
-                        .or_default()
-                        .entry(record.start)
-                        .or_default()
-                        .push(record);
+            let mut chunks =
+                if rayon::current_num_threads() > 1 && merged.len() >= PARALLEL_MIN_INTERVALS {
+                    let chunk_size = merged.len().div_ceil(rayon::current_num_threads()).max(32);
+                    merged
+                        .par_chunks(chunk_size)
+                        .enumerate()
+                        .map(|(chunk_idx, chunk)| {
+                            let prev_end = chunk_idx
+                                .checked_mul(chunk_size)
+                                .and_then(|start| start.checked_sub(1))
+                                .map(|i| merged[i].1);
+                            self.query_merged_chunk(
+                                chr_index,
+                                file_chr,
+                                chunk,
+                                prev_end,
+                                &self.column_names,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    vec![self.query_merged_chunk(
+                        chr_index,
+                        file_chr,
+                        &merged,
+                        None,
+                        &self.column_names,
+                    )?]
+                };
+
+            let flat = if chunks.len() == 1 {
+                chunks.pop().unwrap()
+            } else {
+                let total: usize = chunks.iter().map(Vec::len).sum();
+                let mut merged_records = Vec::with_capacity(total);
+                for chunk in chunks {
+                    merged_records.extend(chunk);
                 }
-                previous_end = Some(m_end);
+                merged_records
+            };
+            if !flat.is_empty() {
+                all_records.insert(chr.to_string(), flat);
             }
         }
 
-        Ok(BatchQueryResult::from_records(all_records))
+        Ok(BatchQueryResult::from_sorted_records(all_records))
     }
 
     fn query(&self, chr: &str, start: u64, end: u64) -> Result<Vec<TabixRecord>, PluginError> {
@@ -2866,7 +3246,11 @@ pub(crate) fn gallop_partition_point<T>(slice: &[T], mut pred: impl FnMut(&T) ->
     lo + 1 + slice[lo + 1..].partition_point(pred)
 }
 
-/// Merge overlapping/adjacent intervals with a 1000bp gap, as `tabix::merge_intervals` does.
+/// Merge overlapping or directly adjacent intervals.
+///
+/// Unlike `tabix::merge_intervals`, which bridges 1,000 bp gaps to avoid
+/// re-decompressing 64 KiB BGZF blocks, `.vpd` lookups are random-access mmap
+/// reads where bridging gaps would decode and discard every intervening row.
 fn merge_intervals(intervals: &[(u64, u64)]) -> Vec<(u64, u64)> {
     if intervals.is_empty() {
         return Vec::new();
@@ -2874,7 +3258,7 @@ fn merge_intervals(intervals: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut merged: Vec<(u64, u64)> = Vec::new();
     let (mut cur_start, mut cur_end) = intervals[0];
     for &(s, e) in &intervals[1..] {
-        if s <= cur_end.saturating_add(1000) {
+        if s <= cur_end.saturating_add(1) {
             cur_end = cur_end.max(e);
         } else {
             merged.push((cur_start, cur_end));
@@ -3162,6 +3546,7 @@ fn write_err(e: io::Error) -> PluginError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     /// Where the identity starts in an index: after the magic, the version and
     /// the layout's four columns and 0-based flag.
@@ -4572,8 +4957,13 @@ mod tests {
 
     #[test]
     fn merge_intervals_within_gap() {
-        let merged = merge_intervals(&[(100, 200), (800, 900)]);
-        assert_eq!(merged, vec![(100, 900)]);
+        // Adjacent and overlapping intervals merge; non-adjacent gaps stay split.
+        assert_eq!(merge_intervals(&[(100, 200), (201, 300)]), vec![(100, 300)]);
+        assert_eq!(merge_intervals(&[(100, 200), (150, 250)]), vec![(100, 250)]);
+        assert_eq!(
+            merge_intervals(&[(100, 200), (800, 900)]),
+            vec![(100, 200), (800, 900)]
+        );
     }
 
     #[test]
@@ -5415,11 +5805,11 @@ mod tests {
         );
     }
 
-    /// A batch query reads its regions merged across gaps of up to 1000
-    /// bases, and the result answers each asked position as a single query
-    /// of that position does: two positions 500 bases apart are read as one
-    /// region, the row between them is read with it and returned for neither,
-    /// and a row spanning both is returned for each, once.
+    /// A batch query merges only overlapping or directly adjacent regions and
+    /// answers each asked position as a single query does: two positions 500
+    /// bases apart stay separate regions, the row between them is neither
+    /// materialized nor returned, and a row spanning both is returned for each,
+    /// once.
     #[test]
     fn a_batch_answers_each_asked_position_as_its_single_query_does() {
         let dir = tempfile::tempdir().unwrap();
@@ -5452,7 +5842,7 @@ mod tests {
             .write(&column_names, &records, &spans, &source)
             .unwrap();
         let store = BinaryAnnotator::open(&vpd_path, &spans).unwrap();
-        assert_eq!(merge_intervals(&[(1000, 1000), (1500, 1500)]).len(), 1);
+        assert_eq!(merge_intervals(&[(1000, 1000), (1500, 1500)]).len(), 2);
 
         let names = |records: Vec<TabixRecord>| -> Vec<String> {
             records.into_iter().map(|r| r.columns[3].clone()).collect()
@@ -5461,6 +5851,17 @@ mod tests {
         let reversed = [asked[1], asked[0]];
         for regions in [asked, reversed] {
             let batch = store.query_batch(&regions).unwrap();
+            // The gap row at 1200 is never read; only the spanning row covers 1200.
+            assert_eq!(
+                names(
+                    batch
+                        .lookup("21", 1200, 1200)
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                ),
+                ["spanning"]
+            );
             for (position, expected) in [
                 (1000, ["spanning", "first"]),
                 (1500, ["spanning", "second"]),
@@ -5478,6 +5879,113 @@ mod tests {
                     single,
                     "position {position}"
                 );
+            }
+        }
+    }
+
+    /// Parallel `query_batch` (above `PARALLEL_MIN_INTERVALS`) matches single
+    /// queries across chunk boundaries, deduplicates spanning records once,
+    /// and leaves unqueried gap rows unmaterialized.
+    #[test]
+    fn parallel_query_batch_matches_single_queries_with_spanning_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let vpd_path = dir.path().join("parallel_batch.vpd");
+        let column_names: Vec<String> = ["chr", "start", "end", "name"].map(String::from).to_vec();
+        let header = Arc::new(column_names.clone());
+        let row = |start: u64, end: u64, name: String| TabixRecord {
+            chr: "1".to_string(),
+            start,
+            end,
+            columns: vec!["1".into(), start.to_string(), end.to_string(), name],
+            header: Some(Arc::clone(&header)),
+        };
+
+        let mut rows = Vec::new();
+        // Dense rows every 10 bp from 1_000..=30_000 plus long spanning rows
+        // crossing chunk boundaries.
+        for pos in (1_000u64..=30_000).step_by(10) {
+            if pos % 500 == 0 {
+                rows.push(row(pos, pos + 1_200, format!("span_{pos}")));
+            }
+            rows.push(row(pos, pos, format!("pt_{pos}")));
+        }
+        let (spans, source) = with_source(
+            &vpd_path,
+            TabixConfig {
+                end_col: Some(2),
+                ..TabixConfig::default()
+            },
+        );
+        BinaryStoreWriter::new(vpd_path.clone())
+            .write(&column_names, &[("1".to_string(), rows)], &spans, &source)
+            .unwrap();
+        let store = BinaryAnnotator::open(&vpd_path, &spans).unwrap();
+
+        // 200 distinct intervals (well above PARALLEL_MIN_INTERVALS = 64),
+        // including an adjacent pair to exercise merging.
+        let mut regions: Vec<(&str, u64, u64)> = (0u64..200)
+            .map(|i| {
+                let p = 1_000 + i * 100;
+                ("1", p, p)
+            })
+            .collect();
+        regions.push(("1", 1_001, 1_001));
+        regions.reverse();
+
+        let batch = store.query_batch(&regions).unwrap();
+        let names = |records: Vec<TabixRecord>| -> Vec<String> {
+            records.into_iter().map(|r| r.columns[3].clone()).collect()
+        };
+        for &(_, pos, _) in &regions {
+            let single = names(store.query("1", pos, pos).unwrap());
+            let from_batch = names(batch.lookup("1", pos, pos).into_iter().cloned().collect());
+            assert_eq!(from_batch, single, "mismatch at position {pos}");
+        }
+        // Unqueried point row at 1_050 (between 1_001 and 1_100) must not be
+        // materialized even though it lies well within the old 1,000 bp bridge.
+        let gap_names = names(
+            batch
+                .lookup("1", 1_050, 1_050)
+                .into_iter()
+                .cloned()
+                .collect(),
+        );
+        assert!(
+            !gap_names.iter().any(|n| n == "pt_1050"),
+            "gap row pt_1050 should not have been read: {gap_names:?}"
+        );
+    }
+
+    #[test]
+    fn find_entry_lo_handles_dense_gapped_and_out_of_order() {
+        let make = |positions: &[u64]| -> Vec<[u8; POSITION_ENTRY_BYTES]> {
+            positions
+                .iter()
+                .map(|&p| {
+                    let mut entry = [0u8; POSITION_ENTRY_BYTES];
+                    entry[..8].copy_from_slice(&p.to_le_bytes());
+                    entry
+                })
+                .collect()
+        };
+        // Dense every-bp (exact direct-step hit) and gapped stretches.
+        let dense: Vec<u64> = (1_000..1_200).collect();
+        let gapped: Vec<u64> = (0..100).map(|i| 1_000 + i * 7).collect();
+        for positions in [dense, gapped] {
+            let entries = make(&positions);
+            for cursor in [0usize, 1, 25, 99, entries.len()] {
+                for &reach in &[0u64, 999, 1_000, 1_050, 1_199, 1_200, 5_000, u64::MAX] {
+                    let expected = if cursor >= entries.len() {
+                        entries.len()
+                    } else {
+                        cursor + entries[cursor..].partition_point(|e| entry_pos(e) < reach)
+                    };
+                    assert_eq!(
+                        find_entry_lo(&entries, cursor, true, reach),
+                        expected,
+                        "cursor={cursor} reach={reach}"
+                    );
+                }
             }
         }
     }

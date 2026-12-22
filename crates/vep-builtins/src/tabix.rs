@@ -301,6 +301,28 @@ impl ChrRecords {
             longest_span,
         }
     }
+
+    fn from_records_by_start(mut records: Vec<TabixRecord>) -> Self {
+        let mut sorted = true;
+        let mut longest_span = 0u64;
+        let mut prev = 0u64;
+        for (i, record) in records.iter().enumerate() {
+            if i > 0 && record.start < prev {
+                sorted = false;
+            }
+            prev = record.start;
+            longest_span = longest_span.max(record.end.saturating_sub(record.start));
+        }
+        if !sorted {
+            records.sort_by_key(|r| r.start);
+        }
+        let keys = records.iter().map(|r| r.start).collect();
+        Self {
+            keys,
+            records,
+            longest_span,
+        }
+    }
 }
 
 /// Records are stored per chromosome in flat sorted arrays so that per-variant
@@ -357,6 +379,17 @@ impl BatchQueryResult {
             .into_iter()
             .filter(|(_, pairs)| !pairs.is_empty())
             .map(|(chr, pairs)| (chr, ChrRecords::from_pairs(pairs)))
+            .collect();
+        Self { chromosomes }
+    }
+
+    /// Build a batch result directly from per-chromosome record lists keyed by
+    /// `record.start`, avoiding intermediate `BTreeMap` allocations.
+    pub(crate) fn from_sorted_records(by_chr: HashMap<String, Vec<TabixRecord>>) -> Self {
+        let chromosomes = by_chr
+            .into_iter()
+            .filter(|(_, records)| !records.is_empty())
+            .map(|(chr, records)| (chr, ChrRecords::from_records_by_start(records)))
             .collect();
         Self { chromosomes }
     }

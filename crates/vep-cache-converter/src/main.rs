@@ -802,7 +802,7 @@ fn stream_table(
         source: ContentIdentity::with_sampled(
             sha256,
             length,
-            ContentIdentity::sampled_of_file(path).with_context(read_failed)?,
+            ContentIdentity::sampled_of_handle(&file, length).with_context(read_failed)?,
         ),
         rows,
     })
@@ -1053,7 +1053,7 @@ fn read_tabix_records(path: &Path, cfg: &TabixConfig) -> Result<GroupedRecords> 
     let sha256 = hashed.digest_to_end().with_context(read_failed)?;
     let length = file.stream_position().with_context(read_failed)?;
 
-    let sampled = ContentIdentity::sampled_of_file(path).with_context(read_failed)?;
+    let sampled = ContentIdentity::sampled_of_handle(&file, length).with_context(read_failed)?;
     Ok((
         header_names,
         grouped,
