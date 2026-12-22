@@ -1434,6 +1434,28 @@ impl TabixAnnotator {
         self.query_windows_in_slices_map(chr, windows, SLICE_BYTES, None, parse_row)
     }
 
+    /// Like [`Self::query_windows_map`], also returning the number of valid
+    /// chromosome rows falling in each window `i` alongside the mapped rows.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn query_windows_map_counted<T: Send>(
+        &self,
+        chr: &str,
+        windows: &[(u64, u64)],
+        parse_row: &(impl Fn(&[u8], u64, &bstr::BString) -> Option<T> + Sync),
+    ) -> Result<Option<(Vec<T>, Vec<u32>)>, PluginError> {
+        if !self.byte_columns.is_empty() || self.rows_as_tabix_indexes_them {
+            return Ok(None);
+        }
+        let counts: Vec<AtomicU32> = (0..windows.len()).map(|_| AtomicU32::new(0)).collect();
+        let Some(rows) =
+            self.query_windows_in_slices_map(chr, windows, SLICE_BYTES, Some(&counts), parse_row)?
+        else {
+            return Ok(None);
+        };
+        let counts = counts.into_iter().map(AtomicU32::into_inner).collect();
+        Ok(Some((rows, counts)))
+    }
+
     /// Batch query for SNV-oriented tables that filters raw BGZF line bytes by
     /// `chr`, `(pos, ref, alt)` (when `ref_col` is `Some`) or `(pos, alt)`
     /// (when `ref_col` is `None`) before allocating a [`TabixRecord`].
@@ -1598,6 +1620,124 @@ impl TabixAnnotator {
         Ok(BatchQueryResult::from_chr_vecs(all_records))
     }
 
+    /// Aggregate numeric columns `[first_col..first_col + col_count)` directly
+    /// over decompressed tabix line bytes for a batch of `(start, end, orig_idx)`
+    /// spans on `chr`, avoiding `TabixRecord` and per-column `String` allocations.
+    ///
+    /// Returns `Ok(None)` when the fast start-column path cannot handle the file
+    /// or encounters a span needing line-by-line fallback (caller falls back to
+    /// `query_batch`).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn aggregate_spans_f64<const N: usize>(
+        &self,
+        chr: &str,
+        spans: &mut [(u64, u64, usize)],
+        first_col: usize,
+        col_count: usize,
+        parse: impl Fn(&[u8]) -> f64 + Sync,
+    ) -> Result<Option<Vec<(usize, [f64; N], u64)>>, PluginError> {
+        debug_assert!(col_count <= N);
+        let start_is_span = self
+            .config
+            .end_col
+            .is_none_or(|end_col| end_col == self.config.start_col);
+        if !start_is_span || !self.byte_columns.is_empty() || spans.is_empty() {
+            return Ok(if spans.is_empty() {
+                Some(Vec::new())
+            } else {
+                None
+            });
+        }
+        spans.sort_unstable_by_key(|&(s, e, _)| (s, e));
+        let mut windows: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+        for &(s, e, _) in spans.iter() {
+            match windows.last_mut() {
+                Some(last) if s <= last.1.saturating_add(1) => last.1 = last.1.max(e),
+                _ => windows.push((s, e)),
+            }
+        }
+        let chr_col = self.config.chr_col;
+        let start_col = self.config.start_col;
+        let needed_cols = chr_col.max(start_col);
+        let parse_row = |line: &[u8], line_start: u64, file_chr: &bstr::BString| {
+            let trimmed = self.trim_raw_line(line);
+            let mut pos = 0usize;
+            let mut col = 0usize;
+            let mut chr_ok = false;
+            let mut vals = [0.0f64; N];
+            let end_col = first_col + col_count;
+            let stop_col = end_col.max(needed_cols + 1);
+            loop {
+                let end = trimmed[pos..]
+                    .find_byte(b'\t')
+                    .map_or(trimmed.len(), |i| pos + i);
+                let cell = without_carriage_returns(&trimmed[pos..end]);
+                if col == chr_col {
+                    if cell != file_chr.as_slice() {
+                        return None;
+                    }
+                    chr_ok = true;
+                }
+                if col >= first_col && col < end_col {
+                    vals[col - first_col] = parse(cell);
+                }
+                col += 1;
+                if end == trimmed.len() {
+                    break;
+                }
+                if col >= stop_col {
+                    break;
+                }
+                pos = end + 1;
+            }
+            if !chr_ok || col <= needed_cols {
+                return None;
+            }
+            Some((line_start, vals))
+        };
+        let Some(mut rows) =
+            self.query_windows_in_slices_map(chr, &windows, SLICE_BYTES, None, &parse_row)?
+        else {
+            return Ok(None);
+        };
+        // Rows within a chromosome are almost always sorted by start already;
+        // verify in one linear pass and sort only if out-of-order.
+        if rows.windows(2).any(|w| w[0].0 > w[1].0) {
+            rows.sort_by_key(|&(pos, _)| pos);
+        }
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+        let mut last_span: Option<(u64, u64, [f64; N], u64)> = None;
+        for &(start, end, orig_idx) in spans.iter() {
+            if let Some((ls, le, lsums, lcount)) = last_span {
+                if ls == start && le == end {
+                    if lcount > 0 {
+                        out.push((orig_idx, lsums, lcount));
+                    }
+                    continue;
+                }
+            }
+            while cursor < rows.len() && rows[cursor].0 < start {
+                cursor += 1;
+            }
+            let mut sums = [0.0f64; N];
+            let mut count = 0u64;
+            let mut i = cursor;
+            while i < rows.len() && rows[i].0 <= end {
+                for (dst, &val) in sums.iter_mut().zip(rows[i].1.iter()).take(col_count) {
+                    *dst += val;
+                }
+                count += 1;
+                i += 1;
+            }
+            last_span = Some((start, end, sums, count));
+            if count > 0 {
+                out.push((orig_idx, sums, count));
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// Lazily opened sequential-readahead file handle on Unix, falling back to
     /// `data_file` if reopening fails.
     #[cfg(unix)]
@@ -1747,6 +1887,192 @@ impl TabixAnnotator {
             return Ok(None);
         }
         Ok(Some(()))
+    }
+
+    /// Scan every record of chromosome `chr` in file order directly from raw
+    /// BGZF-inflated bytes (parallelized across blocks with `libdeflater`),
+    /// invoking `extract(start, end, trimmed_line_bytes)` without materializing
+    /// `TabixRecord` or unreferenced columns.
+    ///
+    /// Returns `Ok(None)` when the file needs the line-by-line fallback (byte
+    /// column decoders, VCF `ref_col`, damaged/unclosed blocks, or invalid offsets).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scan_chr_raw<T: Send>(
+        &self,
+        chr: &str,
+        extract: &(impl Fn(u64, u64, &[u8]) -> Option<T> + Sync),
+    ) -> Result<Option<(Vec<u64>, Vec<T>)>, PluginError> {
+        if !self.byte_columns.is_empty() || self.config.ref_col.is_some() {
+            return Ok(None);
+        }
+        let Some((ref_seq_id, file_chr)) = self.resolve(chr)? else {
+            return Ok(Some((Vec::new(), Vec::new())));
+        };
+        let Some(max_pos) = binning_max_position(self.index.min_shift(), self.index.depth()) else {
+            return Ok(None);
+        };
+        let end_bound = self.last_held().min(max_pos as u64).max(1);
+        let Ok(start_pos) = Position::try_from(1usize) else {
+            return Ok(None);
+        };
+        let Ok(end_pos) = Position::try_from(end_bound as usize) else {
+            return Ok(None);
+        };
+        let mut chunks = Vec::new();
+        if self
+            .index
+            .query_unoptimized_into(ref_seq_id, start_pos, end_pos, &mut chunks)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let spans = merge_chunks(&chunks);
+        let last_held = self.last_held();
+        let target_chr: &[u8] = file_chr.as_ref();
+        let start_col = self.config.start_col;
+        let end_col = self.config.end_col;
+        let parse_line_raw = |line: &[u8]| -> Option<(u64, T)> {
+            if line.is_empty() || line.starts_with(b"#") {
+                return None;
+            }
+            let trimmed = self.trim_raw_line(line);
+            if self.line_chr_bytes(trimmed) != Some(target_chr) {
+                return None;
+            }
+            let start = self.line_start_bytes(trimmed).filter(|&s| s <= last_held)?;
+            let end = match end_col {
+                Some(ec) if ec != start_col => {
+                    let mut rest = trimmed;
+                    let mut found_col = true;
+                    for _ in 0..ec {
+                        let Some(tab) = rest.find_byte(b'\t') else {
+                            found_col = false;
+                            break;
+                        };
+                        rest = &rest[tab + 1..];
+                    }
+                    if !found_col {
+                        start
+                    } else {
+                        let e_end = rest.find_byte(b'\t').unwrap_or(rest.len());
+                        let cell_bytes = without_carriage_returns(&rest[..e_end]);
+                        leading_integer_bytes(cell_bytes).or_else(|| {
+                            let cow = String::from_utf8_lossy(cell_bytes);
+                            self.unread_end(start, &cow)
+                        })?
+                    }
+                }
+                _ => start,
+            };
+            let filed_at = if self.rows_as_tabix_indexes_them {
+                start.max(1)
+            } else {
+                start
+            };
+            let value = extract(start, end, trimmed)?;
+            Some((filed_at, value))
+        };
+
+        let mut all_keys = Vec::new();
+        let mut all_vals = Vec::new();
+        for &(span_start, span_end) in &spans {
+            let res = self.for_each_span_slice(
+                SubSpan::unsplit(span_start, span_end),
+                SLICE_BYTES,
+                true,
+                |slice, last_is_tail, file_ended, is_final| {
+                    if slice.blocks.is_empty() {
+                        return Ok(true);
+                    }
+                    let count = slice.blocks.len();
+                    let indices: Vec<usize> = (0..count).collect();
+                    let mut slab = InflateSlab::acquire();
+                    let parallel = count >= 8 && rayon::current_num_threads() > 1;
+                    let Ok(block_texts) =
+                        self.inflate_batch_into_slab(slice, &indices, &mut slab, parallel)
+                    else {
+                        return Ok(false);
+                    };
+                    let inflated = InflatedBlocks {
+                        slab,
+                        blocks: block_texts,
+                    };
+                    let slices = inflated.as_slices();
+                    if !slice.open_line_before
+                        && slices
+                            .first()
+                            .is_some_and(|text| slice.first_offset > text.len())
+                    {
+                        return Ok(false);
+                    }
+                    let (runs, incomplete, open_line) = block_line_runs(
+                        &slices,
+                        slice.first_offset,
+                        slice.open_line_before,
+                        last_is_tail,
+                        file_ended,
+                    );
+                    if incomplete {
+                        return Ok(false);
+                    }
+                    let scan_run = |run: &LineRun<'_>| -> Vec<(u64, T)> {
+                        let mut out = Vec::new();
+                        let mut body = run.body;
+                        while !body.is_empty() {
+                            let line = take_line(&mut body);
+                            if let Some(pair) = parse_line_raw(line) {
+                                out.push(pair);
+                            }
+                        }
+                        if let Some(line) = run.straddle.as_deref() {
+                            if let Some(pair) = parse_line_raw(line) {
+                                out.push(pair);
+                            }
+                        }
+                        out
+                    };
+                    let per_run: Vec<Vec<(u64, T)>> =
+                        if runs.len() >= 8 && rayon::current_num_threads() > 1 {
+                            runs.par_iter().map(scan_run).collect()
+                        } else {
+                            runs.iter().map(scan_run).collect()
+                        };
+                    for group in per_run {
+                        for (k, v) in group {
+                            all_keys.push(k);
+                            all_vals.push(v);
+                        }
+                    }
+                    if last_is_tail && slice.blocks.len() > 1 && !is_final {
+                        slice.open_line_before = open_line;
+                        slice.first_offset = 0;
+                        slice.keep_tail_only();
+                    } else {
+                        slice.clear();
+                    }
+                    Ok(true)
+                },
+            );
+            match res {
+                Ok(Some(())) => {}
+                Ok(None) | Err(_) => return Ok(None),
+            }
+        }
+        // Sort by filed_at key (stable, preserving file order within each key)
+        // only when out-of-order.
+        if all_keys.windows(2).any(|w| w[0] > w[1]) {
+            let mut pairs: Vec<(u64, T)> = all_keys.into_iter().zip(all_vals).collect();
+            pairs.sort_by_key(|(k, _)| *k);
+            let mut sorted_keys = Vec::with_capacity(pairs.len());
+            let mut sorted_vals = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                sorted_keys.push(k);
+                sorted_vals.push(v);
+            }
+            Ok(Some((sorted_keys, sorted_vals)))
+        } else {
+            Ok(Some((all_keys, all_vals)))
+        }
     }
 
     fn query_windows_in_slices_map<T: Send>(
@@ -8312,6 +8638,73 @@ mod tests {
         assert!(!read_tail[all - 1], "tail block should stay skipped");
     }
 
+    #[test]
+    fn scan_chr_raw_and_aggregate_spans_f64_handle_straddles_and_edge_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        // Multi-block BGZF where rows straddle block boundaries, end in CRLF,
+        // omit `end_col`, or hold non-UTF-8 bytes after digits in `end_col`.
+        let data = dir.path().join("raw-straddle.tsv.gz");
+        let b0 = b"21\t100\t120\tG1\r\n21\t200\t220\tG2".to_vec();
+        let mut b1 = b"_tail\r\n21\t300\n21\t400\t450".to_vec();
+        b1.push(0xff);
+        b1.extend_from_slice(b"\tG4\n");
+        let offsets = write_blocks(&data, &[&b0, &b1]);
+        let position = |block: usize| bgzf::VirtualPosition::try_from((offsets[block], 0)).unwrap();
+        write_tbi(&data, vec![Chunk::new(position(0), position(2))]);
+        let config = TabixConfig {
+            file_path: data,
+            chr_col: 0,
+            start_col: 1,
+            end_col: Some(2),
+            ref_col: None,
+            alt_col: None,
+            zero_based: false,
+        };
+        let ann = TabixAnnotator::open(config)
+            .unwrap()
+            .keeping_trailing_whitespace();
+        let (keys, vals) = ann
+            .scan_chr_raw("21", &|start, end, line| {
+                assert!(!line.ends_with(b"\n") && !line.ends_with(b"\r"));
+                Some((start, end, line.to_vec()))
+            })
+            .unwrap()
+            .expect("scan_chr_raw should succeed");
+        assert_eq!(keys, [100, 200, 300, 400]);
+        assert_eq!(vals[0].0, 100);
+        assert_eq!(vals[0].1, 120);
+        assert_eq!(vals[1].2, b"21\t200\t220\tG2_tail");
+        assert_eq!((vals[2].0, vals[2].1), (300, 300));
+        assert_eq!((vals[3].0, vals[3].1), (400, 450));
+
+        // `aggregate_spans_f64` with `chr_col` in the last column across a
+        // straddling line and duplicate query spans.
+        let agg_path = dir.path().join("agg-last-chr.tsv.gz");
+        let a0 = b"10\t2.5\t21\n20\t3.5\t2".to_vec();
+        let a1 = b"1\n30\t4.0\t21  \n".to_vec();
+        let a_off = write_blocks(&agg_path, &[&a0, &a1]);
+        let a_pos = |block: usize| bgzf::VirtualPosition::try_from((a_off[block], 0)).unwrap();
+        write_tbi(&agg_path, vec![Chunk::new(a_pos(0), a_pos(2))]);
+        let agg_ann = TabixAnnotator::open(TabixConfig {
+            file_path: agg_path,
+            chr_col: 2,
+            start_col: 0,
+            end_col: None,
+            ref_col: None,
+            alt_col: None,
+            zero_based: false,
+        })
+        .unwrap();
+        let mut spans = vec![(10, 30, 0), (10, 30, 1), (20, 20, 2)];
+        let got = agg_ann
+            .aggregate_spans_f64::<1>("21", &mut spans, 1, 1, |b| {
+                std::str::from_utf8(b).unwrap().parse::<f64>().unwrap()
+            })
+            .unwrap()
+            .expect("aggregate_spans_f64 should succeed");
+        assert_eq!(got, vec![(0, [10.0], 3), (1, [10.0], 3), (2, [3.5], 1)]);
+    }
+
     /// A block whose deflate body is damaged is not read when it lies between
     /// the queried rows, so the read answers as it does on the intact file;
     /// with a queried row in it the read fails, as the line-by-line read does.
@@ -10744,6 +11137,117 @@ mod tests {
             inflated.as_slices(),
             vec![&b"21\t10\tA\n"[..], &b""[..], &b"21\t20\tB\n"[..]]
         );
+    }
+
+    #[test]
+    fn query_windows_map_counted_covers_sorted_fallback_wrong_chr_and_straddle() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Sorted fast-path (`body.len() > 1024`) with wrong-chr row outside
+        //    the block endpoints, a filtered `parse_row`, and a straddling record.
+        let sorted_path = dir.path().join("counted_sorted.tsv.gz");
+        let mut b0 = Vec::new();
+        for pos in 100u64..=300 {
+            b0.extend_from_slice(format!("21\t{pos}\tval_{pos}\n").as_bytes());
+        }
+        assert!(b0.len() > 1024);
+        // Straddling row at pos 301 on chr 21, plus wrong-chr straddling row at 302.
+        b0.extend_from_slice(b"21\t301\tstrad");
+        let mut b1 = b"dle_ok\n22\t302\twrong_chr_str".to_vec();
+        b1.extend_from_slice(b"");
+        let b2 = b"addle\n21\t302\tright_chr\n22\t302\twrong_chr\n".to_vec();
+        let offsets = write_blocks(&sorted_path, &[&b0, &b1, &b2]);
+        let vp = |b: usize| bgzf::VirtualPosition::try_from((offsets[b], 0)).unwrap();
+        write_tbi(&sorted_path, vec![Chunk::new(vp(0), vp(3))]);
+        let ann = open(sorted_path, None);
+        let windows = [(110, 115), (250, 255), (301, 303)];
+        // Only emit even positions from `parse_row`, while `counts` must count
+        // every valid chr-21 row in each window (including odd positions and
+        // straddling chr-21 rows, excluding chr-22 rows).
+        let (rows, counts) = ann
+            .query_windows_map_counted("21", &windows, &|line, start, file_chr| {
+                (start % 2 == 0)
+                    .then(|| ann.record_on_raw_with_start(line, start, file_chr))
+                    .flatten()
+                    .map(|r| r.start)
+            })
+            .unwrap()
+            .expect("sorted fast-path must succeed");
+        assert_eq!(counts, vec![6, 6, 2]);
+        assert_eq!(rows, vec![110, 112, 114, 250, 252, 254, 302]);
+
+        // 2. Out-of-order / wrong-chr mid-block probe after window 0 is already
+        //    counted: `run_records_sorted_with` must fall back to `run_records_with`
+        //    without double-counting window 0.
+        let fallback_path = dir.path().join("counted_fallback.tsv.gz");
+        let mut fb = Vec::new();
+        for pos in 10u64..=12 {
+            fb.extend_from_slice(format!("21\t{pos}\tkeep_{pos}\n").as_bytes());
+        }
+        fb.extend_from_slice(b"22\t11\twrong_chr_in_win0\n");
+        // Pad > 1024 bytes with out-of-order / wrong-chr rows so the gallop probe
+        // toward window 1 `(500, 505)` triggers fallback after window 0 is tallied.
+        for _ in 0..80 {
+            fb.extend_from_slice(b"22\t20\ttrigger_fallback_probe_padding\n");
+        }
+        for pos in 500u64..=502 {
+            fb.extend_from_slice(format!("21\t{pos}\ttail_{pos}\n").as_bytes());
+        }
+        assert!(fb.len() > 1024);
+        let fb_offsets = write_blocks(&fallback_path, &[&fb]);
+        let fb_vp = |b: usize| bgzf::VirtualPosition::try_from((fb_offsets[b], 0)).unwrap();
+        write_tbi(&fallback_path, vec![Chunk::new(fb_vp(0), fb_vp(1))]);
+        let fb_ann = open(fallback_path, None);
+        let fb_windows = [(10, 12), (500, 505)];
+        let (fb_rows, fb_counts) = fb_ann
+            .query_windows_map_counted("21", &fb_windows, &|line, start, file_chr| {
+                fb_ann
+                    .record_on_raw_with_start(line, start, file_chr)
+                    .map(|r| r.start)
+            })
+            .unwrap()
+            .expect("fallback inside block still succeeds without double-counting");
+        assert_eq!(fb_counts, vec![3, 3]);
+        assert_eq!(fb_rows, vec![10, 11, 12, 500, 501, 502]);
+
+        // 3. `query_windows_raw_lines` matches `query_windows_map` and handles
+        //    empty windows and missing chromosomes.
+        let (file_chr, chunks, entries) = fb_ann
+            .query_windows_raw_lines("21", &fb_windows)
+            .unwrap()
+            .expect("raw lines fast path must succeed");
+        assert_eq!(file_chr.as_ref(), b"21");
+        let raw_starts: Vec<u64> = entries.iter().map(|&(s, _, _, _)| s).collect();
+        assert_eq!(raw_starts, fb_rows);
+        for &(start, chunk, offset, len) in &entries {
+            let line = &chunks[chunk as usize][offset as usize..(offset + len) as usize];
+            assert!(
+                line.starts_with(format!("21\t{start}\t").as_bytes()),
+                "unexpected raw line {:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
+        let (_, empty_chunks, empty_entries) = fb_ann
+            .query_windows_raw_lines("21", &[])
+            .unwrap()
+            .expect("empty windows must return empty arena");
+        assert!(empty_chunks.is_empty() && empty_entries.is_empty());
+        let (_, miss_chunks, miss_entries) = fb_ann
+            .query_windows_raw_lines("99", &fb_windows)
+            .unwrap()
+            .expect("missing chromosome must return empty arena");
+        assert!(miss_chunks.is_empty() && miss_entries.is_empty());
+
+        // 4. `rows_as_tabix_indexes_them` returns `Ok(None)` cleanly on both.
+        let opt_out = fb_ann.reading_rows_as_tabix_indexes_them();
+        assert!(opt_out
+            .query_windows_map_counted("21", &fb_windows, &|_, start, _| Some(start))
+            .unwrap()
+            .is_none());
+        assert!(opt_out
+            .query_windows_raw_lines("21", &fb_windows)
+            .unwrap()
+            .is_none());
     }
 }
 

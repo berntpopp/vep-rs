@@ -51,22 +51,24 @@
 //! Ensembl/VEP_plugins release/116.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::BufReader;
 use std::path::Path;
 
+use bstr::ByteSlice;
 use indexmap::IndexMap;
 use noodles::bgzf;
-use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use vep_core::assembly::Assembly;
 use vep_core::consequence::TranscriptConsequence;
 use vep_core::variant::InputVariant;
 
-use crate::annotation_store::{open_best_store_with, AnnotationStore};
+use crate::annotation_store::{open_backend, AnnotationStore, Backend};
 use crate::params::{perl_numeric, Grammar, PluginParams};
 use crate::pool_pass::map_in_order;
 use crate::tabix::{
-    allele_match, lossy_text, table_contig, BatchQueryResult, BoundedLines, TabixAnnotator,
-    TabixConfig, TabixRecord,
+    allele_match, lossy_text, merge_intervals, table_contig, without_carriage_returns,
+    BatchQueryResult, BoundedLines, TabixAnnotator, TabixConfig, TabixRecord,
 };
 use crate::traits::{BuiltinPlugin, OutputFormat, PluginError, PrefetchData};
 
@@ -122,10 +124,152 @@ struct Hit<'a> {
     flag: Option<&'static str>,
 }
 
+enum SpliceHitRow {
+    Snv {
+        pos: u64,
+        ref_alt: u8,
+        info: Box<str>,
+    },
+    Full(TabixRecord),
+}
+
+impl SpliceHitRow {
+    #[inline]
+    fn pos(&self) -> u64 {
+        match self {
+            Self::Snv { pos, .. } => *pos,
+            Self::Full(r) => r.start,
+        }
+    }
+}
+
+enum SpliceChrData {
+    Compact {
+        keys: Vec<u64>,
+        rows: Vec<SpliceHitRow>,
+    },
+    Full(BatchQueryResult),
+}
+
+enum SpliceStoreData {
+    Fast(FxHashMap<String, SpliceChrData>),
+    Batch(BatchQueryResult),
+}
+
+struct SplicePrefetch {
+    stores: Vec<SpliceStoreData>,
+}
+
+fn parse_spliceai_row(
+    table: &TabixAnnotator,
+    info_col: usize,
+    snv_mask_by_pos: &FxHashMap<u64, u16>,
+    line: &[u8],
+    line_start: u64,
+    file_chr: &bstr::BString,
+) -> Option<SpliceHitRow> {
+    let trimmed = table.trim_raw_line(line);
+    let mut pos_cell: Option<&[u8]> = None;
+    let mut ref_cell: Option<&[u8]> = None;
+    let mut alt_cell: Option<&[u8]> = None;
+    let mut info_cell: Option<&[u8]> = None;
+    let mut fallback_info_cell: Option<&[u8]> = None;
+
+    let mut idx = 0usize;
+    let mut col = 0usize;
+    let mut reached_end = false;
+    loop {
+        let end = trimmed[idx..]
+            .find_byte(b'\t')
+            .map_or(trimmed.len(), |i| idx + i);
+        let cell = without_carriage_returns(&trimmed[idx..end]);
+        match col {
+            0 if cell != file_chr.as_slice() => return None,
+            VCF_POS_COL => pos_cell = Some(cell),
+            VCF_REF_COL => ref_cell = Some(cell),
+            VCF_ALT_COL => alt_cell = Some(cell),
+            _ => {}
+        }
+        if col == info_col {
+            info_cell = Some(cell);
+        }
+        if col == VCF_INFO_COL {
+            fallback_info_cell = Some(cell);
+        }
+        if end == trimmed.len() {
+            reached_end = true;
+            break;
+        }
+        idx = end + 1;
+        col += 1;
+        if col > VCF_ALT_COL {
+            break;
+        }
+    }
+
+    let canonical_snv = match (pos_cell, ref_cell, alt_cell) {
+        (Some(p), Some(r), Some(a))
+            if !p.is_empty()
+                && p[0] != b'0'
+                && p.iter().all(u8::is_ascii_digit)
+                && r.len() == 1
+                && a.len() == 1 =>
+        {
+            allele_match::snv_code(r[0], a[0])
+        }
+        _ => None,
+    };
+
+    if let Some(code) = canonical_snv {
+        let mask = snv_mask_by_pos.get(&line_start).copied().unwrap_or(0);
+        if (mask & (1u16 << code)) == 0 {
+            return None;
+        }
+        let target_max = info_col.max(VCF_INFO_COL);
+        if !reached_end && col <= target_max {
+            loop {
+                let end = trimmed[idx..]
+                    .find_byte(b'\t')
+                    .map_or(trimmed.len(), |i| idx + i);
+                let cell = without_carriage_returns(&trimmed[idx..end]);
+                if col == info_col {
+                    info_cell = Some(cell);
+                }
+                if col == VCF_INFO_COL {
+                    fallback_info_cell = Some(cell);
+                }
+                if end == trimmed.len() || col >= target_max {
+                    break;
+                }
+                idx = end + 1;
+                col += 1;
+            }
+        }
+        let info_bytes = info_cell.or(fallback_info_cell).unwrap_or(b"");
+        let info: Box<str> = match std::str::from_utf8(info_bytes) {
+            Ok(s) => s.into(),
+            Err(_) => String::from_utf8_lossy(info_bytes)
+                .into_owned()
+                .into_boxed_str(),
+        };
+        return Some(SpliceHitRow::Snv {
+            pos: line_start,
+            ref_alt: code,
+            info,
+        });
+    }
+
+    table
+        .record_on_raw_with_start(line, line_start, file_chr)
+        .map(SpliceHitRow::Full)
+}
+
 /// SpliceAI splice prediction plugin.
 pub struct SpliceAiPlugin {
     /// The score files, the SNV file first, as Ensembl VEP's plugin adds them.
-    stores: Vec<Box<dyn AnnotationStore>>,
+    stores: Vec<Backend>,
+    /// Resolved 0-based `INFO` column index for each store (`VCF_INFO_COL` fallback).
+    info_cols: Vec<usize>,
     /// The cutoff the flag compares the largest delta score with: the Perl
     /// number of the `cutoff=` text (`$cutoff < 0`, `SpliceAI.pm:167`); `None`
     /// without the parameter or with the empty value, which fails
@@ -154,6 +298,7 @@ impl SpliceAiPlugin {
     pub fn new() -> Self {
         Self {
             stores: Vec::new(),
+            info_cols: Vec::new(),
             cutoff: None,
             split_output: false,
             output_format: OutputFormat::default(),
@@ -216,21 +361,7 @@ impl SpliceAiPlugin {
             .get("INFO")
             .or_else(|| record.columns.get(VCF_INFO_COL).map(String::as_str))
             .unwrap_or("");
-        info.split(';')
-            .filter_map(|field| field.strip_prefix("SpliceAI="))
-            .flat_map(|value| value.split(','))
-            .filter_map(|entry| {
-                let (_allele, rest) = entry.split_once('|')?;
-                let (symbol, scores) = match rest.split_once('|') {
-                    Some((symbol, _)) => (symbol, Cow::Borrowed(rest)),
-                    None => (rest, Cow::Owned(format!("{rest}|"))),
-                };
-                Some(ScoreEntry {
-                    spelled: entry,
-                    symbol,
-                    scores,
-                })
-            })
+        Self::score_values_from_info(info)
     }
 
     /// The largest delta score of a value (`SpliceAI.pm:336-338`); a part that
@@ -252,6 +383,33 @@ impl SpliceAiPlugin {
     /// insertion or deletion allele of a multi-allelic record whose alleles
     /// share no first base (`C/G/CA`, kept unchopped) takes its record.
     fn is_variant_record(record: &TabixRecord, variant: &InputVariant) -> bool {
+        // Fast reject for SNVs: a 1-base SNV at `variant.start` with 1-base
+        // REF/ALT can only match a plain-integer-POS 1-base REF!=ALT record at
+        // `variant.start` (scientific POS like `1e2` or REF==ALT shifting are
+        // left to `matches_allele_with_position`).
+        if variant.start == variant.end
+            && variant.ref_allele.len() == 1
+            && variant
+                .alt_alleles
+                .get(variant.allele_index)
+                .is_some_and(|a| a.len() == 1)
+            && record.start != variant.start
+            && record
+                .columns
+                .get(VCF_POS_COL)
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let single_base_snv_row = match (
+                record.columns.get(VCF_REF_COL),
+                record.columns.get(VCF_ALT_COL),
+            ) {
+                (Some(r), Some(a)) => r.len() == 1 && a.len() == 1 && !r.eq_ignore_ascii_case(a),
+                _ => false,
+            };
+            if single_base_snv_row {
+                return false;
+            }
+        }
         allele_match::matches_allele_with_position(
             record,
             variant,
@@ -290,34 +448,8 @@ impl SpliceAiPlugin {
     fn hits<'a>(&self, variant: &InputVariant, records: &[&'a TabixRecord]) -> Vec<Hit<'a>> {
         let mut hits: Vec<Hit> = Vec::new();
         for record in records {
-            if !Self::is_variant_record(record, variant) {
-                continue;
-            }
-            let mut of_record: Vec<Hit> = Vec::new();
-            for entry in Self::score_values(record) {
-                match of_record.iter_mut().find(|hit| hit.symbol == entry.symbol) {
-                    Some(hit) => hit.entries.push(entry),
-                    None => of_record.push(Hit {
-                        symbol: entry.symbol,
-                        entries: vec![entry],
-                        flag: None,
-                    }),
-                }
-            }
-            for mut hit in of_record {
-                hit.flag = self.cutoff.map(|cutoff| {
-                    let reaches =
-                        |entry: &ScoreEntry| Self::max_delta_score(&entry.scores) >= cutoff;
-                    if hit.entries.iter().any(reaches) {
-                        "PASS"
-                    } else {
-                        "FAIL"
-                    }
-                });
-                match hits.iter_mut().find(|earlier| earlier.symbol == hit.symbol) {
-                    Some(earlier) => *earlier = hit,
-                    None => hits.push(hit),
-                }
+            if Self::is_variant_record(record, variant) {
+                self.record_entries_into_hits(Self::score_values(record), &mut hits);
             }
         }
         hits
@@ -334,32 +466,45 @@ impl SpliceAiPlugin {
     /// entries the first without its allele part and each later one as the
     /// record spells it, joined by a comma, the text `:328-332` keep of a
     /// record that names the gene alone.
-    fn fields_of(&self, hit: &Hit<'_>) -> (IndexMap<String, String>, Vec<String>) {
-        let mut fields = IndexMap::new();
-        let mut empty_strings = Vec::new();
+    /// Builds the `(field_name, value, empty_string)` tuples for `hit` into
+    /// `out`, avoiding temporary maps and joining allocations on the common
+    /// single-entry hit.
+    fn push_hit_fields(&self, hit: &Hit<'_>, out: &mut Vec<(&'static str, String, bool)>) {
+        out.clear();
         if self.splits() {
-            fields.reserve(SPLIT_FIELDS.len() + usize::from(hit.flag.is_some()));
-            let parts_of: Vec<Vec<&str>> = hit
-                .entries
-                .iter()
-                .map(|entry| {
-                    let mut parts: Vec<&str> = entry.scores.split('|').collect();
-                    while parts.last() == Some(&"") {
-                        parts.pop();
-                    }
-                    parts
-                })
-                .collect();
-            for (index, name) in SPLIT_FIELDS.iter().enumerate() {
-                let values: Vec<&str> = parts_of
+            out.reserve(SPLIT_FIELDS.len() + usize::from(hit.flag.is_some()));
+            if let [entry] = hit.entries.as_slice() {
+                let mut parts: Vec<&str> = entry.scores.split('|').collect();
+                while parts.last() == Some(&"") {
+                    parts.pop();
+                }
+                for (index, &name) in SPLIT_FIELDS.iter().enumerate() {
+                    let cell = parts.get(index).copied();
+                    out.push((name, cell.unwrap_or("").to_string(), cell == Some("")));
+                }
+            } else {
+                let parts_of: Vec<Vec<&str>> = hit
+                    .entries
                     .iter()
-                    .map(|parts| parts.get(index).copied().unwrap_or(""))
+                    .map(|entry| {
+                        let mut parts: Vec<&str> = entry.scores.split('|').collect();
+                        while parts.last() == Some(&"") {
+                            parts.pop();
+                        }
+                        parts
+                    })
                     .collect();
-                fields.insert((*name).to_string(), values.join(","));
-                if let [parts] = parts_of.as_slice() {
-                    if parts.get(index) == Some(&"") {
-                        empty_strings.push((*name).to_string());
+                for (index, &name) in SPLIT_FIELDS.iter().enumerate() {
+                    let mut joined = String::new();
+                    for (pos, parts) in parts_of.iter().enumerate() {
+                        if pos > 0 {
+                            joined.push(',');
+                        }
+                        if let Some(part) = parts.get(index) {
+                            joined.push_str(part);
+                        }
                     }
+                    out.push((name, joined, false));
                 }
             }
         } else {
@@ -375,21 +520,83 @@ impl SpliceAiPlugin {
                     .collect::<Vec<_>>()
                     .join(","),
             };
-            fields.insert(JOINED_FIELD.to_string(), value);
+            out.push((JOINED_FIELD, value, false));
         }
         if let Some(flag) = hit.flag {
-            fields.insert(CUTOFF_FIELD.to_string(), flag.to_string());
+            out.push((CUTOFF_FIELD, flag.to_string(), false));
+        }
+    }
+
+    fn fields_of(&self, hit: &Hit<'_>) -> (IndexMap<String, String>, Vec<String>) {
+        let mut pairs = Vec::new();
+        self.push_hit_fields(hit, &mut pairs);
+        let mut fields = IndexMap::with_capacity(pairs.len());
+        let mut empty_strings = Vec::new();
+        for (name, value, is_empty_string) in pairs {
+            if is_empty_string {
+                empty_strings.push(name.to_string());
+            }
+            fields.insert(name.to_string(), value);
         }
         (fields, empty_strings)
     }
 
-    /// Writes the hit of each transcript row's gene symbol, every entry of the
-    /// row's record that names it, on that row (`SpliceAI.pm:313-317`).
-    fn annotate_variant(&self, variant: &mut InputVariant, records: &[&TabixRecord]) {
-        let hits = self.hits(variant, records);
+    fn score_values_from_info(info: &str) -> impl Iterator<Item = ScoreEntry<'_>> {
+        info.split(';')
+            .filter_map(|field| field.strip_prefix("SpliceAI="))
+            .flat_map(|value| value.split(','))
+            .filter_map(|entry| {
+                let (_allele, rest) = entry.split_once('|')?;
+                let (symbol, scores) = match rest.split_once('|') {
+                    Some((symbol, _)) => (symbol, Cow::Borrowed(rest)),
+                    None => (rest, Cow::Owned(format!("{rest}|"))),
+                };
+                Some(ScoreEntry {
+                    spelled: entry,
+                    symbol,
+                    scores,
+                })
+            })
+    }
+
+    fn record_entries_into_hits<'a>(
+        &self,
+        entries: impl Iterator<Item = ScoreEntry<'a>>,
+        hits: &mut Vec<Hit<'a>>,
+    ) {
+        let mut of_record: Vec<Hit<'a>> = Vec::new();
+        for entry in entries {
+            match of_record.iter_mut().find(|hit| hit.symbol == entry.symbol) {
+                Some(hit) => hit.entries.push(entry),
+                None => of_record.push(Hit {
+                    symbol: entry.symbol,
+                    entries: vec![entry],
+                    flag: None,
+                }),
+            }
+        }
+        for mut hit in of_record {
+            hit.flag = self.cutoff.map(|cutoff| {
+                let reaches = |entry: &ScoreEntry| Self::max_delta_score(&entry.scores) >= cutoff;
+                if hit.entries.iter().any(reaches) {
+                    "PASS"
+                } else {
+                    "FAIL"
+                }
+            });
+            match hits.iter_mut().find(|earlier| earlier.symbol == hit.symbol) {
+                Some(earlier) => *earlier = hit,
+                None => hits.push(hit),
+            }
+        }
+    }
+
+    fn write_hits(&self, variant: &mut InputVariant, hits: &[Hit<'_>]) {
+        type HitFields = Vec<(&'static str, String, bool)>;
         if hits.is_empty() {
             return;
         }
+        let mut formatted: Vec<Option<HitFields>> = vec![None; hits.len()];
         for consequence in &mut variant.transcript_consequences {
             if !self.annotates_row(consequence) {
                 continue;
@@ -397,23 +604,47 @@ impl SpliceAiPlugin {
             let Some(symbol) = consequence.gene_symbol() else {
                 continue;
             };
-            if let Some(hit) = hits.iter().find(|hit| hit.symbol == symbol) {
-                let (fields, empty_strings) = self.fields_of(hit);
+            let Some(hit_idx) = hits.iter().position(|hit| hit.symbol == symbol) else {
+                continue;
+            };
+            let pairs = formatted[hit_idx].get_or_insert_with(|| {
+                let mut buf = Vec::new();
+                self.push_hit_fields(&hits[hit_idx], &mut buf);
+                buf
+            });
+            consequence
+                .plugin_empty_strings
+                .retain(|key| !SPLIT_FIELDS.contains(&key.as_str()));
+            consequence.plugin_data.reserve(pairs.len());
+            for &(name, ref value, is_empty_string) in pairs.iter() {
+                if is_empty_string {
+                    consequence.plugin_empty_strings.push(name.to_string());
+                }
                 consequence
-                    .plugin_empty_strings
-                    .retain(|key| !SPLIT_FIELDS.contains(&key.as_str()));
-                consequence.plugin_empty_strings.extend(empty_strings);
-                consequence.plugin_data.extend(fields);
+                    .plugin_data
+                    .insert(name.to_string(), value.clone());
             }
         }
+    }
+
+    /// Writes the hit of each transcript row's gene symbol, every entry of the
+    /// row's record that names it, on that row (`SpliceAI.pm:313-317`).
+    fn annotate_variant(&self, variant: &mut InputVariant, records: &[&TabixRecord]) {
+        let hits = self.hits(variant, records);
+        self.write_hits(variant, &hits);
     }
 
     /// The records of every store in the variant's region, the SNV file's first.
     fn query_stores(&self, variant: &InputVariant) -> Result<Vec<TabixRecord>, PluginError> {
         let (start, end) = Self::query_bounds(variant);
+        let contig = table_contig(variant, self.assembly);
         let mut records = Vec::new();
         for store in &self.stores {
-            records.extend(store.query(table_contig(variant, self.assembly), start, end)?);
+            let found = match store {
+                Backend::Table(t) => t.query(contig, start, end)?,
+                Backend::Store(s) => s.query(contig, start, end)?,
+            };
+            records.extend(found);
         }
         Ok(records)
     }
@@ -507,7 +738,10 @@ impl BuiltinPlugin for SpliceAiPlugin {
 
     fn set_reference_fasta(&mut self, fasta: Option<std::sync::Arc<vep_fasta::IndexedFasta>>) {
         for store in &mut self.stores {
-            store.set_reference_fasta(fasta.clone());
+            match store {
+                Backend::Table(table) => table.set_reference_fasta(fasta.clone()),
+                Backend::Store(store) => store.set_reference_fasta(fasta.clone()),
+            }
         }
     }
 
@@ -554,12 +788,21 @@ impl BuiltinPlugin for SpliceAiPlugin {
             }
             // The INFO cell keeps its trailing whitespace, which Ensembl VEP's
             // `split /\t/` leaves in the value it prints (`SpliceAI.pm:326, 331`).
-            self.stores.push(open_best_store_with(
+            let backend = open_backend(
                 path,
                 Self::vcf_config(path),
                 self.assembly,
                 TabixAnnotator::keeping_trailing_whitespace,
-            )?);
+            )?;
+            let header = match &backend {
+                Backend::Table(table) => table.header(),
+                Backend::Store(store) => store.header(),
+            };
+            let info_col = header
+                .and_then(|h| h.iter().position(|n| n == "INFO"))
+                .unwrap_or(VCF_INFO_COL);
+            self.info_cols.push(info_col);
+            self.stores.push(backend);
         }
         self.version = Self::read_version(Path::new(paths[0]))?;
         Ok(())
@@ -569,20 +812,207 @@ impl BuiltinPlugin for SpliceAiPlugin {
         if variants.is_empty() || self.stores.is_empty() {
             return Ok(None);
         }
-        let regions: Vec<(&str, u64, u64)> = variants
+        let any_table = self
+            .stores
             .iter()
-            .filter(|variant| self.annotates_variant(variant))
-            .map(|variant| {
-                let (start, end) = Self::query_bounds(variant);
-                (table_contig(variant, self.assembly), start, end)
+            .any(|store| matches!(store, Backend::Table(_)));
+        if !any_table {
+            let regions: Vec<(&str, u64, u64)> = variants
+                .iter()
+                .filter(|variant| self.annotates_variant(variant))
+                .map(|variant| {
+                    let (start, end) = Self::query_bounds(variant);
+                    (table_contig(variant, self.assembly), start, end)
+                })
+                .collect();
+            let batches = map_in_order(&self.stores, |store| match store {
+                Backend::Table(t) => t.query_batch(&regions),
+                Backend::Store(s) => s.query_batch(&regions),
             })
-            .collect();
-        // The files are read side by side; the first failure in file order is
-        // the batch's.
-        let batches = map_in_order(&self.stores, |store| store.query_batch(&regions))
             .into_iter()
             .collect::<Result<Vec<BatchQueryResult>, PluginError>>()?;
-        Ok(Some(PrefetchData::new(batches)))
+            return Ok(Some(PrefetchData::new(batches)));
+        }
+
+        type ChrQuery = (Vec<(u64, u64)>, FxHashMap<u64, u16>);
+        let mut all_regions: Vec<(&str, u64, u64)> = Vec::new();
+        let mut by_chr: HashMap<&str, ChrQuery> = HashMap::new();
+        for variant in variants {
+            if !self.annotates_variant(variant) {
+                continue;
+            }
+            let (start, end) = Self::query_bounds(variant);
+            let contig = table_contig(variant, self.assembly);
+            all_regions.push((contig, start, end));
+            let entry = by_chr.entry(contig).or_default();
+            entry.0.push((start, end));
+            let (var_ref, var_alt) = variant.forward_strand_alleles();
+            // Written 1-base forward-strand form.
+            if var_ref.len() == 1 && var_alt.len() == 1 {
+                if let Some(code) = allele_match::snv_code(var_ref[0], var_alt[0]) {
+                    *entry.1.entry(variant.start).or_insert(0) |= 1u16 << code;
+                }
+            }
+        }
+        if all_regions.is_empty() {
+            return Ok(Some(PrefetchData::new(SplicePrefetch {
+                stores: Vec::new(),
+            })));
+        }
+        type ChrPlan<'a> = (&'a str, Vec<(u64, u64)>, FxHashMap<u64, u16>);
+        let chr_plans: Vec<ChrPlan<'_>> = by_chr
+            .into_iter()
+            .map(|(chr, (mut intervals, mask))| {
+                intervals.sort_unstable_by_key(|&(s, _)| s);
+                let windows = merge_intervals(&intervals, 1);
+                (chr, windows, mask)
+            })
+            .collect();
+
+        let store_indices: Vec<usize> = (0..self.stores.len()).collect();
+        let stores = map_in_order(
+            &store_indices,
+            |&idx| -> Result<SpliceStoreData, PluginError> {
+                match &self.stores[idx] {
+                    Backend::Store(store) => {
+                        Ok(SpliceStoreData::Batch(store.query_batch(&all_regions)?))
+                    }
+                    Backend::Table(table) => {
+                        let info_col = self.info_cols[idx];
+                        let mut chr_map: FxHashMap<String, SpliceChrData> = FxHashMap::default();
+                        for (chr, windows, mask) in &chr_plans {
+                            let mapped = table.query_windows_map(
+                                chr,
+                                windows,
+                                &|line, line_start, file_chr| {
+                                    parse_spliceai_row(
+                                        table, info_col, mask, line, line_start, file_chr,
+                                    )
+                                },
+                            )?;
+                            match mapped {
+                                Some(mut rows) => {
+                                    if rows.windows(2).any(|w| w[0].pos() > w[1].pos()) {
+                                        rows.sort_by_key(SpliceHitRow::pos);
+                                    }
+                                    let keys: Vec<u64> =
+                                        rows.iter().map(SpliceHitRow::pos).collect();
+                                    chr_map.insert(
+                                        (*chr).to_string(),
+                                        SpliceChrData::Compact { keys, rows },
+                                    );
+                                }
+                                None => {
+                                    let chr_regions: Vec<(&str, u64, u64)> =
+                                        windows.iter().map(|&(s, e)| (*chr, s, e)).collect();
+                                    let batch = table.query_batch(&chr_regions)?;
+                                    chr_map.insert((*chr).to_string(), SpliceChrData::Full(batch));
+                                }
+                            }
+                        }
+                        Ok(SpliceStoreData::Fast(chr_map))
+                    }
+                }
+            },
+        )
+        .into_iter()
+        .collect::<Result<Vec<_>, PluginError>>()?;
+
+        Ok(Some(PrefetchData::new(SplicePrefetch { stores })))
+    }
+
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
+        &self,
+        variants: &mut [InputVariant],
+        _offset: usize,
+        data: &PrefetchData,
+    ) -> Result<(), PluginError> {
+        if let Ok(batches) = data.downcast_ref::<Vec<BatchQueryResult>>() {
+            if batches.iter().all(BatchQueryResult::is_empty) {
+                return Ok(());
+            }
+            let mut records: Vec<&TabixRecord> = Vec::new();
+            for variant in variants.iter_mut() {
+                if !self.annotates_variant(variant) {
+                    continue;
+                }
+                let (start, end) = Self::query_bounds(variant);
+                let contig = table_contig(variant, self.assembly);
+                records.clear();
+                for batch in batches {
+                    records.extend(batch.lookup_iter(contig, start, end));
+                }
+                if !records.is_empty() {
+                    self.annotate_variant(variant, &records);
+                }
+            }
+            return Ok(());
+        }
+
+        let prefetch: &SplicePrefetch = data.downcast_ref()?;
+        if prefetch.stores.is_empty() {
+            return Ok(());
+        }
+        for variant in variants.iter_mut() {
+            if !self.annotates_variant(variant) {
+                continue;
+            }
+            let (start, end) = Self::query_bounds(variant);
+            let contig = table_contig(variant, self.assembly);
+            let (var_ref, var_alt) = variant.forward_strand_alleles();
+            let variant_snv = (var_ref.len() == 1 && var_alt.len() == 1)
+                .then(|| allele_match::snv_code(var_ref[0], var_alt[0]))
+                .flatten();
+            let mut hits: Vec<Hit<'_>> = Vec::new();
+            for store_data in &prefetch.stores {
+                let batch = match store_data {
+                    SpliceStoreData::Fast(m) => match m.get(contig) {
+                        Some(SpliceChrData::Compact { keys, rows }) => {
+                            let lo = keys.partition_point(|&k| k < start);
+                            let hi = lo
+                                + crate::binary_store::gallop_partition_point(&keys[lo..], |&k| {
+                                    k <= end
+                                });
+                            for row in &rows[lo..hi] {
+                                match row {
+                                    SpliceHitRow::Snv { pos, ref_alt, info } => {
+                                        if *pos == variant.start && variant_snv == Some(*ref_alt) {
+                                            self.record_entries_into_hits(
+                                                Self::score_values_from_info(info),
+                                                &mut hits,
+                                            );
+                                        }
+                                    }
+                                    SpliceHitRow::Full(record) => {
+                                        if Self::is_variant_record(record, variant) {
+                                            self.record_entries_into_hits(
+                                                Self::score_values(record),
+                                                &mut hits,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Some(SpliceChrData::Full(batch)) => batch,
+                        None => continue,
+                    },
+                    SpliceStoreData::Batch(batch) => batch,
+                };
+                for record in batch.lookup_iter(contig, start, end) {
+                    if Self::is_variant_record(record, variant) {
+                        self.record_entries_into_hits(Self::score_values(record), &mut hits);
+                    }
+                }
+            }
+            self.write_hits(variant, &hits);
+        }
+        Ok(())
     }
 
     fn annotate(
@@ -590,25 +1020,7 @@ impl BuiltinPlugin for SpliceAiPlugin {
         variants: &mut [InputVariant],
         data: PrefetchData,
     ) -> Result<(), PluginError> {
-        let batches: Vec<BatchQueryResult> = data.downcast()?;
-        // A variant reads the batch's records alone, so the variants run side
-        // by side on the run's pool.
-        variants
-            .par_iter_mut()
-            .filter(|variant| self.annotates_variant(variant))
-            .for_each(|variant| {
-                let (start, end) = Self::query_bounds(variant);
-                let records: Vec<&TabixRecord> = batches
-                    .iter()
-                    .flat_map(|batch| {
-                        batch.lookup(table_contig(variant, self.assembly), start, end)
-                    })
-                    .collect();
-                if !records.is_empty() {
-                    self.annotate_variant(variant, &records);
-                }
-            });
-        Ok(())
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
@@ -1781,9 +2193,134 @@ mod tests {
             SpliceAiPlugin::is_variant_record(&record(pos), &snv(100, b"A", b"G", symbol))
         };
         assert!(is_variant_record("1e2"));
+        // Tabix `leading_integer` stores `start = 1` for `POS = "1e2"`.
+        let mut sci = record("1e2");
+        sci.start = 1;
+        sci.end = 1;
+        assert!(SpliceAiPlugin::is_variant_record(
+            &sci,
+            &snv(100, b"A", b"G", symbol)
+        ));
         assert!(is_variant_record(" 100"));
         assert!(!is_variant_record("abc"));
         assert!(!is_variant_record("0"));
         assert!(!is_variant_record("100.5"));
+    }
+
+    #[test]
+    fn fast_path_matches_query_batch_on_snvs_indels_and_scientific_pos() {
+        let dir = tempfile::tempdir().unwrap();
+        let snv_path = score_file(
+            dir.path(),
+            "spliceai_fast_snv.vcf.gz",
+            &["##fileformat=VCFv4.2", INFO_HEADER, COLUMNS],
+            &[
+                // Scientific notation POS `1e2` (indexed at 1 by tabix leading_integer, numified to 100).
+                "21\t1e2\t.\tC\tT\t.\t.\tSpliceAI=T|SCI|0.55|0.00|0.00|0.00|1|0|0|0",
+                // Plain SNVs at 100 (multiple entries & overwrite order).
+                "21\t100\t.\tA\tG\t.\t.\tSpliceAI=G|SOD1|0.10|0.20|0.30|0.42|1|2|-3|4,G|OTHER|0.01|0.00|0.00|0.00|0|0|0|0",
+                "21\t100\t.\tA\tT\t.\t.\tSpliceAI=T|SOD1|0.90|0.00|0.00|0.00|5|6|7|8",
+                // Indel anchored at 200.
+                "21\t200\t.\tAT\tA\t.\t.\tSpliceAI=A|SOD1|0.80|0.00|0.00|0.00|2|0|0|0",
+                // REF == ALT row (non-canonical).
+                "21\t300\t.\tG\tG\t.\t.\tSpliceAI=G|SOD1|0.12|0.00|0.00|0.00|0|0|0|0",
+            ],
+        );
+        let plugin = loaded(
+            OutputFormat::default(),
+            &[format!("snv={}", snv_path.display()), "cutoff=0.5".into()],
+        );
+
+        let make_variants = || {
+            let mut del = InputVariant::new("21".into(), 201, 201, b"T".to_vec(), b"-".to_vec());
+            del.transcript_consequences.push(gene_row(Some("SOD1")));
+            // Variant spanning 1..=100 so tabix window overlaps the `1e2` row indexed at 1!
+            let mut sci_var =
+                InputVariant::new("21".into(), 100, 100, b"C".to_vec(), b"T".to_vec());
+            sci_var.transcript_consequences.push(gene_row(Some("SCI")));
+            // Also query pos 1 so window 1..=1 picks up `1e2` if needed, plus direct `1e2` parity check.
+            let mut pos1_snv = snv(1, b"A", b"G", &[Some("SOD1")]);
+            pos1_snv.transcript_consequences.push(gene_row(Some("SCI")));
+            vec![
+                snv(100, b"A", b"G", &[Some("SOD1"), Some("OTHER")]),
+                snv(100, b"A", b"C", &[Some("SOD1")]),
+                del,
+                sci_var,
+                pos1_snv,
+                snv(300, b"G", b"G", &[Some("SOD1")]),
+            ]
+        };
+
+        let mut fast = make_variants();
+        plugin.run_batch(&mut fast).unwrap();
+
+        let mut slow = make_variants();
+        let regions: Vec<(&str, u64, u64)> = slow
+            .iter()
+            .map(|v| {
+                let (s, e) = SpliceAiPlugin::query_bounds(v);
+                (table_contig(v, plugin.assembly), s, e)
+            })
+            .collect();
+        let batches: Vec<BatchQueryResult> = plugin
+            .stores
+            .iter()
+            .map(|s| match s {
+                Backend::Table(t) => t.query_batch(&regions).unwrap(),
+                Backend::Store(b) => b.query_batch(&regions).unwrap(),
+            })
+            .collect();
+        plugin
+            .annotate(&mut slow, PrefetchData::new(batches))
+            .unwrap();
+
+        for (i, (f, s)) in fast.iter().zip(&slow).enumerate() {
+            for (j, (ftc, stc)) in f
+                .transcript_consequences
+                .iter()
+                .zip(&s.transcript_consequences)
+                .enumerate()
+            {
+                assert_eq!(ftc.plugin_data, stc.plugin_data, "variant {i} row {j}");
+                assert_eq!(
+                    ftc.plugin_empty_strings, stc.plugin_empty_strings,
+                    "variant {i} row {j} empty_strings"
+                );
+            }
+        }
+        assert_eq!(
+            fields_of(&fast[0], 0),
+            [
+                ("SpliceAI_pred", "SOD1|0.10|0.20|0.30|0.42|1|2|-3|4"),
+                ("SpliceAI_cutoff", "FAIL"),
+            ]
+        );
+        assert_eq!(
+            fields_of(&fast[2], 0),
+            [
+                ("SpliceAI_pred", "SOD1|0.80|0.00|0.00|0.00|2|0|0|0"),
+                ("SpliceAI_cutoff", "PASS"),
+            ]
+        );
+        // Verify `1e2` row at pos 1 is preserved as `SpliceHitRow::Full` (not dropped by SNV filter).
+        let Backend::Table(table) = &plugin.stores[0] else {
+            panic!("expected Table backend");
+        };
+        let empty_mask = FxHashMap::default();
+        let rows = table
+            .query_windows_map("21", &[(1, 1)], &|line, line_start, file_chr| {
+                parse_spliceai_row(
+                    table,
+                    plugin.info_cols[0],
+                    &empty_mask,
+                    line,
+                    line_start,
+                    file_chr,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0], SpliceHitRow::Full(_)));
     }
 }

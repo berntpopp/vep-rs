@@ -1234,6 +1234,48 @@ impl BinaryAnnotator {
         Ok((Some(record), pos))
     }
 
+    /// Visit the raw byte slices of fields `[first_col..first_col + col_count)`
+    /// of one record without allocating any `String` or `TabixRecord`. Returns
+    /// `(matched, next_offset)`.
+    fn visit_record_raw_from_window(
+        win: &mut DataWindow<'_>,
+        offset: u64,
+        reaches: u64,
+        first_col: usize,
+        col_count: usize,
+        hint_end: u64,
+        mut on_field: impl FnMut(usize, &[u8]),
+    ) -> Result<(bool, u64), PluginError> {
+        let data_len = win.data_len();
+        if offset.checked_add(18).is_none_or(|end| end > data_len) {
+            return Err(PluginError::Run("record offset out of bounds".into()));
+        }
+        let hdr = win.read_bytes(offset, 18, hint_end)?;
+        let end_position = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let field_count = u16::from_le_bytes(hdr[16..18].try_into().unwrap()) as usize;
+
+        let mut pos = offset + 18;
+        let wanted = end_position >= reaches;
+        let end_col = first_col.saturating_add(col_count);
+        for col in 0..field_count {
+            if pos + 2 > data_len {
+                return Err(PluginError::Run("truncated field in record".into()));
+            }
+            let len_bytes = win.read_bytes(pos, 2, hint_end)?;
+            let value_len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
+            pos += 2;
+            if pos + (value_len as u64) > data_len {
+                return Err(PluginError::Run("truncated field value".into()));
+            }
+            if wanted && col >= first_col && col < end_col {
+                let raw = win.read_bytes(pos, value_len, hint_end)?;
+                on_field(col - first_col, raw);
+            }
+            pos += value_len as u64;
+        }
+        Ok((wanted, pos))
+    }
+
     /// Resolve a query chromosome against this store's own contig naming: the
     /// store's key, the spelling the file gives the chromosome, and its index.
     ///
@@ -1404,6 +1446,112 @@ impl BinaryAnnotator {
         }
 
         Ok(records)
+    }
+
+    /// Aggregate numeric columns `[first_col..first_col + col_count)` directly
+    /// over `.vpd` bytes for a batch of `(start, end, orig_idx)` spans on `chr`
+    /// without allocating any `TabixRecord` or `String`.
+    ///
+    /// Returns `Vec<(orig_idx, sums, count)>` for every span that matched at
+    /// least one record (`count > 0`).
+    pub(crate) fn aggregate_spans_f64<const N: usize>(
+        &self,
+        chr: &str,
+        spans: &mut [(u64, u64, usize)],
+        first_col: usize,
+        col_count: usize,
+        parse: impl Fn(&[u8]) -> f64 + Sync,
+    ) -> Result<Vec<(usize, [f64; N], u64)>, PluginError> {
+        debug_assert!(col_count <= N);
+        let Some((_file_chr, chr_index)) = self.resolve_chromosome(chr)? else {
+            return Ok(Vec::new());
+        };
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+        spans.sort_unstable_by_key(|&(s, e, _)| (s, e));
+        let entries = self.chr_entries(chr_index);
+
+        let run_chunk =
+            |chunk: &[(u64, u64, usize)]| -> Result<Vec<(usize, [f64; N], u64)>, PluginError> {
+                let mut win = self.open_window();
+                let mut out = Vec::new();
+                let mut cursor = 0usize;
+                let mut has_cursor = false;
+                let mut last_span: Option<(u64, u64, [f64; N], u64)> = None;
+                let chunk_max_offset = chunk
+                    .last()
+                    .and_then(|&(_, last_end, _)| {
+                        let idx = entries.partition_point(|entry| entry_pos(entry) <= last_end);
+                        idx.checked_sub(1)
+                            .map(|i| entry_offset(&entries[i]).saturating_add(4096))
+                    })
+                    .unwrap_or(0);
+
+                for &(start, end, orig_idx) in chunk {
+                    debug_assert!(start <= end);
+                    if let Some((ls, le, lsums, lcount)) = last_span {
+                        if ls == start && le == end {
+                            if lcount > 0 {
+                                out.push((orig_idx, lsums, lcount));
+                            }
+                            continue;
+                        }
+                    }
+                    let reach = start.saturating_sub(chr_index.longest_span);
+                    let lo = find_entry_lo(entries, cursor, has_cursor, reach);
+                    has_cursor = true;
+                    let hi = lo
+                        + gallop_partition_point(&entries[lo..], |entry| entry_pos(entry) <= end);
+                    cursor = lo;
+
+                    let mut sums = [0.0f64; N];
+                    let mut count = 0u64;
+                    let hint_end = entries_hint_end(&entries[lo..hi]).max(chunk_max_offset);
+                    for entry in &entries[lo..hi] {
+                        let mut offset = entry_offset(entry);
+                        let record_count = entry_count(entry);
+                        for _ in 0..record_count {
+                            let (matched, next_offset) = Self::visit_record_raw_from_window(
+                                &mut win,
+                                offset,
+                                start,
+                                first_col,
+                                col_count,
+                                hint_end,
+                                |col, raw| {
+                                    sums[col] += parse(raw);
+                                },
+                            )?;
+                            offset = next_offset;
+                            if matched {
+                                count += 1;
+                            }
+                        }
+                    }
+                    last_span = Some((start, end, sums, count));
+                    if count > 0 {
+                        out.push((orig_idx, sums, count));
+                    }
+                }
+                Ok(out)
+            };
+
+        if rayon::current_num_threads() > 1 && spans.len() >= PARALLEL_MIN_INTERVALS {
+            let chunk_size = spans.len().div_ceil(rayon::current_num_threads()).max(32);
+            let chunks: Vec<Vec<(usize, [f64; N], u64)>> = spans
+                .par_chunks(chunk_size)
+                .map(run_chunk)
+                .collect::<Result<Vec<_>, _>>()?;
+            let total: usize = chunks.iter().map(Vec::len).sum();
+            let mut merged = Vec::with_capacity(total);
+            for c in chunks {
+                merged.extend(c);
+            }
+            Ok(merged)
+        } else {
+            run_chunk(spans)
+        }
     }
 }
 
@@ -6667,5 +6815,76 @@ mod tests {
         assert!(!left.exists(), "a killed conversion's numbered file goes");
         assert_eq!(score(&first), "AGAIN");
         assert_eq!(entries(dir.path()).len(), 5);
+    }
+
+    /// Parallel `aggregate_spans_f64` over >= 64 spans and a > 70 KiB `.vpd`
+    /// file exercises both the rayon parallel path and `DataWindow` refills,
+    /// matching single-threaded `query` aggregation identically.
+    #[test]
+    fn parallel_aggregate_spans_f64_matches_query_across_window_refills() {
+        let dir = tempfile::tempdir().unwrap();
+        let vpd_path = dir.path().join("cov.vpd");
+        let table = dir.path().join("cov.tsv");
+        std::fs::write(&table, b"cov").unwrap();
+        let source = ContentIdentity::of_file(&table).unwrap();
+        let config = TabixConfig {
+            file_path: table,
+            chr_col: 0,
+            start_col: 1,
+            end_col: None,
+            ref_col: None,
+            alt_col: None,
+            zero_based: false,
+        };
+        let column_names: Vec<String> = ["chr", "pos", "mean", "median", "pad"]
+            .map(String::from)
+            .to_vec();
+        let pad = "p".repeat(64);
+        let mut stream = BinaryStoreWriter::new(vpd_path.clone())
+            .stream(&column_names, &config)
+            .unwrap();
+        for pos in 1..=1200u64 {
+            let cells = [
+                "21".to_string(),
+                pos.to_string(),
+                format!("{:.2}", pos as f64 * 0.5),
+                format!("{:.2}", pos as f64 * 0.25),
+                pad.clone(),
+            ];
+            stream.push_row("21", pos, pos, &cells).unwrap();
+        }
+        stream.finish(&source).unwrap();
+        assert!(std::fs::metadata(&vpd_path).unwrap().len() > 70 * 1024);
+
+        let ann = BinaryAnnotator::open(&vpd_path, &config).unwrap();
+        let mut spans: Vec<(u64, u64, usize)> = (0..200usize)
+            .map(|i| {
+                let s = (i as u64) * 5 + 1;
+                (s, s + 3, i)
+            })
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut got = pool
+            .install(|| {
+                ann.aggregate_spans_f64::<4>("21", &mut spans, 2, 2, |raw| {
+                    std::str::from_utf8(raw)
+                        .ok()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0)
+                })
+            })
+            .unwrap();
+        got.sort_by_key(|(idx, _, _)| *idx);
+        assert_eq!(got.len(), 200);
+        for (i, sums, count) in got {
+            let s = (i as u64) * 5 + 1;
+            let expected_sum: f64 = (s..=s + 3).map(|p| p as f64).sum();
+            assert_eq!(count, 4);
+            assert!((sums[0] - expected_sum * 0.5).abs() < 1e-9);
+            assert!((sums[1] - expected_sum * 0.25).abs() < 1e-9);
+        }
     }
 }
