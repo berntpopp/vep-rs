@@ -1,0 +1,14 @@
+01-225-sv-skip.md|split/225-sv-skip|a6e11fd3292fc73e465b1e002259a0837ac21ed5|Read no known variants ahead for a structural variant
+02-224-223-writers.md|split/224-223-writers|b9e76d7ceb705ec34f339d408cc830c6546002b0|Read frequencies and plugin columns once per variant in every writer
+03-218-219-tabix.md|split/218-219-tabix|b86d5e9c6186cddd2e2350864be0a581724bd7c9|Read a tabix table in sub-spans and keep the rows a batch can match
+04-225-raw-arena.md|split/225-raw-arena|c3357de84e4dda3e0600b7e154601d099a2ede9f|Hold variation cache lines as bytes until a variant asks for them
+05-220-json.md|split/220-json|74a8bbd2d1026de08e5f4e89ffe786a2acac9370|Write JSON records without building a value tree
+06-217-fused-pass.md|split/217-fused-pass|3c9811f39cea6f6538701f52ffcc7b7c27f74ab5|Run the built-in plugins and the writer in one pass over a batch
+07-217-vpd-reads.md|split/217-vpd-reads|e102b546fc9579199763137d6c7ad7be2c2d6da3|Read converted plugin tables by position
+08-219-raw-line-scans.md|split/219-raw-line-scans|51ae1b7b2ae3749a7cf84ca0eb489554f5406ec8|Match plugin table rows on their bytes
+09-222-bigwig.md|split/222-bigwig|a417367c9056b92976201cddab3dda5e13cd6965|Pool bigWig readers for Conservation and custom tracks
+10-226-loftee-dbnsfp.md|split/226-loftee-dbnsfp|1c7eef87b0a81fd972b6daeec5103dc3cf3d4eaa|Share LoFTEE GERP sums by shard and read only the dbNSFP rows a batch uses
+11-221-output-compression.md|split/221-output-compression|02febf4527cf4f3b10a3f0cc34aad68b81676626|Compress bgzip output side by side and check a .gzi in one scan
+12-217-fasta-reads.md|split/217-fasta-reads|fce702d009d3c795b67bbd3c0b3b7b1832f4a51c|Keep the FASTA blocks a run uses most
+13-217-coding-hgvs.md|split/217-coding-hgvs|d300989835b1b4e757f03b97a33354e04e916766|Build coding sequences and HGVS names with fewer copies
+14-217-parse-lines.md|split/217-parse-lines|5a2b9b4380ec7ffb89bce142bec284632301a28f|Parse and validate input lines in chunks
