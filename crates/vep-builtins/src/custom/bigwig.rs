@@ -28,9 +28,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use bigtools::utils::file::reopen::ReopenableFile;
+use bigtools::utils::file::reopen::Reopen;
 use bigtools::{BBIReadError, BigWigRead, Value};
 use indexmap::IndexMap;
+use rayon::prelude::*;
 use vep_core::custom_annotation::{
     CustomAnnotations, CustomFieldValue, CustomRecord, CustomStats, CustomValue,
 };
@@ -40,7 +41,7 @@ use vep_core::variation::perl_number_string;
 
 use super::grammar::{CustomSpec, Distance, MatchType, RecordLimit, SummaryStat};
 use super::source::{CustomError, CustomSource};
-use crate::bigwig::open_bigwig;
+use crate::bigwig::{open_bigwig, BigWigHandle};
 use crate::traits::PrefetchData;
 
 /// The widest span the per-record walk covers; a longer one takes the span
@@ -54,10 +55,12 @@ const SPAN_RECORD_WINDOW: u32 = 32_768;
 /// The record Ensembl VEP lists in place of the ones past `num_records`.
 const ELLIPSIS: &str = "...";
 
-/// Two variants' windows this many bases apart or closer are read in one query:
-/// a bigWig data block holds about a thousand items, so the bases between two
-/// windows within one block cost less than a second walk of the file's index.
+/// Two variants' windows this many bases apart or closer are read in one query,
+/// up to [`MAX_CLUSTER_SPAN`]: bridging nearby windows reuses inflated data
+/// blocks without snowballing dense whole-genome runs into mega-clusters that
+/// starve worker threads.
 const CLUSTER_GAP: u32 = 1_000;
+const MAX_CLUSTER_SPAN: u32 = 16_384;
 
 /// A chromosome of the file: its own name and its length.
 #[derive(Debug, Clone)]
@@ -207,10 +210,17 @@ impl Rules {
     /// Whether the record whose window-clipped bounds are `ref_start..=ref_end`
     /// (1-based) matches the variant on `start..=end` (the variant's own
     /// start and end, an insertion's start one past its end), and the overlap
-    /// percentage the match reports (`File.pm:534-575`).
-    fn matches(&self, ref_start: u64, ref_end: u64, start: u64, end: u64) -> Option<String> {
+    /// percentage when `self.percentage_field` asks for it (`File.pm:534-575`).
+    fn matches(
+        &self,
+        ref_start: u64,
+        ref_end: u64,
+        start: u64,
+        end: u64,
+    ) -> Option<Option<String>> {
         if self.match_type == MatchType::Exact {
-            return (ref_start == start && ref_end == end).then(|| "100".to_string());
+            return (ref_start == start && ref_end == end)
+                .then(|| self.percentage_field.then(|| "100".to_string()));
         }
         let (vs, ve) = (start.min(end), start.max(end));
         match self.match_type {
@@ -222,6 +232,12 @@ impl Rules {
             if !(distance.admits(vs.abs_diff(ref_start)) && distance.admits(ve.abs_diff(ref_end))) {
                 return None;
             }
+        }
+        if !(ref_end >= vs && ref_start <= ve) {
+            return None;
+        }
+        if !self.percentage_field && self.overlap_cutoff <= 0.0 {
+            return Some(None);
         }
         let overlap_start = vs.max(ref_start);
         let overlap_end = ve.min(ref_end);
@@ -239,7 +255,7 @@ impl Rules {
         if percentage < self.overlap_cutoff {
             return None;
         }
-        (ref_end >= vs && ref_start <= ve).then(|| format!("{percentage:.3}"))
+        Some(self.percentage_field.then(|| format!("{percentage:.3}")))
     }
 }
 
@@ -248,7 +264,11 @@ pub struct BigWigSource {
     spec: CustomSpec,
     short_name: Arc<str>,
     rules: Rules,
-    reader: Mutex<BigWigRead<ReopenableFile>>,
+    /// Template reader reopened on demand when `pool` is empty.
+    reader: Mutex<BigWigRead<BigWigHandle>>,
+    /// Idle reopened readers reused across batches so worker threads run in
+    /// parallel without re-parsing the bigWig header from disk.
+    pool: Mutex<Vec<BigWigRead<BigWigHandle>>>,
     /// The file's chromosomes by the name a variant reaches them under: the
     /// file's own name with a leading `chr` removed (ensembl-io
     /// `BigFileParser.pm:104-109`).
@@ -299,10 +319,37 @@ impl BigWigSource {
             short_name: Arc::from(spec.short_name.as_str()),
             rules: Rules::from_spec(&spec),
             reader: Mutex::new(reader),
+            pool: Mutex::new(Vec::new()),
             chromosomes,
             synonyms,
             spec,
         })
+    }
+
+    fn checkout_reader(&self) -> Result<BigWigRead<BigWigHandle>, CustomError> {
+        if let Some(reader) = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+        {
+            return Ok(reader);
+        }
+        self.reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reopen()
+            .map_err(|e| CustomError::Read {
+                file: self.spec.file.clone(),
+                reason: e.to_string(),
+            })
+    }
+
+    fn return_reader(&self, reader: BigWigRead<BigWigHandle>) {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(reader);
     }
 
     /// The file's chromosome an input chromosome name reaches, through the
@@ -326,7 +373,7 @@ impl BigWigSource {
     /// `start..end`, clipped to it, in position order.
     fn intervals(
         &self,
-        reader: &mut BigWigRead<ReopenableFile>,
+        reader: &mut BigWigRead<BigWigHandle>,
         chromosome: &Chromosome,
         start: u32,
         end: u32,
@@ -394,7 +441,7 @@ impl BigWigSource {
                 RecordLimit::Count(limit) if listed > limit => {}
                 _ => {
                     let mut fields = IndexMap::new();
-                    if rules.percentage_field {
+                    if let Some(percentage) = percentage {
                         fields.insert("PC".to_string(), CustomFieldValue::Text(percentage));
                     }
                     records.push(CustomRecord::new(
@@ -419,47 +466,114 @@ impl BigWigSource {
         Some(self.annotations(records, stats))
     }
 
-    /// The annotations of the variants of one chromosome that the per-record
-    /// walk covers, read in one query per cluster of windows within
-    /// [`CLUSTER_GAP`] of each other, each variant's records being the cluster's
-    /// intervals that reach into its window, clipped to it: the intervals a
-    /// query over the window alone returns.
+    /// Reads and matches the batch's records across all chromosomes in one
+    /// parallel pool: each chromosome's windows are grouped into clusters
+    /// within [`CLUSTER_GAP`] and [`MAX_CLUSTER_SPAN`], then all clusters are
+    /// executed across pooled reopened readers.
     fn annotate_clusters(
         &self,
-        reader: &mut BigWigRead<ReopenableFile>,
-        chromosome: &Chromosome,
-        windows: &mut [Window],
+        mut by_chromosome: Vec<(&Chromosome, Vec<Window>)>,
         variants: &[InputVariant],
         annotated: &mut Prefetched,
     ) -> Result<(), CustomError> {
-        windows.sort_unstable_by_key(|&(_, start, _)| start);
-        let mut first = 0;
-        while first < windows.len() {
-            let (_, cluster_start, mut cluster_end) = windows[first];
-            let mut past = first + 1;
-            while past < windows.len() && windows[past].1 <= cluster_end.saturating_add(CLUSTER_GAP)
-            {
-                cluster_end = cluster_end.max(windows[past].2);
-                past += 1;
-            }
-            let intervals = self.intervals(reader, chromosome, cluster_start, cluster_end)?;
-            for &(index, start, end) in &windows[first..past] {
-                let from = intervals.partition_point(|interval| interval.end <= start);
-                let in_window = intervals[from..]
-                    .iter()
-                    .take_while(|interval| interval.start < end)
-                    .map(|interval| Value {
-                        start: interval.start.max(start),
-                        end: interval.end.min(end),
-                        value: interval.value,
-                    });
-                if let Some(annotation) =
-                    self.annotate_window(chromosome, &variants[index], in_window)
+        for (_, windows) in &mut by_chromosome {
+            windows.sort_unstable_by_key(|&(_, start, _)| start);
+        }
+        let mut clusters: Vec<(&Chromosome, u32, u32, &[Window])> = Vec::new();
+        for (chromosome, windows) in &by_chromosome {
+            let mut first = 0;
+            while first < windows.len() {
+                let (_, cluster_start, mut cluster_end) = windows[first];
+                let mut past = first + 1;
+                while past < windows.len()
+                    && windows[past].1 <= cluster_end.saturating_add(CLUSTER_GAP)
+                    && windows[past].2.saturating_sub(cluster_start) <= MAX_CLUSTER_SPAN
                 {
-                    annotated.push((index, annotation));
+                    cluster_end = cluster_end.max(windows[past].2);
+                    past += 1;
                 }
+                clusters.push((
+                    chromosome,
+                    cluster_start,
+                    cluster_end,
+                    &windows[first..past],
+                ));
+                first = past;
             }
-            first = past;
+        }
+        let run_chunk =
+            |chunk: &[(&Chromosome, u32, u32, &[Window])]| -> Result<Prefetched, CustomError> {
+                let mut reader = self.checkout_reader()?;
+                let mut out = Vec::new();
+                let mut intervals = Vec::new();
+                let mut res = Ok(());
+                for &(chromosome, cluster_start, cluster_end, slice) in chunk {
+                    intervals.clear();
+                    if cluster_end > cluster_start {
+                        match reader
+                            .get_interval(&chromosome.name, cluster_start, cluster_end)
+                            .map_err(|e| self.read_error(e))
+                        {
+                            Ok(iter) => {
+                                for item in iter {
+                                    match item {
+                                        Ok(v) => intervals.push(v),
+                                        Err(e) => {
+                                            res = Err(self.read_error(e));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                res = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                    let mut cursor = 0usize;
+                    for &(index, start, end) in slice {
+                        let annotation = if end <= start {
+                            self.annotate_window(chromosome, &variants[index], std::iter::empty())
+                        } else {
+                            while cursor < intervals.len() && intervals[cursor].end <= start {
+                                cursor += 1;
+                            }
+                            let in_window = intervals[cursor..]
+                                .iter()
+                                .take_while(|interval| interval.start < end)
+                                .map(|interval| Value {
+                                    start: interval.start.max(start),
+                                    end: interval.end.min(end),
+                                    value: interval.value,
+                                });
+                            self.annotate_window(chromosome, &variants[index], in_window)
+                        };
+                        if let Some(annotation) = annotation {
+                            out.push((index, annotation));
+                        }
+                    }
+                }
+                if res.is_ok() {
+                    self.return_reader(reader);
+                }
+                res.map(|()| out)
+            };
+        let threads = rayon::current_num_threads();
+        if clusters.len() >= 2 && threads > 1 {
+            let chunk_len = clusters.len().div_ceil(threads * 2).max(1);
+            let chunks = clusters
+                .par_chunks(chunk_len)
+                .map(run_chunk)
+                .collect::<Result<Vec<Prefetched>, CustomError>>()?;
+            for chunk in chunks {
+                annotated.extend(chunk);
+            }
+        } else if !clusters.is_empty() {
+            annotated.extend(run_chunk(&clusters)?);
         }
         Ok(())
     }
@@ -470,7 +584,7 @@ impl BigWigSource {
     /// span holds no value.
     fn annotate_long_span(
         &self,
-        reader: &mut BigWigRead<ReopenableFile>,
+        reader: &mut BigWigRead<BigWigHandle>,
         chromosome: &Chromosome,
         variant: &InputVariant,
     ) -> Result<Option<CustomAnnotations>, CustomError> {
@@ -565,14 +679,11 @@ impl CustomSource for BigWigSource {
     /// closing writes for every other variant (`:344-352`), unless it takes the
     /// span rule, whose path returns before any entry (`BigWig.pm:270`).
     fn prefetch(&self, variants: &[InputVariant]) -> Result<PrefetchData, CustomError> {
-        let mut reader = self
-            .reader
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut annotated: Prefetched = Vec::new();
+        let mut long_spans: Vec<(usize, &Chromosome)> = Vec::new();
         let mut windows_by_chromosome: HashMap<&str, (&Chromosome, Vec<Window>)> = HashMap::new();
         for (index, variant) in variants.iter().enumerate() {
-            if variant.vep_skip {
+            if variant.vep_skip || variant.oversize_sv {
                 continue;
             }
             let chr = if variant.original_chr.is_empty() {
@@ -591,11 +702,7 @@ impl CustomSource for BigWigSource {
                 continue;
             };
             if self.takes_span_rule(variant) {
-                if let Some(annotation) =
-                    self.annotate_long_span(&mut reader, chromosome, variant)?
-                {
-                    annotated.push((index, annotation));
-                }
+                long_spans.push((index, chromosome));
                 continue;
             }
             let (start, end) = window(variant);
@@ -605,15 +712,29 @@ impl CustomSource for BigWigSource {
                 .1
                 .push((index, start, end));
         }
-        for (chromosome, mut windows) in windows_by_chromosome.into_values() {
-            self.annotate_clusters(
-                &mut reader,
-                chromosome,
-                &mut windows,
-                variants,
-                &mut annotated,
-            )?;
+        if !long_spans.is_empty() {
+            let mut reader = self.checkout_reader()?;
+            let mut res = Ok(());
+            for (index, chromosome) in long_spans {
+                match self.annotate_long_span(&mut reader, chromosome, &variants[index]) {
+                    Ok(Some(annotation)) => annotated.push((index, annotation)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            if res.is_ok() {
+                self.return_reader(reader);
+            }
+            res?;
         }
+        self.annotate_clusters(
+            windows_by_chromosome.into_values().collect(),
+            variants,
+            &mut annotated,
+        )?;
         annotated.sort_unstable_by_key(|(index, _)| *index);
         Ok(PrefetchData::new(annotated))
     }
@@ -1027,5 +1148,51 @@ mod tests {
         );
         let mut batch = vec![variant("22", 50, 50)];
         assert!(annotate(&unmapped, &mut batch)[0].is_empty());
+    }
+
+    /// Multiple clusters separated beyond `MAX_CLUSTER_SPAN` execute in
+    /// parallel via pooled reopened readers and match single-variant reads
+    /// identically, including `overlap_cutoff` both with and without `fields=PC`.
+    #[test]
+    fn multi_cluster_parallel_and_overlap_cutoff_without_pc_match_single_reads() {
+        let sparse = fixture("sparse.bw");
+        let cons = fixture("cons.bw");
+        for argument in [
+            format!("file={sparse},short_name=s,format=bigwig,type=overlap,summary_stats=min%max"),
+            format!("file={cons},short_name=c,format=bigwig,type=overlap,overlap_cutoff=60"),
+            format!(
+                "file={cons},short_name=c,format=bigwig,type=overlap,overlap_cutoff=40,fields=PC"
+            ),
+        ] {
+            let source = opened(&argument, ChromosomeSynonyms::new());
+            // Spread positions > MAX_CLUSTER_SPAN (16_384) apart so the batch
+            // splits into several clusters and exercises parallel checkout,
+            // plus an insertion, a degenerate empty window, and a long span.
+            let mut batch: Vec<InputVariant> = vec![
+                variant("21", 100, 102),
+                variant("21", 101, 100), // insertion
+                variant("21", 205, 203), // degenerate reversed window (end <= start)
+                variant("21", 205, 205),
+                variant("21", 20_000, 20_005),
+                variant("21", 50_000, 50_005),
+                variant("21", 1_000_001, 1_000_050),
+                variant("21", 1_030_000, 1_030_050),
+                variant("21", 1_060_000, 1_060_050),
+                variant("21", 1_090_000, 1_090_050),
+                variant("21", 1_000_001, 1_090_000), // > SPAN_RULE_MIN_SPAN
+            ];
+            let alone: Vec<Vec<CustomAnnotations>> = batch
+                .iter()
+                .map(|v| annotate(&source, &mut [v.clone()]).remove(0))
+                .collect();
+            let together = annotate(&source, &mut batch);
+            assert_eq!(together, alone, "{argument}");
+
+            // Variants past `--max_sv_size` (`oversize_sv`) are skipped just as
+            // every other `--custom` source skips them (`custom/source.rs`).
+            let mut oversize = variant("21", 100, 102);
+            oversize.oversize_sv = true;
+            assert!(annotate(&source, &mut [oversize])[0].is_empty());
+        }
     }
 }
