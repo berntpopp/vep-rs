@@ -33,7 +33,7 @@ use vep_core::variant::InputVariant;
 
 use crate::coding::{
     classify_inframe_indel_by_peptide, compute_codon_window_peptide_alleles,
-    compute_peptide_alleles, get_codon_change, InframeIndelKind,
+    compute_peptide_alleles, InframeIndelKind,
 };
 use crate::coding::{frameshift_stop_gained_full_cds, frameshift_stop_gained_in_codon_window};
 use crate::mapper::{map_genomic_to_transcript, partial_codon, CdsSpanBounds, TranscriptPosition};
@@ -2169,7 +2169,9 @@ fn apply_position(
                     }
                 }
 
-                if let Some(cc) = get_codon_change(variant, transcript, analysis_cds_pos) {
+                if let Some(cc) =
+                    crate::coding::get_codon_change_summary(variant, transcript, analysis_cds_pos)
+                {
                     // Ensembl VEP's frameshift predicate uses the CDS-mapped length
                     // (cds_end - cds_start + 1), which differs from the raw ref length
                     // at exon/intron boundaries and UTR spans and changes the mod-3

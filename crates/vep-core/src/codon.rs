@@ -13,9 +13,6 @@
 //! under, [`complement_base`] / [`reverse_complement`] for strand
 //! conversion, and [`aa_three_letter`] for IUPAC three-letter amino acid names.
 
-use std::collections::HashMap;
-use std::sync::LazyLock;
-
 /// One genetic code as `Bio::Tools::CodonTable` holds one: the amino acid of
 /// each codon and the start marks (`M` at a start codon, `-` elsewhere), both
 /// in the module's codon order `TTT TTC TTA TTG TCT ... GGG`, the first base
@@ -190,18 +187,22 @@ pub fn module_table(table: u8) -> u8 {
     }
 }
 
-/// The module's rank of a base, in either case, `U` read as `T` as its
-/// `tr/u/t/` reads it; `None` for any other byte.
-#[inline]
-fn base_rank(base: u8) -> Option<usize> {
-    match base {
-        b'T' | b't' | b'U' | b'u' => Some(0),
-        b'C' | b'c' => Some(1),
-        b'A' | b'a' => Some(2),
-        b'G' | b'g' => Some(3),
-        _ => None,
-    }
-}
+/// Lookup table mapping ASCII bytes to `Bio::Tools::CodonTable` base rank
+/// (`T`/`U` = 0, `C` = 1, `A` = 2, `G` = 3, anything else = 4).
+const BASE_RANK: [u8; 256] = {
+    let mut table = [4u8; 256];
+    table[b'T' as usize] = 0;
+    table[b't' as usize] = 0;
+    table[b'U' as usize] = 0;
+    table[b'u' as usize] = 0;
+    table[b'C' as usize] = 1;
+    table[b'c' as usize] = 1;
+    table[b'A' as usize] = 2;
+    table[b'a' as usize] = 2;
+    table[b'G' as usize] = 3;
+    table[b'g' as usize] = 3;
+    table
+};
 
 /// The codon's position in the module's 64-codon strings, `None` for a codon
 /// not three bases long or carrying a byte that is no base.
@@ -210,7 +211,14 @@ fn codon_index(codon: &[u8]) -> Option<usize> {
     let [first, second, third] = codon else {
         return None;
     };
-    Some((base_rank(*first)? << 4) | (base_rank(*second)? << 2) | base_rank(*third)?)
+    let r0 = BASE_RANK[*first as usize];
+    let r1 = BASE_RANK[*second as usize];
+    let r2 = BASE_RANK[*third as usize];
+    if (r0 | r1 | r2) < 4 {
+        Some(((r0 as usize) << 4) | ((r1 as usize) << 2) | (r2 as usize))
+    } else {
+        None
+    }
 }
 
 /// Translate a DNA codon (3 bases) to a single-letter amino acid using the
@@ -370,37 +378,33 @@ pub fn is_ter_codon(codon: &[u8], table: u8) -> bool {
     genetic_code(table).is_some_and(|code| every_reading_marked(codon, code.amino_acids, b'*'))
 }
 
-/// Three-letter amino acid codes.
-static AA_THREE_LETTER: LazyLock<HashMap<u8, &'static str>> = LazyLock::new(|| {
-    let mut m = HashMap::new();
-    m.insert(b'A', "Ala");
-    m.insert(b'R', "Arg");
-    m.insert(b'N', "Asn");
-    m.insert(b'D', "Asp");
-    m.insert(b'C', "Cys");
-    m.insert(b'E', "Glu");
-    m.insert(b'Q', "Gln");
-    m.insert(b'G', "Gly");
-    m.insert(b'H', "His");
-    m.insert(b'I', "Ile");
-    m.insert(b'L', "Leu");
-    m.insert(b'K', "Lys");
-    m.insert(b'M', "Met");
-    m.insert(b'F', "Phe");
-    m.insert(b'P', "Pro");
-    m.insert(b'S', "Ser");
-    m.insert(b'T', "Thr");
-    m.insert(b'W', "Trp");
-    m.insert(b'Y', "Tyr");
-    m.insert(b'V', "Val");
-    m.insert(b'*', "Ter");
-    m.insert(b'X', "Xaa");
-    m
-});
-
 /// Get three-letter amino acid code from single-letter code.
+#[inline]
 pub fn aa_three_letter(aa: u8) -> &'static str {
-    AA_THREE_LETTER.get(&aa).unwrap_or(&"Xaa")
+    match aa {
+        b'A' => "Ala",
+        b'R' => "Arg",
+        b'N' => "Asn",
+        b'D' => "Asp",
+        b'C' => "Cys",
+        b'E' => "Glu",
+        b'Q' => "Gln",
+        b'G' => "Gly",
+        b'H' => "His",
+        b'I' => "Ile",
+        b'L' => "Leu",
+        b'K' => "Lys",
+        b'M' => "Met",
+        b'F' => "Phe",
+        b'P' => "Pro",
+        b'S' => "Ser",
+        b'T' => "Thr",
+        b'W' => "Trp",
+        b'Y' => "Tyr",
+        b'V' => "Val",
+        b'*' => "Ter",
+        _ => "Xaa",
+    }
 }
 
 /// Reverse complement a DNA sequence, as Ensembl's `reverse_comp` does
