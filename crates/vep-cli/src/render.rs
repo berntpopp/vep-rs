@@ -20,7 +20,6 @@ use vep_io::output::fields::{
 #[cfg(feature = "parquet")]
 use vep_io::output::parquet::RowBatchBuilder;
 use vep_io::output::tab::render_tab_record;
-use vep_io::OutputFormatter;
 
 /// What a render task accumulates for one chunk of units: the bytes of a text
 /// format, or the typed rows of the Parquet format.
@@ -69,11 +68,12 @@ impl ChunkOutput {
 }
 
 /// Whether [`render_record`] leaves the record's rows in the caller's buffer:
-/// the default, tab and Parquet renderers fill it as they write; the VCF and
-/// JSON formatters order the rows inside their own calls and leave it as it was.
+/// the default, JSON, tab and Parquet renderers fill it as they write; the VCF
+/// formatter orders the rows inside its own call and leaves it as it was.
 pub(crate) fn fills_rows(ctx: &WriteContext<'_>) -> bool {
     match ctx.output_format {
-        "vcf" | "json" => false,
+        "vcf" => false,
+        "json" => ctx.json_formatter.is_some(),
         "tab" => ctx.tab_formatter.is_some_and(|f| !f.columns().is_empty()),
         _ => true,
     }
@@ -121,11 +121,7 @@ fn render_text_record<'a>(
         }
         "json" => {
             if let Some(formatter) = ctx.json_formatter {
-                for line in formatter
-                    .format_record_bytes(record)
-                    .map_err(|e| anyhow::anyhow!("{}", e))?
-                {
-                    out.extend_from_slice(&line);
+                if formatter.append_record_bytes(out, record, rows) {
                     out.push(b'\n');
                 }
             }

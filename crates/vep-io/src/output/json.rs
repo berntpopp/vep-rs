@@ -14,9 +14,10 @@
 use std::io::Write;
 
 use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
-use vep_core::consequence::{Consequence, FeatureType, TranscriptConsequence};
+use vep_core::consequence::{Consequence, FeatureType, RowKind, TranscriptConsequence};
 use vep_core::custom_annotation::{
     CustomAnnotations, CustomFieldValue, CustomRecord, CustomStats, CustomValue,
 };
@@ -30,12 +31,34 @@ use super::fields::{self, rendered_terms, FieldOptions, DEFAULT_OUTPUT_COLS};
 use super::frequency::{self, FrequencyGroups};
 use super::OutputFormatter;
 
+/// Pre-classified flat scalar plugin field eligible for direct JSON streaming:
+/// its lower-cased JSON key and allowed [`RowKind`] bitmask.
+struct StreamablePluginKey {
+    json_key: Box<str>,
+    row_kind_mask: u8,
+    empty_is_string: bool,
+}
+
 /// JSON output formatter.
 pub struct JsonOutputFormatter {
     options: FieldOptions,
     /// [`fields::vf_level_flag_fields`] of `options`: the keys written on the
     /// record object and left off every consequence entry.
     vf_level_fields: Vec<&'static str>,
+    /// [`fields::flag_fields`] of `options`, cached once so neither the
+    /// streaming path nor `consequence_object` rebuilds it per row.
+    flag_fields: Vec<&'static str>,
+    /// Active core and flag consequence keys for the direct streaming path,
+    /// strictly sorted in lexicographical order once in [`Self::new`].
+    row_keys: Vec<JsonKeySpec>,
+    /// Declared plugin fields that write plain flat scalar JSON keys without
+    /// colliding with core, derived, nested, or renamed keys, so rows carrying
+    /// only these plugin keys stay on the direct `JsonBuf` fast path.
+    streamable_plugins: FxHashMap<Box<str>, StreamablePluginKey>,
+    /// True when a declared plugin field names one of the three fields whose
+    /// empty core value is still emitted (`REF_ALLELE`, `CELL_TYPE`,
+    /// `TRANSCRIPTION_FACTORS`) while its own flag is off.
+    has_unflagged_empty_plugin_field: bool,
     plugin_fields: Vec<String>,
     assembly: Option<String>,
 }
@@ -52,9 +75,28 @@ impl JsonOutputFormatter {
     ) -> Self {
         options.set_plugin_fields(plugin_fields.iter().cloned());
         let vf_level_fields = fields::vf_level_flag_fields(&options);
+        let flag_fields = fields::flag_fields(&options);
+        let row_keys = build_row_keys(&options, &flag_fields, &vf_level_fields);
+        let streamable_plugins = build_streamable_plugins(
+            &plugin_fields,
+            &options,
+            &flag_fields,
+            &vf_level_fields,
+            &row_keys,
+        );
+        let has_unflagged_empty_plugin_field = plugin_fields.iter().any(|p| {
+            matches!(
+                p.as_str(),
+                "TRANSCRIPTION_FACTORS" | "CELL_TYPE" | "REF_ALLELE"
+            ) && !flag_fields.contains(&p.as_str())
+        });
         Self {
             options,
             vf_level_fields,
+            flag_fields,
+            row_keys,
+            streamable_plugins,
+            has_unflagged_empty_plugin_field,
             plugin_fields,
             assembly,
         }
@@ -195,13 +237,7 @@ impl JsonOutputFormatter {
                     format!("{}_consequences", feature_type_key(tc))
                 }
                 None => {
-                    all_terms.push(if variant.intergenic_overlap {
-                        Consequence::IntergenicVariant
-                    } else {
-                        variant
-                            .most_severe_consequence
-                            .unwrap_or(Consequence::IntergenicVariant)
-                    });
+                    all_terms.push(intergenic_consequence(variant));
                     "intergenic_consequences".to_string()
                 }
             };
@@ -326,7 +362,7 @@ impl JsonOutputFormatter {
                 && fields::plugin_value(key, variant, tc, &self.options).is_none())
                 || fields::value_comes_from_a_custom_source(key, variant, tc, &self.options)
         };
-        for k in fields::extra_keys(variant, tc, &self.options) {
+        for k in fields::extra_keys_with(&self.flag_fields, &[], variant, tc, &self.options) {
             if !names.contains(&k)
                 && !self.vf_level_fields.contains(&k)
                 && !fields::colocated_field(k)
@@ -924,6 +960,25 @@ fn vrs_object(vrs: &vep_core::spdi::VrsAllele) -> Value {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PositionLiteral<'a> {
+    Number(u64),
+    WithTotal(&'a str),
+}
+
+/// Parses a position literal, `N` or `N/T`; `None` for anything else (`?`,
+/// empty).
+#[inline]
+fn parse_position_literal(literal: &str) -> Option<PositionLiteral<'_>> {
+    match literal.split_once('/') {
+        None if is_digits(literal) => literal.parse::<u64>().ok().map(PositionLiteral::Number),
+        Some((n, total)) if is_digits(n) && is_digits(total) => {
+            Some(PositionLiteral::WithTotal(literal))
+        }
+        _ => None,
+    }
+}
+
 /// Splits a position column into the JSON `*_start` and `*_end` values as
 /// `OutputFactory/JSON.pm` `add_VariationFeatureOverlapAllele_info` does: `N`
 /// writes both, `N-M` one each, `N-?` the start alone, `?-N` the end alone. A
@@ -942,17 +997,25 @@ fn position_bounds(value: &str) -> (Option<Value>, Option<Value>) {
 /// A position literal, `N` or `N/T`, as a JSON number or string; `None` for
 /// anything else (`?`, empty).
 fn position_value(literal: &str) -> Option<Value> {
-    match literal.split_once('/') {
-        None if is_digits(literal) => literal.parse::<u64>().ok().map(Value::from),
-        Some((n, total)) if is_digits(n) && is_digits(total) => {
-            Some(Value::String(literal.to_string()))
-        }
-        _ => None,
-    }
+    parse_position_literal(literal).map(|pos| match pos {
+        PositionLiteral::Number(n) => Value::from(n),
+        PositionLiteral::WithTotal(s) => Value::String(s.to_string()),
+    })
 }
 
 fn is_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[inline]
+fn intergenic_consequence(variant: &InputVariant) -> Consequence {
+    if variant.intergenic_overlap {
+        Consequence::IntergenicVariant
+    } else {
+        variant
+            .most_severe_consequence
+            .unwrap_or(Consequence::IntergenicVariant)
+    }
 }
 
 fn feature_type_key(tc: &TranscriptConsequence) -> &'static str {
@@ -1012,53 +1075,65 @@ fn numberify(key: &str, value: String) -> Value {
     }
 }
 
-/// The JSON number `numberify` (Utils.pm:231) writes for a value
-/// `looks_like_number` admits, `None` for one it leaves as text. Blanks at
-/// either end, the six characters of Perl's `isSPACE` (space, tab, line feed,
-/// vertical tab, form feed, carriage return), are admitted and dropped by the
-/// `+ 0`; between them an optionally signed integer, a decimal with digits on
-/// one or both sides of the dot, or an exponent form in either case. An
-/// integer is exact up to `u64::MAX`, and so is an exponent form naming a
-/// whole number within the signed or unsigned 64-bit range, which Perl's
-/// addition keeps in an integer slot; every other value is the double of its
-/// 15-digit text, and a zero fraction below 1e15 writes as an integer
-/// (`100.00` is 100), as `%.15g` prints a Perl number. The ten bytes
-/// `0 but true`, Perl's idiom for a true zero, are the number 0 as they
-/// stand and text with a blank at either end. A value whose double is not
-/// finite (`Inf`, `NaN`, an exponent past the double's range) is `None`:
-/// JSON has no such number, and Ensembl VEP writes the bare tokens `inf`
-/// and `nan` there, which no JSON reader accepts.
-fn perl_number(value: &str) -> Option<serde_json::Number> {
-    let text =
-        value.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'));
+#[derive(Debug, Clone, Copy)]
+enum ParsedNumber {
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+}
+
+/// Parses `value` into a stack-only [`ParsedNumber`] matching Perl's
+/// `looks_like_number` and `numberify` (Utils.pm:231). Blanks at either end,
+/// the six characters of Perl's `isSPACE` (space, tab, line feed, vertical tab,
+/// form feed, carriage return), are admitted and dropped by the `+ 0`; between
+/// them an optionally signed integer, a decimal with digits on one or both
+/// sides of the dot, or an exponent form in either case. An integer is exact up
+/// to `u64::MAX`, and so is an exponent form naming a whole number within the
+/// signed or unsigned 64-bit range, which Perl's addition keeps in an integer
+/// slot; every other value is the double of its 15-digit text, and a zero
+/// fraction below 1e15 writes as an integer (`100.00` is 100), as `%.15g`
+/// prints a Perl number. The ten bytes `0 but true`, Perl's idiom for a true
+/// zero, are the number 0 as they stand and text with a blank at either end. A
+/// value whose double is not finite (`Inf`, `NaN`, an exponent past the
+/// double's range) is `None`: JSON has no such number, and Ensembl VEP writes
+/// the bare tokens `inf` and `nan` there, which no JSON reader accepts.
+#[inline]
+fn parse_perl_number(value: &str) -> Option<ParsedNumber> {
+    let bytes = value.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+    {
+        start += 1;
+    }
     // Every finite number opens with a digit, a sign or a dot, so the three
     // parses are skipped for the identifiers and terms most values are; the
     // infinity and not-a-number words end as text either way, here when
     // unsigned and at the finite check below when signed.
-    if !text
-        .as_bytes()
-        .first()
-        .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.'))
-    {
+    if start >= bytes.len() || !matches!(bytes[start], b'0'..=b'9' | b'+' | b'-' | b'.') {
         return None;
     }
+    let mut end = bytes.len();
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        end -= 1;
+    }
+    let text = &value[start..end];
     if let Ok(i) = text.parse::<i64>() {
-        return Some(i.into());
+        return Some(ParsedNumber::Int(i));
     }
     if let Ok(u) = text.parse::<u64>() {
-        return Some(u.into());
+        return Some(ParsedNumber::Uint(u));
     }
     let Some(f) = text.parse::<f64>().ok().filter(|f| f.is_finite()) else {
         // `looks_like_number` compares the whole value, blanks included, with
         // the ten bytes, so only the exact spelling is the number 0.
-        return (value == "0 but true").then(|| 0.into());
+        return (value == "0 but true").then_some(ParsedNumber::Int(0));
     };
     if f.fract() == 0.0 && text.contains(['e', 'E']) {
         if (0.0..u64::MAX as f64).contains(&f) {
-            return Some((f as u64).into());
+            return Some(ParsedNumber::Uint(f as u64));
         }
         if (i64::MIN as f64..0.0).contains(&f) {
-            return Some((f as i64).into());
+            return Some(ParsedNumber::Int(f as i64));
         }
     }
     // A decimal of at most 15 significant digits is recovered from its double
@@ -1078,9 +1153,19 @@ fn perl_number(value: &str) -> Option<serde_json::Number> {
         fifteen_significant_digits(f)
     };
     if f.fract() == 0.0 && f.abs() < 1e15 {
-        return Some((f as i64).into());
+        return Some(ParsedNumber::Int(f as i64));
     }
-    serde_json::Number::from_f64(f)
+    f.is_finite().then_some(ParsedNumber::Float(f))
+}
+
+/// The JSON number `numberify` (Utils.pm:231) writes for a value
+/// `looks_like_number` admits, `None` for one it leaves as text.
+fn perl_number(value: &str) -> Option<serde_json::Number> {
+    match parse_perl_number(value)? {
+        ParsedNumber::Int(i) => Some(i.into()),
+        ParsedNumber::Uint(u) => Some(u.into()),
+        ParsedNumber::Float(f) => serde_json::Number::from_f64(f),
+    }
 }
 
 /// The double of `f` written with 15 significant digits, the precision Perl
@@ -1136,29 +1221,74 @@ fn parse_prediction_score(value: &str) -> (Option<&str>, Option<&str>) {
 /// record (JSON.pm:288) and neither key is exempt, so a name of digits alone,
 /// Gene3D's truncated `1`, is a number.
 fn domains_json(domains: &[(String, String)]) -> Vec<Value> {
-    let mut captured: Option<(String, String)> = None;
     let mut out = Vec::with_capacity(domains.len());
+    for_each_domain(domains, |db, name| {
+        out.push(Value::Object(serde_json::Map::from_iter([
+            ("db".to_string(), numberify("db", db.to_string())),
+            ("name".to_string(), numberify("name", name.to_string())),
+        ])));
+    });
+    out
+}
+
+/// Whether the text `DOMAINS` column for `domains` is non-empty and not `"-"`,
+/// without allocating or formatting the joined list.
+#[inline]
+fn domains_emitted(domains: &[(String, String)]) -> bool {
+    match domains {
+        [] => false,
+        [(label, id)] => match (perl_true(label), perl_true(id)) {
+            (false, false) => false,
+            (true, false) => label != "-",
+            (false, true) => id != "-",
+            (true, true) => true,
+        },
+        _ => true,
+    }
+}
+
+/// Calls `emit(db, name)` for every `{db, name}` pair that `DOMAINS` emits in
+/// JSON (`OutputFactory/JSON.pm:363-371`), borrowing slices directly from
+/// `domains` without formatting `label:id` into a temporary buffer.
+fn for_each_domain<'a>(domains: &'a [(String, String)], mut emit: impl FnMut(&'a str, &'a str)) {
+    let mut captured: Option<(&'a str, &'a str)> = None;
     for (label, id) in domains {
-        let entry = match (perl_true(label), perl_true(id)) {
-            (true, true) => format!("{label}:{id}"),
-            (false, true) => id.clone(),
-            (true, false) => label.clone(),
-            (false, false) => String::new(),
+        let split = match (perl_true(label), perl_true(id)) {
+            (true, true) => word_colon_word(label)
+                .or_else(|| {
+                    let lb = label.as_bytes();
+                    let ib = id.as_bytes();
+                    if is_perl_word(*lb.last()?) && is_perl_word(*ib.first()?) {
+                        let db_start = lb
+                            .iter()
+                            .rposition(|&b| !is_perl_word(b))
+                            .map_or(0, |i| i + 1);
+                        let name_end = ib
+                            .iter()
+                            .position(|&b| !is_perl_word(b))
+                            .unwrap_or(ib.len());
+                        Some((&label[db_start..], &id[..name_end]))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| word_colon_word(id)),
+            (false, true) => word_colon_word(id),
+            (true, false) => word_colon_word(label),
+            (false, false) => None,
         };
-        if let Some(split) = word_colon_word(&entry) {
+        if let Some(split) = split {
             captured = Some(split);
         }
-        if let Some((db, name)) = captured
-            .as_ref()
-            .filter(|(db, name)| perl_true(db) && perl_true(name))
-        {
-            out.push(Value::Object(serde_json::Map::from_iter([
-                ("db".to_string(), numberify("db", db.clone())),
-                ("name".to_string(), numberify("name", name.clone())),
-            ])));
+        if let Some((db, name)) = captured.filter(|&(db, name)| perl_true(db) && perl_true(name)) {
+            emit(db, name);
         }
     }
-    out
+}
+
+#[inline]
+fn is_perl_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// The `db` and `name` of a `DOMAINS` entry as `(\w+):(\w+)` reads them: the
@@ -1167,23 +1297,19 @@ fn domains_json(domains: &[(String, String)]) -> Vec<Value> {
 /// `Gene3D:1.10.510.10` names `1` and `PANTHER:PTHR24416:SF8` names
 /// `PTHR24416`; `None` for an entry with no such `:`. Word characters are ASCII
 /// letters, digits and `_`.
-fn word_colon_word(text: &str) -> Option<(String, String)> {
+fn word_colon_word(text: &str) -> Option<(&str, &str)> {
     let bytes = text.as_bytes();
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let colon = (1..bytes.len().saturating_sub(1))
-        .find(|&i| bytes[i] == b':' && is_word(bytes[i - 1]) && is_word(bytes[i + 1]))?;
+        .find(|&i| bytes[i] == b':' && is_perl_word(bytes[i - 1]) && is_perl_word(bytes[i + 1]))?;
     let db_start = bytes[..colon]
         .iter()
-        .rposition(|b| !is_word(*b))
+        .rposition(|&b| !is_perl_word(b))
         .map_or(0, |i| i + 1);
     let name_end = bytes[colon + 1..]
         .iter()
-        .position(|b| !is_word(*b))
+        .position(|&b| !is_perl_word(b))
         .map_or(bytes.len(), |i| colon + 1 + i);
-    Some((
-        text[db_start..colon].to_string(),
-        text[colon + 1..name_end].to_string(),
-    ))
+    Some((&text[db_start..colon], &text[colon + 1..name_end]))
 }
 
 /// The populations whose matched-allele frequencies a `colocated_variants`
@@ -1379,6 +1505,1644 @@ fn perl_split(text: &str, separator: &str) -> Vec<String> {
     fields
 }
 
+/// The 28 population columns [`FrequencyGroups::for_json`] reports on a
+/// `colocated_variants` entry, pre-sorted by their lower-cased JSON key so the
+/// streaming writer emits `frequencies` directly in `serde_json::Map` order.
+const JSON_FREQ_FIELDS: &[(&str, &str)] = &[
+    ("AF", "af"),
+    ("AFR", "afr"),
+    ("AMR", "amr"),
+    ("ASN", "asn"),
+    ("EAS", "eas"),
+    ("EUR", "eur"),
+    ("gnomADe", "gnomade"),
+    ("gnomADe_AFR", "gnomade_afr"),
+    ("gnomADe_AMR", "gnomade_amr"),
+    ("gnomADe_ASJ", "gnomade_asj"),
+    ("gnomADe_EAS", "gnomade_eas"),
+    ("gnomADe_FIN", "gnomade_fin"),
+    ("gnomADe_MID", "gnomade_mid"),
+    ("gnomADe_NFE", "gnomade_nfe"),
+    ("gnomADe_REMAINING", "gnomade_remaining"),
+    ("gnomADe_SAS", "gnomade_sas"),
+    ("gnomADg", "gnomadg"),
+    ("gnomADg_AFR", "gnomadg_afr"),
+    ("gnomADg_AMI", "gnomadg_ami"),
+    ("gnomADg_AMR", "gnomadg_amr"),
+    ("gnomADg_ASJ", "gnomadg_asj"),
+    ("gnomADg_EAS", "gnomadg_eas"),
+    ("gnomADg_FIN", "gnomadg_fin"),
+    ("gnomADg_MID", "gnomadg_mid"),
+    ("gnomADg_NFE", "gnomadg_nfe"),
+    ("gnomADg_REMAINING", "gnomadg_remaining"),
+    ("gnomADg_SAS", "gnomadg_sas"),
+    ("SAS", "sas"),
+];
+
+/// One pre-sorted consequence key for the direct streaming JSON path: `name` is
+/// both the sort key and the emitted JSON key (or the first of a pair for
+/// adjacent multi-key fields `cdna_*`, `cds_*`, `sift_*`, `polyphen_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JsonKeySpec {
+    name: &'static str,
+    kind: JsonKeyKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptTextField {
+    AminoAcids,
+    Biotype,
+    Ccds,
+    Codons,
+    Exon,
+    GeneSymbolSource,
+    HgncId,
+    Hgvsc,
+    Intron,
+    ManePlusClinical,
+    ManeSelect,
+    ProteinId,
+    Tsl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoolFlagField {
+    Canonical,
+    GencodePrimary,
+    GenePheno,
+    Pick,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoordKind {
+    Cdna,
+    Cds,
+    Protein,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PredictionTool {
+    Sift,
+    PolyPhen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonKeyKind {
+    AlleleNum,
+    BoolFlag(BoolFlagField),
+    CellType,
+    ConsequenceTerms,
+    CoordPair(CoordKind, &'static str),
+    Distance,
+    Domains,
+    FeatureId(FeatureType),
+    Flags,
+    Ga4ghVrs,
+    GeneId,
+    GeneSymbol,
+    Hgvsp,
+    Impact,
+    Location,
+    Mane,
+    OptText(OptTextField),
+    Prediction(PredictionTool, &'static str),
+    ProteinBound(bool),
+    RefAllele,
+    Strand,
+    TranscriptionFactors,
+    VariantAllele,
+    /// Infrequent scalar field rendered via reusable `scratch`: `(field, dash_is_value)`.
+    ScratchScalar(&'static str, bool),
+    /// Infrequent `,`-split list field rendered via reusable `scratch`: `(field, empty_is_null)`.
+    ScratchArray(&'static str, bool),
+}
+
+impl JsonKeySpec {
+    const fn new(name: &'static str, kind: JsonKeyKind) -> Self {
+        Self { name, kind }
+    }
+
+    fn from_flag_field(field: &'static str) -> Option<Self> {
+        use BoolFlagField as B;
+        use JsonKeyKind as K;
+        use OptTextField as O;
+        let (name, kind) = match field {
+            "ALLELE_NUM" => ("allele_num", K::AlleleNum),
+            "REF_ALLELE" => ("ref_allele", K::RefAllele),
+            "UPLOADED_ALLELE" => ("uploaded_allele", K::ScratchScalar(field, false)),
+            "IMPACT" => ("impact", K::Impact),
+            "DISTANCE" => ("distance", K::Distance),
+            "STRAND" => ("strand", K::Strand),
+            "FLAGS" => ("flags", K::Flags),
+            "PICK" => ("pick", K::BoolFlag(B::Pick)),
+            "SPDI" => ("spdi", K::ScratchScalar(field, false)),
+            "GA4GH_VRS" => ("ga4gh_vrs", K::Ga4ghVrs),
+            "SYMBOL" => ("gene_symbol", K::GeneSymbol),
+            "SYMBOL_SOURCE" => ("gene_symbol_source", K::OptText(O::GeneSymbolSource)),
+            "HGNC_ID" => ("hgnc_id", K::OptText(O::HgncId)),
+            "BIOTYPE" => ("biotype", K::OptText(O::Biotype)),
+            "CANONICAL" => ("canonical", K::BoolFlag(B::Canonical)),
+            "MANE" => ("mane", K::Mane),
+            "MANE_SELECT" => ("mane_select", K::OptText(O::ManeSelect)),
+            "MANE_PLUS_CLINICAL" => ("mane_plus_clinical", K::OptText(O::ManePlusClinical)),
+            "TSL" => ("tsl", K::OptText(O::Tsl)),
+            "GENCODE_PRIMARY" => ("gencode_primary", K::BoolFlag(B::GencodePrimary)),
+            "APPRIS" => ("appris", K::ScratchScalar(field, false)),
+            "CCDS" => ("ccds", K::OptText(O::Ccds)),
+            "ENSP" => ("protein_id", K::OptText(O::ProteinId)),
+            "SWISSPROT" => ("swissprot", K::ScratchArray(field, false)),
+            "TREMBL" => ("trembl", K::ScratchArray(field, false)),
+            "UNIPARC" => ("uniparc", K::ScratchArray(field, false)),
+            "UNIPROT_ISOFORM" => ("uniprot_isoform", K::ScratchArray(field, false)),
+            "RefSeq" => ("refseq_transcript_ids", K::ScratchArray(field, false)),
+            "REFSEQ_MATCH" => ("refseq_match", K::ScratchArray(field, false)),
+            "REFSEQ_OFFSET" => ("refseq_offset", K::ScratchScalar(field, false)),
+            "SOURCE" => ("source", K::ScratchScalar(field, false)),
+            "GIVEN_REF" => ("given_ref", K::ScratchScalar(field, true)),
+            "USED_REF" => ("used_ref", K::ScratchScalar(field, true)),
+            "BAM_EDIT" => ("bam_edit", K::ScratchScalar(field, false)),
+            "GENE_PHENO" => ("gene_pheno", K::BoolFlag(B::GenePheno)),
+            "SIFT" => (
+                "sift_prediction",
+                K::Prediction(PredictionTool::Sift, "sift_score"),
+            ),
+            "PolyPhen" => (
+                "polyphen_prediction",
+                K::Prediction(PredictionTool::PolyPhen, "polyphen_score"),
+            ),
+            "EXON" => ("exon", K::OptText(O::Exon)),
+            "INTRON" => ("intron", K::OptText(O::Intron)),
+            "DOMAINS" => ("domains", K::Domains),
+            "miRNA" => ("mirna", K::ScratchArray(field, true)),
+            "HGVSc" => ("hgvsc", K::OptText(O::Hgvsc)),
+            "HGVSp" => ("hgvsp", K::Hgvsp),
+            "HGVS_OFFSET" => ("hgvs_offset", K::ScratchScalar(field, false)),
+            "HGVSg" => ("hgvsg", K::ScratchScalar(field, false)),
+            "SHIFT_LENGTH" => ("shift_length", K::ScratchScalar(field, false)),
+            "MOTIF_NAME" => ("motif_name", K::ScratchScalar(field, false)),
+            "MOTIF_POS" => ("motif_pos", K::ScratchScalar(field, false)),
+            "HIGH_INF_POS" => ("high_inf_pos", K::ScratchScalar(field, false)),
+            "MOTIF_SCORE_CHANGE" => ("motif_score_change", K::ScratchScalar(field, false)),
+            "TRANSCRIPTION_FACTORS" => ("transcription_factors", K::TranscriptionFactors),
+            "CELL_TYPE" => ("cell_type", K::CellType),
+            _ => return None,
+        };
+        Some(Self::new(name, kind))
+    }
+}
+
+fn build_streamable_plugins(
+    plugin_fields: &[String],
+    options: &FieldOptions,
+    flag_fields: &[&'static str],
+    vf_level_fields: &[&'static str],
+    row_keys: &[JsonKeySpec],
+) -> FxHashMap<Box<str>, StreamablePluginKey> {
+    let mut lower_counts: FxHashMap<String, usize> = FxHashMap::default();
+    for p in plugin_fields {
+        *lower_counts.entry(p.to_lowercase()).or_insert(0) += 1;
+    }
+    let mut map = FxHashMap::default();
+    for p in plugin_fields {
+        let name = p.as_str();
+        if DEFAULT_OUTPUT_COLS.contains(&name)
+            || flag_fields.contains(&name)
+            || vf_level_fields.contains(&name)
+            || fields::colocated_field(name)
+            || frequency::frequency_column(name).is_some()
+            || SPLICEVAULT_FIELDS.contains(&name)
+            || SPLICEAI_FIELDS.contains(&name)
+            || name.starts_with(ALPHAMISSENSE_FIELD_PREFIX)
+            || fields::plugin_value_is_a_list(name)
+            || fields::dash_is_a_value(name)
+            || matches!(
+                name,
+                "5UTR_annotation"
+                    | "DOMAINS"
+                    | "GA4GH_VRS"
+                    | "SIFT"
+                    | "PolyPhen"
+                    | "CELL_TYPE"
+                    | "FLAGS"
+                    | "MANE"
+                    | "RefSeq"
+                    | "REFSEQ_MATCH"
+                    | "SWISSPROT"
+                    | "TREMBL"
+                    | "UNIPARC"
+                    | "UNIPROT_ISOFORM"
+                    | "miRNA"
+                    | "TRANSCRIPTION_FACTORS"
+                    | "Feature_type"
+                    | "NEAREST"
+                    | "Feature"
+                    | "cDNA_position"
+                    | "CDS_position"
+                    | "Protein_position"
+                    | "REF_ALLELE"
+                    | "SOURCE"
+                    | "BAM_EDIT"
+                    | "OverlapBP"
+                    | "OverlapPC"
+            )
+        {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        if lower_counts.get(&lower).copied().unwrap_or(0) > 1
+            || renamed_key(&lower).is_some()
+            || row_keys.iter().any(|k| k.name == lower)
+            || matches!(
+                lower.as_str(),
+                "seq_region_name"
+                    | "id"
+                    | "gene_id"
+                    | "gene_symbol"
+                    | "transcript_id"
+                    | "regulatory_feature_id"
+                    | "motif_feature_id"
+                    | "intergenic_id"
+                    | "consequence_terms"
+                    | "location"
+                    | "variant_allele"
+                    | "alphamissense"
+                    | "spliceai"
+                    | "splicevault"
+            )
+            // Exclude keys whose lower-cased name could fall inside one of the
+            // multi-key emitter spans in `write_consequence_fast`.
+            || (lower.as_str() >= "cdna_end" && lower.as_str() <= "cdna_start")
+            || (lower.as_str() >= "cds_end" && lower.as_str() <= "cds_start")
+            || (lower.as_str() >= "polyphen_prediction" && lower.as_str() <= "polyphen_score")
+            || (lower.as_str() >= "sift_prediction" && lower.as_str() <= "sift_score")
+            // Also keep keys whose lower-cased name requires JSON escaping on
+            // the slower `serde_json` path so `JsonBuf::write_key` writes raw
+            // bytes verbatim.
+            || lower
+                .bytes()
+                .any(|b| b == b'"' || b == b'\\' || b < 0x20)
+        {
+            continue;
+        }
+        let row_kind_mask = fields::plugin_row_kind_mask(options, name);
+        map.insert(
+            Box::from(name),
+            StreamablePluginKey {
+                json_key: lower.into_boxed_str(),
+                row_kind_mask,
+                empty_is_string: name.starts_with("GWAS_")
+                    || matches!(name, "DownstreamProtein" | "AA"),
+            },
+        );
+    }
+    map
+}
+
+fn build_row_keys(
+    options: &FieldOptions,
+    flag_fields: &[&'static str],
+    vf_level_fields: &[&'static str],
+) -> Vec<JsonKeySpec> {
+    use JsonKeyKind as K;
+    use OptTextField as O;
+    let mut keys = vec![
+        JsonKeySpec::new("variant_allele", K::VariantAllele),
+        JsonKeySpec::new("gene_id", K::GeneId),
+        JsonKeySpec::new("motif_feature_id", K::FeatureId(FeatureType::MotifFeature)),
+        JsonKeySpec::new(
+            "regulatory_feature_id",
+            K::FeatureId(FeatureType::RegulatoryFeature),
+        ),
+        JsonKeySpec::new("transcript_id", K::FeatureId(FeatureType::Transcript)),
+        JsonKeySpec::new("consequence_terms", K::ConsequenceTerms),
+        JsonKeySpec::new("cdna_end", K::CoordPair(CoordKind::Cdna, "cdna_start")),
+        JsonKeySpec::new("cds_end", K::CoordPair(CoordKind::Cds, "cds_start")),
+        JsonKeySpec::new("protein_end", K::ProteinBound(false)),
+        JsonKeySpec::new("protein_start", K::ProteinBound(true)),
+        JsonKeySpec::new("amino_acids", K::OptText(O::AminoAcids)),
+        JsonKeySpec::new("codons", K::OptText(O::Codons)),
+    ];
+    if options.shift_genomic {
+        keys.push(JsonKeySpec::new("location", K::Location));
+    }
+    for &field in flag_fields {
+        if vf_level_fields.contains(&field) || fields::colocated_field(field) {
+            continue;
+        }
+        if let Some(key) = JsonKeySpec::from_flag_field(field) {
+            keys.push(key);
+        }
+    }
+    keys.sort_unstable_by_key(|k| k.name);
+    keys.dedup();
+    keys
+}
+
+/// Compact direct-to-`Vec<u8>` JSON writer matching `serde_json::CompactFormatter`
+/// byte for byte.
+struct JsonBuf<'a>(&'a mut Vec<u8>);
+
+impl JsonBuf<'_> {
+    #[inline]
+    fn write_key(&mut self, key: &str, has_key: &mut bool) {
+        if *has_key {
+            self.0.push(b',');
+        } else {
+            *has_key = true;
+        }
+        self.0.push(b'"');
+        self.0.extend_from_slice(key.as_bytes());
+        self.0.extend_from_slice(b"\":");
+    }
+
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        self.0.push(b'"');
+        self.write_str_contents(s);
+        self.0.push(b'"');
+    }
+
+    #[inline]
+    fn write_str_contents(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            let esc: &[u8] = match b {
+                b'"' => b"\\\"",
+                b'\\' => b"\\\\",
+                0x08 => b"\\b",
+                0x09 => b"\\t",
+                0x0a => b"\\n",
+                0x0c => b"\\f",
+                0x0d => b"\\r",
+                0x00..=0x1f => {
+                    if start < i {
+                        self.0.extend_from_slice(&bytes[start..i]);
+                    }
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    self.0.extend_from_slice(&[
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(b >> 4) as usize],
+                        HEX[(b & 0x0f) as usize],
+                    ]);
+                    start = i + 1;
+                    continue;
+                }
+                _ => continue,
+            };
+            if start < i {
+                self.0.extend_from_slice(&bytes[start..i]);
+            }
+            self.0.extend_from_slice(esc);
+            start = i + 1;
+        }
+        if start < bytes.len() {
+            self.0.extend_from_slice(&bytes[start..]);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        vep_core::variant::push_decimal(self.0, v);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, v: i64) {
+        if v < 0 {
+            self.0.push(b'-');
+        }
+        vep_core::variant::push_decimal(self.0, v.unsigned_abs());
+    }
+
+    #[inline]
+    fn write_f64(&mut self, f: f64) {
+        let _ = serde_json::to_writer(&mut *self.0, &f);
+    }
+
+    /// Writes `val` as a JSON number if [`parse_perl_number`] admits it (or `1`
+    /// for `"YES"` when `yes_is_one` is true), otherwise as an escaped JSON
+    /// string.
+    fn write_numberified(&mut self, val: &str, yes_is_one: bool) {
+        if yes_is_one && val == "YES" {
+            self.0.push(b'1');
+            return;
+        }
+        match parse_perl_number(val) {
+            Some(ParsedNumber::Int(i)) => self.write_i64(i),
+            Some(ParsedNumber::Uint(u)) => self.write_u64(u),
+            Some(ParsedNumber::Float(f)) => self.write_f64(f),
+            None => self.write_str(val),
+        }
+    }
+
+    #[inline]
+    fn write_exempt_str(&mut self, val: &str, yes_is_one: bool) {
+        if yes_is_one && val == "YES" {
+            self.0.push(b'1');
+        } else {
+            self.write_str(val);
+        }
+    }
+
+    #[inline]
+    fn write_opt_numberified(&mut self, key: &str, val: Option<&str>, has_key: &mut bool) {
+        if let Some(v) = val.filter(|v| !v.is_empty() && *v != "-") {
+            self.write_key(key, has_key);
+            self.write_numberified(v, true);
+        }
+    }
+
+    #[inline]
+    fn write_prediction_score(
+        &mut self,
+        pred_key: &str,
+        score_key: &str,
+        val: Option<&str>,
+        has_key: &mut bool,
+    ) {
+        if let Some(v) = val.filter(|v| !v.is_empty() && *v != "-") {
+            let (prediction, score) = parse_prediction_score(v);
+            if let Some(prediction) = prediction {
+                self.write_key(pred_key, has_key);
+                self.write_str(prediction);
+            }
+            if let Some(score) = score {
+                self.write_key(score_key, has_key);
+                self.write_numberified(score, false);
+            }
+        }
+    }
+
+    #[inline]
+    fn write_str_array<'a>(&mut self, items: impl IntoIterator<Item = &'a str>) {
+        self.0.push(b'[');
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                self.0.push(b',');
+            }
+            self.write_str(item);
+        }
+        self.0.push(b']');
+    }
+
+    #[inline]
+    fn write_numberified_array<'a>(&mut self, items: impl IntoIterator<Item = &'a str>) {
+        self.0.push(b'[');
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                self.0.push(b',');
+            }
+            self.write_numberified(item, false);
+        }
+        self.0.push(b']');
+    }
+
+    #[inline]
+    fn write_colon_pair_array<'a>(&mut self, items: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        self.0.push(b'[');
+        for (i, (lhs, rhs)) in items.into_iter().enumerate() {
+            if i > 0 {
+                self.0.push(b',');
+            }
+            self.0.push(b'"');
+            self.write_str_contents(lhs);
+            self.0.push(b':');
+            self.write_str_contents(rhs);
+            self.0.push(b'"');
+        }
+        self.0.push(b']');
+    }
+
+    fn write_split_str_array(&mut self, value: &str, empty_is_null: bool) {
+        if !empty_is_null {
+            self.write_str_array(value.split(','));
+            return;
+        }
+        self.0.push(b'[');
+        for (i, element) in value.split(',').enumerate() {
+            if i > 0 {
+                self.0.push(b',');
+            }
+            if element.is_empty() {
+                self.0.extend_from_slice(b"null");
+            } else {
+                self.write_str(element);
+            }
+        }
+        self.0.push(b']');
+    }
+}
+
+#[inline]
+fn scratch_str(scratch: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(scratch) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(_) => String::from_utf8_lossy(scratch),
+    }
+}
+
+#[inline]
+fn write_position_literal(jb: &mut JsonBuf<'_>, key: &str, literal: &str, has_key: &mut bool) {
+    match parse_position_literal(literal) {
+        Some(PositionLiteral::Number(n)) => {
+            jb.write_key(key, has_key);
+            jb.write_u64(n);
+        }
+        Some(PositionLiteral::WithTotal(s)) => {
+            jb.write_key(key, has_key);
+            jb.write_str(s);
+        }
+        None => {}
+    }
+}
+
+fn write_vrs_object(jb: &mut JsonBuf<'_>, vrs: &vep_core::spdi::VrsAllele) {
+    jb.0.extend_from_slice(b"{\"location\":{\"interval\":{\"end\":");
+    jb.write_u64(vrs.end);
+    jb.0.extend_from_slice(b",\"start\":");
+    jb.write_u64(vrs.start);
+    jb.0.extend_from_slice(b",\"type\":\"SimpleInterval\"},\"sequence_id\":\"refseq:");
+    jb.write_str_contents(&vrs.sequence_id);
+    jb.0.extend_from_slice(b"\",\"type\":\"SequenceLocation\"},\"state\":{\"sequence\":");
+    jb.write_str(&vrs.sequence);
+    jb.0.extend_from_slice(b",\"type\":\"SequenceState\"},\"type\":\"Allele\"}");
+}
+
+fn write_vf_scalar_field(
+    jb: &mut JsonBuf<'_>,
+    scratch: &mut Vec<u8>,
+    key: &str,
+    name: &str,
+    first: &InputVariant,
+    options: &FieldOptions,
+    has_key: &mut bool,
+) {
+    if !options.custom_sources.is_empty()
+        && fields::value_comes_from_a_custom_source(name, first, None, options)
+    {
+        return;
+    }
+    scratch.clear();
+    fields::write_field_value_without_custom_pushes(scratch, name, first, None, options, ",");
+    if scratch.is_empty() {
+        return;
+    }
+    let text = scratch_str(scratch);
+    jb.write_key(key, has_key);
+    jb.write_numberified(&text, false);
+}
+
+fn write_colocated_variant(
+    jb: &mut JsonBuf<'_>,
+    cv: &vep_core::variant::ColocatedVariant,
+    allele_string: &str,
+    groups: &FrequencyGroups,
+) {
+    let has_other_columns = cv.frequency_strings.iter().any(|(column, value)| {
+        !FREQ_FIELDS.contains(&column.as_str()) && (value.as_str() != "0" || column.contains("af"))
+    });
+    if has_other_columns {
+        let obj = colocated_variant_object(cv, allele_string, groups);
+        let _ = serde_json::to_writer(&mut *jb.0, &obj);
+        return;
+    }
+    jb.0.push(b'{');
+    let mut has_key = false;
+    if let Some(s) = cv.allele_string.as_deref().filter(|s| perl_true(s)) {
+        jb.write_key("allele_string", &mut has_key);
+        jb.write_numberified(s, false);
+    }
+    if let Some(terms) = cv.clin_sig_terms() {
+        jb.write_key("clin_sig", &mut has_key);
+        jb.write_numberified_array(terms);
+    }
+    if let Some(clinvar) = cv.clinvar.as_deref() {
+        for (key, value) in [
+            ("clin_sig_allele", &clinvar.clin_sig_allele),
+            ("clin_sig_ref_allele", &clinvar.clin_sig_ref_allele),
+            ("clinvar_somatic_classification", &clinvar.clinical_impact),
+        ] {
+            if let Some(v) = value.as_deref().filter(|v| perl_true(v)) {
+                jb.write_key(key, &mut has_key);
+                jb.write_numberified(v, false);
+            }
+        }
+    }
+    jb.write_key("end", &mut has_key);
+    jb.write_u64(cv.end);
+    if !cv.frequency_strings.is_empty() {
+        let freq_checkpoint = jb.0.len();
+        let had_key = has_key;
+        jb.write_key("frequencies", &mut has_key);
+        jb.0.push(b'{');
+        let mut wrote_any_allele = false;
+        let mut emit_allele = |jb: &mut JsonBuf<'_>, row_allele: &str| {
+            let allele_checkpoint = jb.0.len();
+            if wrote_any_allele {
+                jb.0.push(b',');
+            }
+            jb.write_str(row_allele);
+            jb.0.extend_from_slice(b":{");
+            let mut wrote_any_pop = false;
+            for &(col, json_name) in JSON_FREQ_FIELDS {
+                if let Some(value) = frequency::reported_frequency(cv, col, row_allele, groups) {
+                    jb.write_key(json_name, &mut wrote_any_pop);
+                    match value {
+                        frequency::Frequency::Stored(text) => jb.write_numberified(&text, false),
+                        frequency::Frequency::Remainder(rem) => {
+                            jb.write_numberified(&perl_number_string(rem), false);
+                        }
+                    }
+                }
+            }
+            if wrote_any_pop {
+                jb.0.push(b'}');
+                wrote_any_allele = true;
+            } else {
+                jb.0.truncate(allele_checkpoint);
+            }
+        };
+        let mut alt_iter = allele_string.split('/').skip(1);
+        if let Some(first_alt) = alt_iter.next() {
+            if let Some(second_alt) = alt_iter.next() {
+                let mut alts: Vec<&str> = Vec::with_capacity(4);
+                alts.push(first_alt);
+                alts.push(second_alt);
+                alts.extend(alt_iter);
+                alts.sort_unstable();
+                alts.dedup();
+                for row_allele in alts {
+                    emit_allele(jb, row_allele);
+                }
+            } else {
+                emit_allele(jb, first_alt);
+            }
+        }
+        if wrote_any_allele {
+            jb.0.push(b'}');
+        } else {
+            jb.0.truncate(freq_checkpoint);
+            has_key = had_key;
+        }
+    }
+    jb.write_key("id", &mut has_key);
+    jb.write_str(&cv.id);
+    if cv.phenotype {
+        jb.write_key("phenotype_or_disease", &mut has_key);
+        jb.0.push(b'1');
+    }
+    if let Some(ids) = cv.pubmed_ids() {
+        jb.write_key("pubmed", &mut has_key);
+        jb.write_numberified_array(ids);
+    }
+    if let Some(chr) = &cv.chr {
+        jb.write_key("seq_region_name", &mut has_key);
+        jb.write_str(chr);
+    }
+    if cv.somatic {
+        jb.write_key("somatic", &mut has_key);
+        jb.0.push(b'1');
+    }
+    jb.write_key("start", &mut has_key);
+    jb.write_u64(cv.start);
+    jb.write_key("strand", &mut has_key);
+    jb.write_i64(cv.strand as i64);
+    if let Some(synonyms) = cv.synonyms().filter(|s| perl_true(s)) {
+        jb.write_key("var_synonyms", &mut has_key);
+        let _ = serde_json::to_writer(&mut *jb.0, &var_synonyms_by_source(synonyms));
+    }
+    jb.0.push(b'}');
+}
+
+impl JsonOutputFormatter {
+    /// Streams the compact JSON object for `record` directly into `out`,
+    /// byte-identical to `serde_json::to_string(&self.format_record_value(record))`.
+    /// Always leaves `rows` in the same state as `fields::record_rows_into(record, rows)`.
+    /// Returns `false` without appending when the record produces no line
+    /// (empty record or oversize SV).
+    #[doc(hidden)]
+    pub fn append_record_bytes<'a>(
+        &self,
+        out: &mut Vec<u8>,
+        record: &[&'a InputVariant],
+        rows: &mut Vec<fields::Row<'a>>,
+    ) -> bool {
+        if record.is_empty() {
+            rows.clear();
+            return false;
+        }
+        if record.iter().any(|v| v.oversize_sv) {
+            fields::record_rows_into(record, rows);
+            return false;
+        }
+        let first = record[0];
+        let mut jb = JsonBuf(out);
+        if record.iter().any(|v| v.vep_skip) {
+            fields::record_rows_into(record, rows);
+            jb.0.push(b'{');
+            let mut has_key = false;
+            if let Some(raw) = &first.raw_input {
+                jb.write_key("input", &mut has_key);
+                jb.write_str(raw);
+            }
+            jb.write_key("vep_rs_version", &mut has_key);
+            jb.write_str(fields::VEP_RS_VERSION);
+            jb.0.push(b'}');
+            return true;
+        }
+
+        fields::record_rows_into(record, rows);
+        let mut most_severe: Option<Consequence> = None;
+        let mut has_intergenic = false;
+        let mut has_motif = false;
+        let mut has_regulatory = false;
+        let mut has_transcript = false;
+        for &(variant, tc) in rows.iter() {
+            if tc.is_none() && variant.summary_terms.as_ref().is_some_and(|t| t.is_empty()) {
+                continue;
+            }
+            match tc {
+                Some(tc) => {
+                    for &c in &tc.consequences {
+                        if most_severe.is_none_or(|best| c.rank() < best.rank()) {
+                            most_severe = Some(c);
+                        }
+                    }
+                    match tc.feature_type {
+                        FeatureType::Transcript => has_transcript = true,
+                        FeatureType::RegulatoryFeature => has_regulatory = true,
+                        FeatureType::MotifFeature => has_motif = true,
+                    }
+                }
+                None => {
+                    let c = intergenic_consequence(variant);
+                    if most_severe.is_none_or(|best| c.rank() < best.rank()) {
+                        most_severe = Some(c);
+                    }
+                    has_intergenic = true;
+                }
+            }
+        }
+
+        let string_source = record
+            .iter()
+            .find(|v| !v.is_single_breakend)
+            .copied()
+            .unwrap_or(first);
+        let allele_string = string_source.working_allele_str();
+        let mut scratch: Vec<u8> = Vec::new();
+
+        jb.0.push(b'{');
+        let mut has_key = false;
+
+        // 1. allele_string
+        jb.write_key("allele_string", &mut has_key);
+        jb.write_str(allele_string);
+
+        // 2. ambiguity
+        if self.options.ambiguity {
+            write_vf_scalar_field(
+                &mut jb,
+                &mut scratch,
+                "ambiguity",
+                "AMBIGUITY",
+                first,
+                &self.options,
+                &mut has_key,
+            );
+        }
+
+        // 3. assembly_name
+        if let Some(asm) = &self.assembly {
+            jb.write_key("assembly_name", &mut has_key);
+            jb.write_str(asm);
+        }
+
+        // 4. check_ref
+        if self.options.dont_skip {
+            write_vf_scalar_field(
+                &mut jb,
+                &mut scratch,
+                "check_ref",
+                "CHECK_REF",
+                first,
+                &self.options,
+                &mut has_key,
+            );
+        }
+
+        // 5. colocated_structural_variants
+        if self.options.check_svs && !first.overlapping_svs.is_empty() {
+            jb.write_key("colocated_structural_variants", &mut has_key);
+            jb.write_numberified_array(first.overlapping_svs.iter().map(String::as_str));
+        }
+
+        // 6. colocated_variants
+        if !first.colocated_variants.is_empty() {
+            let groups = self.options.frequency_groups().for_json();
+            jb.write_key("colocated_variants", &mut has_key);
+            jb.0.push(b'[');
+            for (i, cv) in first.colocated_variants.iter().enumerate() {
+                if i > 0 {
+                    jb.0.push(b',');
+                }
+                write_colocated_variant(&mut jb, cv, allele_string, &groups);
+            }
+            jb.0.push(b']');
+        }
+
+        // 7. custom_annotations
+        if record.iter().any(|v| !v.custom_annotations.is_empty()) {
+            if let Some(custom) = custom_annotations_object(record) {
+                jb.write_key("custom_annotations", &mut has_key);
+                let _ = serde_json::to_writer(&mut *jb.0, &custom);
+            }
+        }
+
+        // 8. end
+        jb.write_key("end", &mut has_key);
+        jb.write_u64(first.original_end.unwrap_or(first.end));
+
+        // 9. id
+        jb.write_key("id", &mut has_key);
+        if let Some(id) = first.id.as_deref().filter(|id| perl_true(id)) {
+            jb.write_str(id);
+        } else {
+            jb.write_str(&first.variation_name());
+        }
+
+        // 10. ind
+        if self.options.individual {
+            write_vf_scalar_field(
+                &mut jb,
+                &mut scratch,
+                "ind",
+                "IND",
+                first,
+                &self.options,
+                &mut has_key,
+            );
+        }
+
+        // 11. input
+        if let Some(raw) = &first.raw_input {
+            jb.write_key("input", &mut has_key);
+            jb.write_str(raw);
+        }
+
+        // 12. intergenic_consequences
+        if has_intergenic {
+            jb.write_key("intergenic_consequences", &mut has_key);
+            jb.0.push(b'[');
+            let mut first_entry = true;
+            for &(variant, tc) in rows.iter() {
+                if tc.is_some() || variant.summary_terms.as_ref().is_some_and(|t| t.is_empty()) {
+                    continue;
+                }
+                if !first_entry {
+                    jb.0.push(b',');
+                }
+                first_entry = false;
+                self.write_consequence_row(&mut jb, &mut scratch, variant, None);
+            }
+            jb.0.push(b']');
+        }
+
+        // 13. minimised
+        if self.options.minimal {
+            write_vf_scalar_field(
+                &mut jb,
+                &mut scratch,
+                "minimised",
+                "MINIMISED",
+                first,
+                &self.options,
+                &mut has_key,
+            );
+        }
+
+        // 14. most_severe_consequence
+        jb.write_key("most_severe_consequence", &mut has_key);
+        let most_severe_str = most_severe
+            .map(|c| self.options.terms.term(c))
+            .unwrap_or("?");
+        jb.write_str(most_severe_str);
+
+        // 15. motif_feature_consequences
+        if has_motif {
+            self.write_feature_bucket(
+                &mut jb,
+                &mut scratch,
+                "motif_feature_consequences",
+                FeatureType::MotifFeature,
+                rows,
+                &mut has_key,
+            );
+        }
+
+        // 16. nearest
+        if let Some(nearest) = &first.nearest {
+            jb.write_key("nearest", &mut has_key);
+            jb.write_str_array(nearest.iter().map(String::as_str));
+        }
+
+        // 17. regulatory_feature_consequences
+        if has_regulatory {
+            self.write_feature_bucket(
+                &mut jb,
+                &mut scratch,
+                "regulatory_feature_consequences",
+                FeatureType::RegulatoryFeature,
+                rows,
+                &mut has_key,
+            );
+        }
+
+        // 18. seq_region_name
+        jb.write_key("seq_region_name", &mut has_key);
+        jb.write_str(&first.original_chr);
+
+        // 19. start
+        jb.write_key("start", &mut has_key);
+        jb.write_u64(first.original_start.unwrap_or(first.start));
+
+        // 20. strand
+        jb.write_key("strand", &mut has_key);
+        jb.write_i64(first.strand.as_i8() as i64);
+
+        // 21. transcript_consequences
+        if has_transcript {
+            self.write_feature_bucket(
+                &mut jb,
+                &mut scratch,
+                "transcript_consequences",
+                FeatureType::Transcript,
+                rows,
+                &mut has_key,
+            );
+        }
+
+        // 22. variant_class
+        if self.options.variant_class {
+            write_vf_scalar_field(
+                &mut jb,
+                &mut scratch,
+                "variant_class",
+                "VARIANT_CLASS",
+                first,
+                &self.options,
+                &mut has_key,
+            );
+        }
+
+        // 23. vep_rs_version
+        jb.write_key("vep_rs_version", &mut has_key);
+        jb.write_str(fields::VEP_RS_VERSION);
+
+        // 24. zyg
+        if self.options.individual || self.options.individual_zyg {
+            match &first.sample_zygosities {
+                Some(samples) => {
+                    if !samples.entries.is_empty() {
+                        jb.write_key("zyg", &mut has_key);
+                        jb.write_colon_pair_array(
+                            samples
+                                .entries
+                                .iter()
+                                .map(|s| (s.sample.as_ref(), s.zygosity.label())),
+                        );
+                    }
+                }
+                None => {
+                    write_vf_scalar_field(
+                        &mut jb,
+                        &mut scratch,
+                        "zyg",
+                        "ZYG",
+                        first,
+                        &self.options,
+                        &mut has_key,
+                    );
+                }
+            }
+        }
+
+        jb.0.push(b'}');
+        true
+    }
+
+    fn write_feature_bucket(
+        &self,
+        jb: &mut JsonBuf<'_>,
+        scratch: &mut Vec<u8>,
+        key: &str,
+        kind: FeatureType,
+        rows: &[fields::Row<'_>],
+        has_key: &mut bool,
+    ) {
+        jb.write_key(key, has_key);
+        jb.0.push(b'[');
+        let mut first_entry = true;
+        for &(variant, tc) in rows {
+            let Some(row) = tc else {
+                continue;
+            };
+            if row.feature_type != kind {
+                continue;
+            }
+            if !first_entry {
+                jb.0.push(b',');
+            }
+            first_entry = false;
+            self.write_consequence_row(jb, scratch, variant, Some(row));
+        }
+        jb.0.push(b']');
+    }
+
+    fn write_consequence_row<'a>(
+        &'a self,
+        jb: &mut JsonBuf<'_>,
+        scratch: &mut Vec<u8>,
+        variant: &'a InputVariant,
+        tc: Option<&'a TranscriptConsequence>,
+    ) {
+        if let (None, Some(terms)) = (tc, &variant.summary_terms) {
+            jb.0.extend_from_slice(b"{\"consequence_terms\":");
+            jb.write_str_array(rendered_terms(terms, self.options.terms, true));
+            jb.0.push(b'}');
+            return;
+        }
+        let unflagged_bam_edit =
+            !self.options.bam_edited && tc.is_some_and(|x| x.bam_edit_status.is_some());
+        let can_stream_base = !self.has_unflagged_empty_plugin_field
+            && variant.plugin_records.is_empty()
+            && variant.custom_annotations.is_empty()
+            && !variant.is_structural
+            && !unflagged_bam_edit
+            && variant.plugin_empty_strings.is_empty()
+            && tc.is_none_or(|x| x.plugin_empty_strings.is_empty());
+        if !can_stream_base {
+            let obj = self.consequence_object(variant, tc);
+            let _ = serde_json::to_writer(&mut *jb.0, &obj);
+            return;
+        }
+        let has_var_plugins = !variant.plugin_data.is_empty();
+        let has_row_plugins = tc.is_some_and(|x| !x.plugin_data.is_empty());
+        if !has_var_plugins && !has_row_plugins {
+            self.write_consequence_fast(jb, scratch, variant, tc, &[]);
+            return;
+        }
+        let mut stack_entries: [(&str, &str, bool); 24] = [("", "", false); 24];
+        let mut stack_len = 0usize;
+        let mut heap_entries: Vec<(&str, &str, bool)> = Vec::new();
+        let mut use_heap = false;
+        let mut push_or_replace = |k: &'a str, v: &'a str, empty_is_str: bool, replace: bool| {
+            if use_heap {
+                if replace {
+                    if let Some(slot) = heap_entries.iter_mut().find(|(ek, _, _)| *ek == k) {
+                        slot.1 = v;
+                        slot.2 = empty_is_str;
+                        return;
+                    }
+                }
+                heap_entries.push((k, v, empty_is_str));
+            } else {
+                if replace {
+                    if let Some(slot) = stack_entries[..stack_len]
+                        .iter_mut()
+                        .find(|(ek, _, _)| *ek == k)
+                    {
+                        slot.1 = v;
+                        slot.2 = empty_is_str;
+                        return;
+                    }
+                }
+                if stack_len < stack_entries.len() {
+                    stack_entries[stack_len] = (k, v, empty_is_str);
+                    stack_len += 1;
+                } else {
+                    heap_entries.reserve(stack_len + 8);
+                    heap_entries.extend_from_slice(&stack_entries[..stack_len]);
+                    heap_entries.push((k, v, empty_is_str));
+                    use_heap = true;
+                }
+            }
+        };
+        if has_var_plugins {
+            let kind = RowKind::of_row(tc.map(|x| x.feature_type));
+            let kind_bit = fields::row_kind_bit(kind);
+            let check_intergenic_keys =
+                kind != RowKind::Intergenic && !variant.intergenic_row_plugin_keys.is_empty();
+            for (k, v) in &variant.plugin_data {
+                let Some(meta) = self.streamable_plugins.get(k.as_str()) else {
+                    let obj = self.consequence_object(variant, tc);
+                    let _ = serde_json::to_writer(&mut *jb.0, &obj);
+                    return;
+                };
+                if (meta.row_kind_mask & kind_bit) != 0
+                    && (!check_intergenic_keys
+                        || !variant.intergenic_row_plugin_keys.iter().any(|ik| ik == k))
+                {
+                    push_or_replace(
+                        meta.json_key.as_ref(),
+                        v.as_str(),
+                        meta.empty_is_string,
+                        false,
+                    );
+                }
+            }
+        }
+        if let Some(row) = tc {
+            for (k, v) in &row.plugin_data {
+                let Some(meta) = self.streamable_plugins.get(k.as_str()) else {
+                    let obj = self.consequence_object(variant, tc);
+                    let _ = serde_json::to_writer(&mut *jb.0, &obj);
+                    return;
+                };
+                push_or_replace(
+                    meta.json_key.as_ref(),
+                    v.as_str(),
+                    meta.empty_is_string,
+                    has_var_plugins,
+                );
+            }
+        }
+        let mut stack_out: [(&str, &str); 24] = [("", ""); 24];
+        let mut heap_out: Vec<(&str, &str)> = Vec::new();
+        let slice: &mut [(&str, &str)] = if use_heap {
+            heap_out.extend(
+                heap_entries
+                    .iter()
+                    .filter(|&&(_, v, empty_is_str)| (empty_is_str || !v.is_empty()) && v != "-")
+                    .map(|&(k, v, _)| (k, v)),
+            );
+            heap_out.sort_unstable_by_key(|&(k, _)| k);
+            &mut heap_out
+        } else {
+            let mut w = 0usize;
+            for &(k, v, empty_is_str) in &stack_entries[..stack_len] {
+                if (empty_is_str || !v.is_empty()) && v != "-" {
+                    stack_out[w] = (k, v);
+                    w += 1;
+                }
+            }
+            let s = &mut stack_out[..w];
+            s.sort_unstable_by_key(|&(k, _)| k);
+            s
+        };
+        self.write_consequence_fast(jb, scratch, variant, tc, slice);
+    }
+
+    fn write_consequence_fast(
+        &self,
+        jb: &mut JsonBuf<'_>,
+        scratch: &mut Vec<u8>,
+        variant: &InputVariant,
+        tc: Option<&TranscriptConsequence>,
+        row_plugins: &[(&str, &str)],
+    ) {
+        jb.0.push(b'{');
+        let mut has_key = false;
+        let mut pi = 0usize;
+        for &JsonKeySpec { name, kind } in &self.row_keys {
+            while pi < row_plugins.len() && row_plugins[pi].0 < name {
+                let (pk, pv) = row_plugins[pi];
+                jb.write_key(pk, &mut has_key);
+                jb.write_numberified(pv, true);
+                pi += 1;
+            }
+            match kind {
+                JsonKeyKind::AlleleNum => {
+                    jb.write_key(name, &mut has_key);
+                    jb.write_u64(u64::from(
+                        variant
+                            .allele_num
+                            .unwrap_or(variant.allele_index as u32 + 1),
+                    ));
+                }
+                JsonKeyKind::OptText(field) => {
+                    let owned;
+                    let val: Option<&str> = match field {
+                        OptTextField::AminoAcids => tc.and_then(|x| x.amino_acids.as_deref()),
+                        OptTextField::Biotype => (self.options.biotype
+                            || tc
+                                .is_some_and(|x| x.feature_type == FeatureType::RegulatoryFeature))
+                        .then(|| tc.and_then(|x| x.biotype()))
+                        .flatten(),
+                        OptTextField::Ccds => tc.and_then(|x| x.ccds()),
+                        OptTextField::Codons => tc.and_then(|x| x.codons.as_deref()),
+                        OptTextField::Exon => tc.and_then(|x| x.exon.as_deref()),
+                        OptTextField::GeneSymbolSource => tc.and_then(|x| x.gene_symbol_source()),
+                        OptTextField::HgncId => tc.and_then(|x| x.hgnc_id()),
+                        OptTextField::Hgvsc => self
+                            .options
+                            .hgvs
+                            .then(|| tc.and_then(|x| x.hgvsc.as_deref()))
+                            .flatten(),
+                        OptTextField::Intron => tc.and_then(|x| x.intron.as_deref()),
+                        OptTextField::ManePlusClinical => tc
+                            .and_then(|x| x.mane_plus_clinical())
+                            .filter(|v| perl_true(v)),
+                        OptTextField::ManeSelect => {
+                            tc.and_then(|x| x.mane_select()).filter(|v| perl_true(v))
+                        }
+                        OptTextField::ProteinId => {
+                            owned = tc.and_then(|x| x.protein_id());
+                            owned.as_deref()
+                        }
+                        OptTextField::Tsl => tc.and_then(|x| x.tsl()),
+                    };
+                    jb.write_opt_numberified(name, val, &mut has_key);
+                }
+                JsonKeyKind::BoolFlag(flag) => {
+                    let set = match flag {
+                        BoolFlagField::Canonical => tc.is_some_and(|x| x.canonical),
+                        BoolFlagField::GencodePrimary => tc.is_some_and(|x| x.gencode_primary()),
+                        BoolFlagField::GenePheno => tc.is_some_and(|x| x.gene_phenotype()),
+                        BoolFlagField::Pick => {
+                            self.options.include_pick
+                                && tc.map_or(variant.intergenic_pick, |x| x.picked)
+                        }
+                    };
+                    if set {
+                        jb.write_key(name, &mut has_key);
+                        jb.0.push(b'1');
+                    }
+                }
+                JsonKeyKind::CoordPair(coord, start_key) => {
+                    if let Some(pos) = self.coord_position_str(scratch, variant, tc, coord) {
+                        let (start, end) = pos.split_once('-').unwrap_or((&pos, &pos));
+                        write_position_literal(jb, name, end, &mut has_key);
+                        write_position_literal(jb, start_key, start, &mut has_key);
+                    }
+                }
+                JsonKeyKind::ProteinBound(is_start) => {
+                    if let Some(pos) =
+                        self.coord_position_str(scratch, variant, tc, CoordKind::Protein)
+                    {
+                        let (start, end) = pos.split_once('-').unwrap_or((&pos, &pos));
+                        write_position_literal(
+                            jb,
+                            name,
+                            if is_start { start } else { end },
+                            &mut has_key,
+                        );
+                    }
+                }
+                JsonKeyKind::FeatureId(ft) => {
+                    if let Some(x) = tc.filter(|x| x.feature_type == ft) {
+                        write_versioned_id_field(
+                            jb,
+                            scratch,
+                            name,
+                            x.transcript_id(),
+                            x.transcript_version(),
+                            self.options.transcript_version,
+                            false,
+                            &mut has_key,
+                        );
+                    }
+                }
+                JsonKeyKind::Prediction(tool, score_key) => {
+                    let val = match tool {
+                        PredictionTool::Sift => tc.and_then(|x| x.sift.as_deref()),
+                        PredictionTool::PolyPhen => tc.and_then(|x| x.polyphen.as_deref()),
+                    };
+                    jb.write_prediction_score(name, score_key, val, &mut has_key);
+                }
+                JsonKeyKind::CellType => {
+                    if let Some(entries) = tc.and_then(|row| row.cell_type.as_deref()) {
+                        jb.write_key(name, &mut has_key);
+                        jb.write_colon_pair_array(
+                            entries
+                                .iter()
+                                .map(|e| (e.name.as_ref(), e.activity.as_str())),
+                        );
+                    }
+                }
+                JsonKeyKind::ConsequenceTerms => match tc {
+                    Some(x) if !x.consequences.is_empty() => {
+                        jb.write_key(name, &mut has_key);
+                        jb.write_str_array(
+                            x.consequences.iter().map(|&c| self.options.terms.term(c)),
+                        );
+                    }
+                    Some(_) => {}
+                    None => {
+                        jb.write_key(name, &mut has_key);
+                        jb.write_str_array([self
+                            .options
+                            .terms
+                            .term(intergenic_consequence(variant))]);
+                    }
+                },
+                JsonKeyKind::Distance => {
+                    if let Some(d) = tc
+                        .filter(|x| self.options.distance_shown(x))
+                        .and_then(|x| x.distance)
+                    {
+                        jb.write_key(name, &mut has_key);
+                        jb.write_u64(d);
+                    }
+                }
+                JsonKeyKind::Domains => {
+                    if let Some(x) = tc.filter(|x| domains_emitted(&x.domains)) {
+                        jb.write_key(name, &mut has_key);
+                        jb.0.push(b'[');
+                        let mut first_dom = true;
+                        for_each_domain(&x.domains, |db, dom_name| {
+                            if !first_dom {
+                                jb.0.push(b',');
+                            }
+                            first_dom = false;
+                            jb.0.extend_from_slice(b"{\"db\":");
+                            jb.write_numberified(db, false);
+                            jb.0.extend_from_slice(b",\"name\":");
+                            jb.write_numberified(dom_name, false);
+                            jb.0.push(b'}');
+                        });
+                        jb.0.push(b']');
+                    }
+                }
+                JsonKeyKind::Flags => {
+                    if let Some(x) = tc {
+                        let mut iter = x
+                            .flags()
+                            .iter()
+                            .filter(|f| f.starts_with("cds_"))
+                            .flat_map(|f| f.split(','))
+                            .peekable();
+                        if iter.peek().is_some() {
+                            jb.write_key(name, &mut has_key);
+                            jb.write_str_array(iter);
+                        }
+                    }
+                }
+                JsonKeyKind::Ga4ghVrs => {
+                    if let Some(vrs) = fields::row_ga4gh_vrs(variant, tc, &self.options) {
+                        jb.write_key(name, &mut has_key);
+                        write_vrs_object(jb, vrs);
+                    }
+                }
+                JsonKeyKind::GeneId => {
+                    if let Some(x) = tc {
+                        write_versioned_id_field(
+                            jb,
+                            scratch,
+                            name,
+                            x.gene_id(),
+                            x.gene_version(),
+                            self.options.gene_version,
+                            true,
+                            &mut has_key,
+                        );
+                    }
+                }
+                JsonKeyKind::GeneSymbol => {
+                    if let Some(v) = tc
+                        .and_then(|x| x.gene_symbol())
+                        .filter(|v| !v.is_empty() && *v != "-")
+                    {
+                        jb.write_key(name, &mut has_key);
+                        jb.write_exempt_str(v, true);
+                    }
+                }
+                JsonKeyKind::Hgvsp => {
+                    if self.options.hgvs {
+                        if let Some(v) = tc
+                            .and_then(|x| x.hgvsp.as_deref())
+                            .filter(|v| !v.is_empty() && *v != "-")
+                        {
+                            jb.write_key(name, &mut has_key);
+                            if self.options.no_escape || !v.contains('=') {
+                                jb.write_numberified(v, true);
+                            } else {
+                                scratch.clear();
+                                fields::push_joined(scratch, v.split('='), "%3D");
+                                let text = scratch_str(scratch);
+                                jb.write_numberified(&text, true);
+                            }
+                        }
+                    }
+                }
+                JsonKeyKind::Impact => {
+                    let impact =
+                        tc.map_or_else(|| intergenic_consequence(variant).impact(), |x| x.impact);
+                    jb.write_key(name, &mut has_key);
+                    jb.write_str(impact.as_str());
+                }
+                JsonKeyKind::Location => {
+                    let include = match tc {
+                        Some(row) => row.feature_type == FeatureType::Transcript,
+                        None => self.options.shift_3prime && variant.intergenic_shift.is_some(),
+                    };
+                    if include {
+                        scratch.clear();
+                        fields::write_fast_core_field(
+                            scratch,
+                            fields::FastCoreField::Location,
+                            variant,
+                            tc,
+                            &self.options,
+                            ",",
+                        );
+                        if !scratch.is_empty() && scratch.as_slice() != b"-" {
+                            let text = scratch_str(scratch);
+                            jb.write_key(name, &mut has_key);
+                            jb.write_numberified(&text, true);
+                        }
+                    }
+                }
+                JsonKeyKind::Mane => {
+                    let select =
+                        self.options.mane_select && tc.is_some_and(|x| x.mane_select().is_some());
+                    let plus_clinical = self.options.mane_plus_clinical
+                        && tc.is_some_and(|x| x.mane_plus_clinical().is_some());
+                    let literal: Option<&[u8]> = match (select, plus_clinical) {
+                        (true, true) => Some(b"[\"MANE_Select\",\"MANE_Plus_Clinical\"]"),
+                        (true, false) => Some(b"[\"MANE_Select\"]"),
+                        (false, true) => Some(b"[\"MANE_Plus_Clinical\"]"),
+                        (false, false) => None,
+                    };
+                    if let Some(bytes) = literal {
+                        jb.write_key(name, &mut has_key);
+                        jb.0.extend_from_slice(bytes);
+                    }
+                }
+                JsonKeyKind::RefAllele => {
+                    let text = self.fill_field_scratch(scratch, "REF_ALLELE", variant, tc);
+                    if text.is_empty() {
+                        if fields::empty_value_is_written("REF_ALLELE", variant, tc, &self.options)
+                        {
+                            jb.write_key(name, &mut has_key);
+                            jb.0.extend_from_slice(b"\"\"");
+                        }
+                    } else if text != "-" {
+                        jb.write_key(name, &mut has_key);
+                        jb.write_numberified(&text, true);
+                    }
+                }
+                JsonKeyKind::Strand => {
+                    if let Some(x) = tc.filter(|x| x.feature_type != FeatureType::RegulatoryFeature)
+                    {
+                        jb.write_key(name, &mut has_key);
+                        jb.write_i64(i64::from(x.strand));
+                    }
+                }
+                JsonKeyKind::TranscriptionFactors => {
+                    if tc.is_some_and(|x| x.motif.is_some()) {
+                        let text =
+                            self.fill_field_scratch(scratch, "TRANSCRIPTION_FACTORS", variant, tc);
+                        if text.is_empty() {
+                            jb.write_key(name, &mut has_key);
+                            jb.0.extend_from_slice(b"[]");
+                        } else if text != "-" {
+                            jb.write_key(name, &mut has_key);
+                            jb.write_split_str_array(&text, false);
+                        }
+                    }
+                }
+                JsonKeyKind::VariantAllele => {
+                    if !variant.variant_class.is_structural()
+                        && !variant.reference_allele_row
+                        && !(self.options.shift_3prime && self.options.shift_genomic)
+                        && tc.and_then(|x| x.shifted_allele.as_deref()).is_none()
+                    {
+                        if let Ok(allele) = std::str::from_utf8(variant.alt_allele()) {
+                            if !allele.is_empty() {
+                                jb.write_key(name, &mut has_key);
+                                jb.write_numberified(allele, true);
+                            }
+                            continue;
+                        }
+                    }
+                    scratch.clear();
+                    fields::write_fast_core_field(
+                        scratch,
+                        fields::FastCoreField::Allele,
+                        variant,
+                        tc,
+                        &self.options,
+                        ",",
+                    );
+                    if !scratch.is_empty() {
+                        let text = scratch_str(scratch);
+                        jb.write_key(name, &mut has_key);
+                        jb.write_numberified(&text, true);
+                    }
+                }
+                JsonKeyKind::ScratchScalar(field, dash_is_value) => {
+                    let text = self.fill_field_scratch(scratch, field, variant, tc);
+                    if !text.is_empty() && (dash_is_value || text != "-") {
+                        jb.write_key(name, &mut has_key);
+                        jb.write_numberified(&text, true);
+                    }
+                }
+                JsonKeyKind::ScratchArray(field, empty_is_null) => {
+                    let text = self.fill_field_scratch(scratch, field, variant, tc);
+                    if !text.is_empty() && text != "-" {
+                        jb.write_key(name, &mut has_key);
+                        jb.write_split_str_array(&text, empty_is_null);
+                    }
+                }
+            }
+        }
+        while pi < row_plugins.len() {
+            let (pk, pv) = row_plugins[pi];
+            jb.write_key(pk, &mut has_key);
+            jb.write_numberified(pv, true);
+            pi += 1;
+        }
+        jb.0.push(b'}');
+    }
+
+    #[inline]
+    fn fill_field_scratch<'a>(
+        &self,
+        scratch: &'a mut Vec<u8>,
+        field: &str,
+        variant: &InputVariant,
+        tc: Option<&TranscriptConsequence>,
+    ) -> std::borrow::Cow<'a, str> {
+        scratch.clear();
+        fields::write_field_value_without_custom_pushes(
+            scratch,
+            field,
+            variant,
+            tc,
+            &self.options,
+            ",",
+        );
+        scratch_str(scratch)
+    }
+
+    #[inline]
+    fn coord_position_str<'a>(
+        &self,
+        scratch: &'a mut Vec<u8>,
+        variant: &InputVariant,
+        tc: Option<&'a TranscriptConsequence>,
+        coord: CoordKind,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        let x = tc?;
+        if self.options.total_length {
+            let field = match coord {
+                CoordKind::Cdna => fields::FastCoreField::CdnaPosition,
+                CoordKind::Cds => fields::FastCoreField::CdsPosition,
+                CoordKind::Protein => fields::FastCoreField::ProteinPosition,
+            };
+            scratch.clear();
+            fields::write_fast_core_field(scratch, field, variant, tc, &self.options, ",");
+            let text = scratch_str(scratch);
+            (!text.is_empty() && text != "-").then_some(text)
+        } else {
+            let own = x
+                .own_span_positions
+                .as_deref()
+                .filter(|_| self.options.positions_of_own_span);
+            let pos = match (coord, own) {
+                (CoordKind::Cdna, Some(o)) => o.cdna.as_deref(),
+                (CoordKind::Cdna, None) => x.cdna_position.as_deref(),
+                (CoordKind::Cds, Some(o)) => o.cds.as_deref(),
+                (CoordKind::Cds, None) => x.cds_position.as_deref(),
+                (CoordKind::Protein, Some(o)) => o.protein.as_deref(),
+                (CoordKind::Protein, None) => x.protein_position.as_deref(),
+            };
+            pos.filter(|s| !s.is_empty() && *s != "-")
+                .map(std::borrow::Cow::Borrowed)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn write_versioned_id_field(
+    jb: &mut JsonBuf<'_>,
+    scratch: &mut Vec<u8>,
+    key: &str,
+    id: &str,
+    version: Option<u32>,
+    include_version: bool,
+    yes_is_one: bool,
+    has_key: &mut bool,
+) {
+    if include_version {
+        scratch.clear();
+        fields::write_versioned_id(scratch, id, version, true);
+        if !scratch.is_empty() && scratch.as_slice() != b"-" {
+            let text = scratch_str(scratch);
+            jb.write_key(key, has_key);
+            jb.write_exempt_str(&text, yes_is_one);
+        }
+    } else if !id.is_empty() && id != "-" {
+        jb.write_key(key, has_key);
+        jb.write_exempt_str(id, yes_is_one);
+    }
+}
+
 impl OutputFormatter for JsonOutputFormatter {
     fn write_header(&mut self, _writer: &mut dyn Write) -> Result<(), IoError> {
         Ok(())
@@ -1389,12 +3153,13 @@ impl OutputFormatter for JsonOutputFormatter {
     }
 
     fn format_record(&self, record: &[&InputVariant]) -> Result<Vec<String>, IoError> {
-        if record.is_empty() || record.iter().any(|v| v.oversize_sv) {
+        let mut out = Vec::new();
+        let mut rows = Vec::new();
+        if !self.append_record_bytes(&mut out, record, &mut rows) {
             return Ok(Vec::new());
         }
-        let value = self.format_record_value(record);
-        let line = serde_json::to_string(&value)
-            .map_err(|e| IoError::VcfParse(format!("JSON serialization error: {}", e)))?;
+        let line = String::from_utf8(out)
+            .map_err(|e| IoError::VcfParse(format!("JSON serialization error: {e}")))?;
         Ok(vec![line])
     }
 
@@ -3663,10 +5428,7 @@ mod tests {
             zero_after_match["domains"],
             json!([{"db": "Pfam", "name": "PF00080"}])
         );
-        assert_eq!(
-            word_colon_word("a:b:c"),
-            Some(("a".to_string(), "b".to_string()))
-        );
+        assert_eq!(word_colon_word("a:b:c"), Some(("a", "b")));
         assert_eq!(word_colon_word(":x"), None);
         assert_eq!(word_colon_word("x:"), None);
     }
@@ -4758,5 +6520,1172 @@ mod tests {
         assert_eq!(text("SOURCE"), "exact_1");
         assert_eq!(text("Comment"), "exact_1");
         assert_eq!(text("Comment_FILTER"), "PASS");
+    }
+
+    fn assert_stream_matches_value(
+        label: &str,
+        formatter: &JsonOutputFormatter,
+        record: &[&InputVariant],
+    ) {
+        let expected = serde_json::to_string(&formatter.format_record_value(record)).unwrap();
+        let mut out = Vec::new();
+        let mut rows = Vec::new();
+        let wrote = formatter.append_record_bytes(&mut out, record, &mut rows);
+        assert!(wrote, "{label}: expected wrote=true");
+        let actual = String::from_utf8(out).unwrap();
+        assert_eq!(actual, expected, "byte mismatch for case: {label}");
+        assert_eq!(
+            rows.len(),
+            fields::record_rows(record).len(),
+            "rows len mismatch for case: {label}"
+        );
+        let formatted = formatter.format_record(record).unwrap();
+        assert_eq!(
+            formatted,
+            vec![expected],
+            "format_record mismatch for case: {label}"
+        );
+    }
+
+    fn all_flags_options() -> FieldOptions {
+        FieldOptions {
+            individual: true,
+            allele_number: true,
+            show_ref_allele: true,
+            uploaded_allele: true,
+            include_pick: true,
+            variant_class: true,
+            minimal: true,
+            clinvar_somatic_classification: true,
+            symbol: true,
+            biotype: true,
+            canonical: true,
+            mane_select: true,
+            mane: true,
+            mane_plus_clinical: true,
+            tsl: true,
+            gencode_primary: true,
+            appris: true,
+            ccds: true,
+            protein: true,
+            uniprot: true,
+            xref_refseq: true,
+            gene_phenotype: true,
+            sift: true,
+            polyphen: true,
+            numbers: true,
+            domains: true,
+            mirna: true,
+            hgvs: true,
+            hgvsg: true,
+            spdi: true,
+            ga4gh_vrs: true,
+            af: true,
+            af_1kg: true,
+            af_gnomad: true,
+            af_gnomade: true,
+            af_gnomadg: true,
+            max_af: true,
+            check_existing: true,
+            pubmed: true,
+            check_svs: true,
+            dont_skip: true,
+            nearest: true,
+            shift_length: true,
+            refseq: true,
+            merged: true,
+            use_transcript_ref: true,
+            bam_edited: true,
+            shift_3prime: true,
+            shift_genomic: true,
+            var_synonyms: true,
+            regulatory: true,
+            cell_type: true,
+            transcript_version: true,
+            gene_version: true,
+            ambiguity: true,
+            no_escape: true,
+            total_length: true,
+            positions_of_own_span: true,
+            ..Default::default()
+        }
+    }
+
+    fn make_rich_streaming_variant() -> InputVariant {
+        use vep_core::consequence::{
+            Activity, CellTypeActivity, MotifFields, OwnSpanPositions, SourceCache,
+        };
+        use vep_core::transcript::BamEditStatus;
+        use vep_core::variant::ColocatedVariant;
+        use vep_core::variation::ClinVarDetail;
+
+        let mut rich = make_annotated_variant();
+        rich.id = None;
+        rich.hgvsg = Some("NC_000021.8:g.25000100A>G".into());
+        rich.spdi = Some("21:25000099:A:G".into());
+        rich.ga4gh_vrs = Some(vep_core::spdi::VrsAllele {
+            sequence_id: "NC_000021.9".into(),
+            start: 25000099,
+            end: 25000100,
+            sequence: "G".into(),
+        });
+        rich.nearest = Some(vec!["ENST00000352957".into(), "ENST00000307301".into()]);
+        rich.overlapping_svs = vec!["nsv123".into(), "42".into()];
+        rich.check_ref_failed = true;
+        rich.minimised = true;
+        rich.individual = Some("SAMPLE_1".into());
+        rich.genotype = vec!["A".into(), "G".into()];
+        rich.intergenic_overlap = true;
+        rich.intergenic_pick = true;
+        rich.intergenic_shift = Some(2);
+        {
+            let tc = &mut rich.transcript_consequences[0];
+            edit_transcript(tc, |t| {
+                t.version = Some(5);
+                t.gene_version = Some(3);
+                t.tsl = Some("1".into());
+                t.appris = Some("principal1".into());
+                t.ccds = Some("CCDS13561.1".into());
+                t.protein_id = Some("ENSP00000343741".into());
+                t.swissprot = Some("Q9NYK5,P12345".into());
+                t.trembl = Some("A0A024R4M0".into());
+                t.uniparc = Some("UPI000003B9D4".into());
+                t.uniprot_isoform = Some("Q9NYK5-1".into());
+                t.refseq = Some("NM_017446.4".into());
+                t.mane_select = Some("NM_017446.4".into());
+                t.mane_plus_clinical = Some("NM_080794.4".into());
+                t.gencode_primary = true;
+                t.gene_phenotype = Some(1);
+                t.source_cache = Some(SourceCache::RefSeq);
+                t.attributes = with_rseq_codes(&["rseq_3p_mismatch", "rseq_mrna_match"]).attributes;
+            });
+            tc.picked = true;
+            tc.exon = Some("4/10".into());
+            tc.intron = Some("3/9".into());
+            tc.hgvsc = Some("ENST00000352957.5:c.366A>G".into());
+            tc.hgvsp = Some("ENSP00000343741.1:p.Leu122=".into());
+            tc.hgvs_offset = Some(-3);
+            tc.refseq_offset = Some(2);
+            tc.bam_edit_status = Some(BamEditStatus::Ok);
+            tc.used_ref = Some("A".into());
+            tc.sift = Some("tolerated(0.5500299334526062)".into());
+            tc.polyphen = Some("benign(0.09)".into());
+            tc.cdna_position = Some("428-430".into());
+            tc.cdna_total = Some(1200);
+            tc.cds_position = Some("?-366".into());
+            tc.cds_total = Some(900);
+            tc.protein_position = Some("122-?".into());
+            tc.protein_total = Some(300);
+            tc.own_span_positions = Some(Box::new(OwnSpanPositions {
+                cdna: Some("429".into()),
+                cds: Some("367".into()),
+                protein: Some("123".into()),
+            }));
+            tc.domains = vec![
+                ("Gene3D".into(), "1.10.510.10".into()),
+                ("PANTHER".into(), "PTHR24416:SF8".into()),
+                ("no_colon".into(), String::new()),
+            ];
+            tc.mirna = vec!["stem".into(), String::new(), "loop".into()];
+            tc.shift_length = 4;
+            tc.distance = Some(150);
+            tc.consequences = smallvec![
+                Consequence::SynonymousVariant,
+                Consequence::UpstreamGeneVariant,
+            ];
+        }
+        let mut reg = TranscriptConsequence::default();
+        reg.feature_id = Some(Arc::from("ENSR00000123456"));
+        reg.feature_type = FeatureType::RegulatoryFeature;
+        reg.consequences = smallvec![Consequence::RegulatoryRegionVariant];
+        reg.impact = Impact::MODIFIER;
+        reg.feature_biotype = Some(Arc::from("promoter"));
+        reg.cell_type = Some(
+            vec![
+                CellTypeActivity {
+                    name: Arc::from("K562,cell"),
+                    activity: Activity::Active,
+                },
+                CellTypeActivity {
+                    name: Arc::from("GM12878"),
+                    activity: Activity::Inactive,
+                },
+            ]
+            .into(),
+        );
+        let mut motif = TranscriptConsequence::default();
+        motif.feature_id = Some(Arc::from("ENSM00000574814"));
+        motif.feature_type = FeatureType::MotifFeature;
+        motif.consequences = smallvec![Consequence::TfBindingSiteVariant];
+        motif.impact = Impact::MODIFIER;
+        motif.strand = -1;
+        motif.cell_type = Some(Vec::new().into());
+        motif.motif = Some(Box::new(MotifFields::new(
+            Arc::from("ENSPFM0484"),
+            Some(15),
+            Some(true),
+            Some(-0.0894),
+            vec![Arc::from("RUNX3"), Arc::from("CTCF")].into(),
+        )));
+        let mut motif_empty = TranscriptConsequence::default();
+        motif_empty.feature_id = Some(Arc::from("ENSM00000574815"));
+        motif_empty.feature_type = FeatureType::MotifFeature;
+        motif_empty.consequences = smallvec![Consequence::TfBindingSiteVariant];
+        motif_empty.impact = Impact::MODIFIER;
+        motif_empty.strand = 1;
+        motif_empty.motif = Some(Box::new(MotifFields::new(
+            Arc::from("ENSPFM0290"),
+            None,
+            Some(false),
+            Some(0.0386),
+            Vec::new().into(),
+        )));
+        rich.transcript_consequences
+            .extend([reg, motif, motif_empty]);
+
+        let mut cv_full = ColocatedVariant::default();
+        cv_full.chr = Some("21".into());
+        cv_full.id = "rs374325784".into();
+        cv_full.start = 25000100;
+        cv_full.end = 25000100;
+        cv_full.allele_string = Some("A/G/T".into());
+        cv_full.strand = 1;
+        cv_full.somatic = true;
+        cv_full.phenotype = true;
+        cv_full.clin_sig = Some("likely_benign,42".into());
+        cv_full.pubmed = Some("26076356,11524731".into());
+        cv_full.var_synonyms = Some("ClinVar::RCV0001,123--COSMIC::COSM1".into());
+        let mut detail = ClinVarDetail::default();
+        detail.clin_sig_allele = Some("G:likely_benign".into());
+        detail.clin_sig_ref_allele = Some("A".into());
+        detail.clinical_impact = Some("Neoplasm(Tier I - Strong)".into());
+        cv_full.clinvar = Some(Box::new(detail));
+        for (k, v) in [
+            ("AF", "A:0.75"),
+            ("SAS", "G:0.0123,T:0.05"),
+            ("gnomADe", "G:0.00015"),
+            ("gnomADg_NFE", "G:0.0002,T:0.001"),
+            ("AA", "G:0.99"),
+        ] {
+            cv_full.frequency_strings.insert(k.into(), v.into());
+        }
+
+        let mut cv_empty_freq = ColocatedVariant::default();
+        cv_empty_freq.chr = Some("21".into());
+        cv_empty_freq.id = "rs999".into();
+        cv_empty_freq.start = 25000100;
+        cv_empty_freq.end = 25000100;
+        cv_empty_freq.strand = 1;
+        cv_empty_freq
+            .frequency_strings
+            .insert("gnomADe".into(), "C:0.5".into());
+
+        let mut cv_extra_col = ColocatedVariant::default();
+        cv_extra_col.chr = Some("21".into());
+        cv_extra_col.id = "rs888".into();
+        cv_extra_col.start = 25000100;
+        cv_extra_col.end = 25000100;
+        cv_extra_col.strand = 1;
+        cv_extra_col
+            .frequency_strings
+            .insert("minor_allele".into(), "G".into());
+        cv_extra_col
+            .frequency_strings
+            .insert("minor_allele_freq".into(), "0.05".into());
+
+        rich.colocated_variants = vec![cv_full, cv_empty_freq, cv_extra_col];
+        rich
+    }
+
+    /// Extracts top-level keys of a compact JSON object in exact wire order.
+    fn top_level_json_keys(raw: &[u8]) -> Vec<String> {
+        assert_eq!(raw.first(), Some(&b'{'));
+        assert_eq!(raw.last(), Some(&b'}'));
+        let mut keys = Vec::new();
+        let mut i = 1;
+        let mut depth = 1usize;
+        let mut expect_key = true;
+        while i < raw.len() {
+            match raw[i] {
+                b'"' => {
+                    let start = i + 1;
+                    i += 1;
+                    while i < raw.len() {
+                        if raw[i] == b'\\' {
+                            i += 2;
+                        } else if raw[i] == b'"' {
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if depth == 1 && expect_key {
+                        keys.push(std::str::from_utf8(&raw[start..i]).unwrap().to_string());
+                        expect_key = false;
+                    }
+                    i += 1;
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                b',' if depth == 1 => {
+                    expect_key = true;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        keys
+    }
+
+    /// Verifies `build_row_keys` produces keys strictly sorted in ASCII byte
+    /// order across option combinations (including every secondary key of
+    /// multi-key specs) and matches the exact wire keys emitted by
+    /// `write_consequence_fast`.
+    #[test]
+    fn build_row_keys_are_sorted_and_match_emitted_keys() {
+        for pair in JSON_FREQ_FIELDS.windows(2) {
+            assert!(
+                pair[0].1 < pair[1].1,
+                "JSON_FREQ_FIELDS out of order: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let option_sets = [
+            FieldOptions::default(),
+            all_flags_options(),
+            FieldOptions {
+                shift_genomic: true,
+                protein: true,
+                sift: true,
+                polyphen: true,
+                ..Default::default()
+            },
+            FieldOptions {
+                mane_select: true,
+                mane: true,
+                mane_plus_clinical: true,
+                regulatory: true,
+                cell_type: true,
+                ..Default::default()
+            },
+            FieldOptions {
+                hgvs: true,
+                hgvsg: true,
+                spdi: true,
+                ga4gh_vrs: true,
+                uniprot: true,
+                xref_refseq: true,
+                refseq: true,
+                merged: true,
+                use_transcript_ref: true,
+                bam_edited: true,
+                numbers: true,
+                domains: true,
+                mirna: true,
+                ..Default::default()
+            },
+        ];
+
+        for opts in &option_sets {
+            let vf = fields::vf_level_flag_fields(opts);
+            let flags = fields::flag_fields(opts);
+            let specs = build_row_keys(opts, &flags, &vf);
+            for pair in specs.windows(2) {
+                assert!(
+                    pair[0].name < pair[1].name,
+                    "row_keys out of order: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            let mut expanded: Vec<&'static str> = Vec::new();
+            for spec in &specs {
+                expanded.push(spec.name);
+                match spec.kind {
+                    JsonKeyKind::CoordPair(_, start_key)
+                    | JsonKeyKind::Prediction(_, start_key) => expanded.push(start_key),
+                    _ => {}
+                }
+            }
+            for pair in expanded.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "expanded emitted keys out of order: {} vs {}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+
+        let formatter = fmt(all_flags_options());
+        let declared: std::collections::BTreeSet<&'static str> = formatter
+            .row_keys
+            .iter()
+            .flat_map(|spec| match spec.kind {
+                JsonKeyKind::CoordPair(_, second) | JsonKeyKind::Prediction(_, second) => {
+                    vec![spec.name, second]
+                }
+                _ => vec![spec.name],
+            })
+            .collect();
+        let rich = make_rich_streaming_variant();
+        let mut scratch = Vec::new();
+        for tc in [
+            Some(&rich.transcript_consequences[0]),
+            Some(&rich.transcript_consequences[1]),
+            Some(&rich.transcript_consequences[2]),
+            None,
+        ] {
+            let mut out = Vec::new();
+            let mut jb = JsonBuf(&mut out);
+            formatter.write_consequence_fast(&mut jb, &mut scratch, &rich, tc, &[]);
+            let emitted = top_level_json_keys(&out);
+            for pair in emitted.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "write_consequence_fast emitted unsorted keys: {} vs {}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            for key in &emitted {
+                assert!(
+                    declared.contains(key.as_str()),
+                    "emitted key `{key}` absent from build_row_keys"
+                );
+            }
+            let expected = serde_json::to_string(&formatter.consequence_object(&rich, tc)).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+        }
+    }
+
+    /// Verifies `append_record_bytes` always leaves `rows` identical to
+    /// `fields::record_rows_into` across empty, oversize SV, `vep_skip`, and
+    /// normal paths.
+    #[test]
+    fn append_record_bytes_populates_rows_on_all_paths() {
+        let f = fmt(FieldOptions::default());
+        let seed = make_annotated_variant();
+        let mut out = b"prefix".to_vec();
+
+        // 1. Empty record clears any prior rows and appends nothing.
+        {
+            let mut rows = Vec::new();
+            fields::record_rows_into(&[&seed], &mut rows);
+            assert!(!rows.is_empty());
+            assert!(!f.append_record_bytes(&mut out, &[], &mut rows));
+            assert_eq!(out, b"prefix");
+            assert!(rows.is_empty());
+        }
+
+        // 2. Oversize SV populates rows and appends nothing.
+        {
+            let mut oversize = make_annotated_variant();
+            oversize.oversize_sv = true;
+            let mut rows = Vec::new();
+            assert!(!f.append_record_bytes(&mut out, &[&oversize], &mut rows));
+            assert_eq!(out, b"prefix");
+            assert_eq!(rows.len(), fields::record_rows(&[&oversize]).len());
+            assert!(f.format_record(&[&oversize]).unwrap().is_empty());
+        }
+
+        // 3. vep_skip populates rows and streams the skip object.
+        {
+            let mut skipped = make_annotated_variant();
+            skipped.vep_skip = true;
+            let mut rows = Vec::new();
+            out.clear();
+            assert!(f.append_record_bytes(&mut out, &[&skipped], &mut rows));
+            assert_eq!(rows.len(), fields::record_rows(&[&skipped]).len());
+            drop(rows);
+            assert_stream_matches_value("vep_skip_with_input", &f, &[&skipped]);
+            skipped.raw_input = None;
+            assert_stream_matches_value("vep_skip_no_input", &f, &[&skipped]);
+        }
+
+        // 4. Normal record populates rows and streams the full object.
+        {
+            let mut rows = Vec::new();
+            out.clear();
+            assert!(f.append_record_bytes(&mut out, &[&seed], &mut rows));
+            assert_eq!(rows.len(), fields::record_rows(&[&seed]).len());
+        }
+    }
+
+    /// The direct streaming writer `append_record_bytes` must match
+    /// `serde_json::to_string(&fmt.format_record_value(record))` byte for byte
+    /// across option combinations, root fields, colocated variants, consequence
+    /// buckets, vocabularies, plugins, custom annotations, and buffer reuse.
+    #[test]
+    fn append_record_bytes_is_byte_identical_to_format_record_value() {
+        use crate::output::fields::fixtures::{
+            clinvar_annotations, clinvar_source, conservation_annotations, conservation_source,
+        };
+        use vep_core::consequence::SourceCache;
+        use vep_core::variant::{
+            ColocatedVariant, PluginRecord, SampleZygosity, Zygosity, ZygosityList,
+        };
+        use vep_core::variation::ClinVarDetail;
+
+        let rich = make_rich_streaming_variant();
+        let everything = all_flags_options();
+
+        assert_stream_matches_value("default", &fmt(FieldOptions::default()), &[&rich]);
+        assert_stream_matches_value(
+            "default_no_assembly",
+            &JsonOutputFormatter::new(FieldOptions::default(), Vec::new(), None),
+            &[&rich],
+        );
+        assert_stream_matches_value("everything_all_flags", &fmt(everything.clone()), &[&rich]);
+
+        let mut no_escape_off = everything.clone();
+        no_escape_off.no_escape = false;
+        no_escape_off.bam_edited = false;
+        no_escape_off.total_length = false;
+        no_escape_off.positions_of_own_span = false;
+        assert_stream_matches_value(
+            "hgvsp_escaped_and_unflagged_bam",
+            &fmt(no_escape_off),
+            &[&rich],
+        );
+
+        for (label, sift_v, pp_v) in [
+            (
+                "sift_pp_b",
+                Some("deleterious(0.01)"),
+                Some("probably_damaging(0.998)"),
+            ),
+            ("sift_pp_p", Some("tolerated"), Some("benign")),
+            ("sift_pp_s", Some("0.05"), Some("0.123")),
+        ] {
+            let mut v = make_annotated_variant();
+            v.transcript_consequences[0].sift = sift_v.map(str::to_string);
+            v.transcript_consequences[0].polyphen = pp_v.map(str::to_string);
+            let opts = FieldOptions {
+                sift: true,
+                polyphen: true,
+                ..Default::default()
+            };
+            assert_stream_matches_value(label, &fmt(opts), &[&v]);
+        }
+
+        {
+            let mut v = make_annotated_variant();
+            v.allele_string = "/G".into();
+            let opts = FieldOptions {
+                show_ref_allele: true,
+                ..Default::default()
+            };
+            assert_stream_matches_value("empty_ref_allele", &fmt(opts), &[&v]);
+        }
+
+        {
+            let mut v = make_annotated_variant();
+            v.nearest = Some(Vec::new());
+            v.sample_zygosities = Some(Arc::new(ZygosityList::new(vec![
+                SampleZygosity {
+                    sample: "S1\"a".into(),
+                    zygosity: Zygosity::Het,
+                },
+                SampleZygosity {
+                    sample: "S2".into(),
+                    zygosity: Zygosity::HomRef,
+                },
+            ])));
+            let opts = FieldOptions {
+                nearest: true,
+                individual_zyg: true,
+                ..Default::default()
+            };
+            assert_stream_matches_value(
+                "nearest_empty_and_individual_zyg",
+                &fmt(opts.clone()),
+                &[&v],
+            );
+            v.sample_zygosities = Some(Arc::new(ZygosityList::new(Vec::new())));
+            assert_stream_matches_value("individual_zyg_empty", &fmt(opts), &[&v]);
+        }
+
+        for vocab in [Vocabulary::So, Vocabulary::Display, Vocabulary::Ncbi] {
+            let opts = FieldOptions {
+                terms: vocab,
+                summary_rows: true,
+                variant_class: true,
+                ..Default::default()
+            };
+            let mut v = make_annotated_variant();
+            v.transcript_consequences.clear();
+            v.summary_terms = Some(smallvec![
+                Consequence::SynonymousVariant,
+                Consequence::StopRetainedVariant,
+                Consequence::MissenseVariant,
+            ]);
+            v.most_severe_consequence = Some(Consequence::MissenseVariant);
+            assert_stream_matches_value(&format!("summary_{vocab:?}"), &fmt(opts.clone()), &[&v]);
+
+            v.summary_terms = Some(smallvec![]);
+            v.most_severe_consequence = None;
+            assert_stream_matches_value(
+                &format!("summary_empty_{vocab:?}"),
+                &fmt(opts.clone()),
+                &[&v],
+            );
+
+            assert_stream_matches_value(
+                &format!("terms_vocab_rich_{vocab:?}"),
+                &fmt(FieldOptions {
+                    terms: vocab,
+                    ..everything.clone()
+                }),
+                &[&rich],
+            );
+        }
+
+        {
+            let mut v1 = rich.clone();
+            v1.allele_string = "A/T/G".into();
+            v1.alt_alleles = vec![b"T".to_vec()];
+            v1.allele_index = 0;
+            let mut v2 = make_annotated_variant();
+            v2.allele_string = "A/T/G".into();
+            v2.alt_alleles = vec![b"G".to_vec()];
+            v2.allele_index = 1;
+            assert_stream_matches_value("multiallelic_T_G", &fmt(everything.clone()), &[&v1, &v2]);
+        }
+
+        {
+            let mut v = make_annotated_variant();
+            v.custom_annotations = vec![clinvar_annotations(b"G"), conservation_annotations()];
+            let opts = FieldOptions {
+                custom_sources: vec![clinvar_source(), conservation_source()],
+                ..Default::default()
+            };
+            assert_stream_matches_value("custom_annotations", &fmt(opts), &[&v]);
+
+            let mut custom_empty = make_annotated_variant();
+            edit_transcript(&mut custom_empty.transcript_consequences[0], |t| {
+                t.source_cache = Some(SourceCache::Ensembl);
+            });
+            let custom_opts = FieldOptions {
+                custom_sources: vec![clinvar_source()],
+                ..Default::default()
+            };
+            assert_stream_matches_value(
+                "custom_sources_empty_annotations",
+                &fmt(custom_opts),
+                &[&custom_empty],
+            );
+        }
+
+        {
+            let mut v = make_annotated_variant();
+            v.plugin_data.insert("CADD_PHRED".into(), "23.1".into());
+            v.plugin_data.insert("AA".into(), String::new());
+            let mut rec = PluginRecord::new();
+            rec.insert("OpenTargets_score".into(), Some("0.55".into()));
+            rec.insert("OpenTargets_nil".into(), None);
+            v.plugin_records.insert("OpenTargets".into(), vec![rec]);
+            v.transcript_consequences[0]
+                .plugin_data
+                .insert("SpliceAI_pred_DS_AG".into(), "0.12".into());
+            v.transcript_consequences[0]
+                .plugin_data
+                .insert("am_pathogenicity".into(), "0.876".into());
+            let pfmt = JsonOutputFormatter::new(
+                FieldOptions::default(),
+                vec![
+                    "CADD_PHRED".into(),
+                    "AA".into(),
+                    "SpliceAI_pred_DS_AG".into(),
+                    "am_pathogenicity".into(),
+                ],
+                Some("GRCh38".into()),
+            );
+            assert_stream_matches_value("plugins_mixed", &pfmt, &[&v]);
+            assert_stream_matches_value(
+                "plugins_declared_row_empty",
+                &pfmt,
+                &[&make_annotated_variant()],
+            );
+        }
+
+        {
+            let mut cv_edge = make_annotated_variant();
+            cv_edge.allele_string = "A/T/G/T".into();
+            let mut cv1 = ColocatedVariant::default();
+            cv1.id = "rs1".into();
+            cv1.start = 100;
+            cv1.end = 100;
+            cv1.strand = 1;
+            cv1.allele_string = Some("0".into());
+            cv1.var_synonyms = Some("0".into());
+            let mut detail = ClinVarDetail::default();
+            detail.clin_sig_allele = Some("0".into());
+            cv1.clinvar = Some(Box::new(detail));
+            cv1.frequency_strings
+                .insert("minor_allele".into(), "0".into());
+            cv1.frequency_strings.insert("AF".into(), "A:0.25".into());
+            let mut cv2 = ColocatedVariant::default();
+            cv2.id = "rs2".into();
+            cv2.start = 100;
+            cv2.end = 100;
+            cv2.strand = 1;
+            cv2.frequency_strings.insert("custom_af".into(), "0".into());
+            cv_edge.colocated_variants = vec![cv1, cv2];
+            assert_stream_matches_value(
+                "colocated_edge_cases",
+                &fmt(FieldOptions::default()),
+                &[&cv_edge],
+            );
+        }
+
+        // Repeated reuse of `rows` and appending multiple records into one `out` buffer.
+        let f = fmt(everything);
+        let mut out = Vec::new();
+        let mut rows = Vec::new();
+        assert!(f.append_record_bytes(&mut out, &[&rich], &mut rows));
+        let first_len = out.len();
+        out.push(b'\n');
+        assert!(f.append_record_bytes(&mut out, &[&make_annotated_variant()], &mut rows));
+        let expected_first = serde_json::to_string(&f.format_record_value(&[&rich])).unwrap();
+        let expected_second =
+            serde_json::to_string(&f.format_record_value(&[&make_annotated_variant()])).unwrap();
+        assert_eq!(&out[..first_len], expected_first.as_bytes());
+        assert_eq!(&out[first_len + 1..], expected_second.as_bytes());
+    }
+
+    /// Targeted streaming-vs-value parity for adversarial numeric boundaries
+    /// (`i64::MIN`, `1e15`, `1000000000000000.0`, `-0.0`, `0 but true`,
+    /// non-finite tokens), `first.id` (`"0"`, `"."`), `VariantAllele`
+    /// (`reference_allele_row`, `shifted_allele`), unflagged plugins
+    /// (`CELL_TYPE`, `TRANSCRIPTION_FACTORS`, `REF_ALLELE`), domains, and
+    /// position edge cases.
+    #[test]
+    fn append_record_bytes_matches_edge_numbers_ids_alleles_and_unflagged_plugins() {
+        use vep_core::consequence::{MotifFields, OwnSpanPositions};
+
+        // Numeric boundaries (including i64::MIN, 1e15, 1000000000000000.0) & escaping.
+        {
+            let mut v = make_annotated_variant();
+            v.id = Some("id\"with\\slash\t\n\r\x08\x0c\x00\x0b\x1f\x7f_ü🧬".into());
+            v.raw_input = Some("21\t1\t\"q\"\t\\b\t\x01\x02\x1f\t🧬".into());
+            v.individual = Some("YES".into());
+            let tc = &mut v.transcript_consequences[0];
+            edit_transcript(tc, |t| {
+                t.gene_symbol = Some("YES".into());
+                t.gene_symbol_source = Some("0 but true".into());
+                t.hgnc_id = Some("Inf".into());
+                t.tsl = Some("NaN".into());
+                t.ccds = Some("-1e400".into());
+                t.biotype = " 1.5e3 ".into();
+                t.appris = Some("-9223372036854775808".into());
+                t.mane_select = Some("1e15".into());
+                t.mane_plus_clinical = Some("1000000000000000.0".into());
+            });
+            tc.exon = Some("0.5500299334526062".into());
+            tc.intron = Some("18446744073709551615".into());
+            tc.amino_acids = Some("-0.0".into());
+            tc.codons = Some("1e-400".into());
+            let opts = FieldOptions {
+                individual: true,
+                symbol: true,
+                biotype: true,
+                tsl: true,
+                ccds: true,
+                appris: true,
+                mane_select: true,
+                mane_plus_clinical: true,
+                numbers: true,
+                ..Default::default()
+            };
+            assert_stream_matches_value("edge_numbers_yes_and_escaping", &fmt(opts), &[&v]);
+        }
+
+        // first.id = Some("0") (Perl-false -> variation_name) and Some(".") (Perl-true -> ".").
+        {
+            let f = fmt(FieldOptions::default());
+            for (label, id) in [("id_zero", "0"), ("id_dot", ".")] {
+                let mut v = make_annotated_variant();
+                v.id = Some(id.into());
+                assert_stream_matches_value(label, &f, &[&v]);
+            }
+        }
+
+        // VariantAllele: reference_allele_row (with & without used_ref) and shifted_allele.
+        {
+            let f = fmt(FieldOptions::default());
+            let mut ref_row = make_annotated_variant();
+            ref_row.reference_allele_row = true;
+            ref_row.transcript_consequences[0].used_ref = Some("T".into());
+            assert_stream_matches_value("reference_allele_row_used_ref", &f, &[&ref_row]);
+
+            ref_row.transcript_consequences[0].used_ref = None;
+            assert_stream_matches_value("reference_allele_row_no_used_ref", &f, &[&ref_row]);
+
+            let mut shifted = make_annotated_variant();
+            shifted.transcript_consequences[0].shifted_allele = Some("GC".into());
+            assert_stream_matches_value("shifted_allele", &f, &[&shifted]);
+        }
+
+        // Unflagged plugin fields: CELL_TYPE, TRANSCRIPTION_FACTORS, REF_ALLELE.
+        {
+            let mut empty_ref = make_annotated_variant();
+            empty_ref.allele_string = "/G".into();
+            let pfmt_ref =
+                JsonOutputFormatter::new(FieldOptions::default(), vec!["REF_ALLELE".into()], None);
+            assert_stream_matches_value("unflagged_plugin_ref_allele", &pfmt_ref, &[&empty_ref]);
+
+            let mut reg_v = make_annotated_variant();
+            let mut reg = TranscriptConsequence::default();
+            reg.feature_id = Some(Arc::from("ENSR000001"));
+            reg.feature_type = FeatureType::RegulatoryFeature;
+            reg.consequences = smallvec![Consequence::RegulatoryRegionVariant];
+            reg.cell_type = Some(Vec::new().into());
+            let mut motif = TranscriptConsequence::default();
+            motif.feature_id = Some(Arc::from("ENSM000001"));
+            motif.feature_type = FeatureType::MotifFeature;
+            motif.consequences = smallvec![Consequence::TfBindingSiteVariant];
+            motif.motif = Some(Box::new(MotifFields::new(
+                Arc::from("ENSPFM01"),
+                Some(1),
+                None,
+                None,
+                Vec::new().into(),
+            )));
+            reg_v.transcript_consequences = vec![reg, motif];
+            let pfmt_reg = JsonOutputFormatter::new(
+                FieldOptions::default(),
+                vec!["CELL_TYPE".into(), "TRANSCRIPTION_FACTORS".into()],
+                None,
+            );
+            assert_stream_matches_value("unflagged_plugin_cell_type_and_tfs", &pfmt_reg, &[&reg_v]);
+        }
+
+        // Structural fallback & dash_is_a_value on Allele/USED_REF/GIVEN_REF.
+        {
+            let mut sv = make_annotated_variant();
+            sv.is_structural = true;
+            assert_stream_matches_value("structural_fallback", &fmt(all_flags_options()), &[&sv]);
+
+            let mut dash = make_annotated_variant();
+            dash.ref_allele = b"-".to_vec();
+            dash.alt_alleles = vec![b"-".to_vec()];
+            dash.allele_string = "-/-".into();
+            dash.transcript_consequences[0].used_ref = Some("-".into());
+            let opts = FieldOptions {
+                use_transcript_ref: true,
+                ..Default::default()
+            };
+            assert_stream_matches_value("dash_is_a_value_fields", &fmt(opts), &[&dash]);
+        }
+
+        // Degenerate domains, exempt gene/transcript IDs, total_length, and partial own_span.
+        {
+            let dom_opts = FieldOptions {
+                domains: true,
+                ..Default::default()
+            };
+            for (label, domains) in [
+                ("domains_all_empty", vec![(String::new(), String::new())]),
+                ("domains_single_dash", vec![("-".into(), String::new())]),
+                (
+                    "domains_no_match_empty_array",
+                    vec![("foo".into(), String::new())],
+                ),
+                (
+                    "domains_colon_in_label_and_id",
+                    vec![
+                        ("a:b".into(), "c".into()),
+                        ("(".into(), "x:y".into()),
+                        ("0".into(), "Pfam:PF1".into()),
+                    ],
+                ),
+            ] {
+                let mut dom_v = make_annotated_variant();
+                dom_v.transcript_consequences[0].domains = domains;
+                assert_stream_matches_value(label, &fmt(dom_opts.clone()), &[&dom_v]);
+            }
+
+            let mut id_v = make_annotated_variant();
+            edit_transcript(&mut id_v.transcript_consequences[0], |t| {
+                t.gene_stable_id = "YES".into();
+                t.stable_id = "YES".into();
+                t.flags = Arc::from(["non_cds_flag".to_string()]);
+            });
+            assert_stream_matches_value(
+                "yes_gene_and_transcript_id",
+                &fmt(FieldOptions::default()),
+                &[&id_v],
+            );
+            edit_transcript(&mut id_v.transcript_consequences[0], |t| {
+                t.gene_stable_id = "12345".into();
+                t.stable_id = "67890".into();
+            });
+            assert_stream_matches_value(
+                "numeric_gene_and_transcript_id",
+                &fmt(FieldOptions::default()),
+                &[&id_v],
+            );
+
+            let mut tl = make_annotated_variant();
+            tl.transcript_consequences[0].cdna_position = None;
+            tl.transcript_consequences[0].cdna_total = Some(1200);
+            tl.transcript_consequences[0].cds_position = Some("366".into());
+            tl.transcript_consequences[0].cds_total = Some(900);
+            tl.transcript_consequences[0].protein_position = Some("122".into());
+            tl.transcript_consequences[0].protein_total = Some(300);
+            tl.transcript_consequences[0].own_span_positions = Some(Box::new(OwnSpanPositions {
+                cdna: None,
+                cds: Some("365".into()),
+                protein: None,
+            }));
+            assert_stream_matches_value(
+                "total_length_none_and_single",
+                &fmt(FieldOptions {
+                    total_length: true,
+                    ..Default::default()
+                }),
+                &[&tl],
+            );
+            assert_stream_matches_value(
+                "own_span_partial_none",
+                &fmt(FieldOptions {
+                    positions_of_own_span: true,
+                    ..Default::default()
+                }),
+                &[&tl],
+            );
+
+            // Streaming plugin path: flat scalar plugins, tc override with ""/"-"/"YES",
+            // GWAS_/DownstreamProtein/AA empty strings, intergenic_row_plugin_keys,
+            // heap spill (>24 keys), and fallback on nested am_*/cdna_mid keys.
+            let mut plugin_names: Vec<String> = vec![
+                "CADD_PHRED".into(),
+                "LOEUF".into(),
+                "GWAS_beta".into(),
+                "DownstreamProtein".into(),
+                "AA".into(),
+                "am_pathogenicity".into(),
+                "cdna_mid".into(),
+                "IntergenicOnly".into(),
+                "RestrictedTx".into(),
+            ];
+            for i in 0..26 {
+                plugin_names.push(format!("ZPlugin_{i:02}"));
+            }
+            let mut opts_p = FieldOptions {
+                symbol: true,
+                biotype: true,
+                ..Default::default()
+            };
+            opts_p.plugin_row_kinds = std::sync::Arc::new(std::collections::HashMap::from([(
+                "RestrictedTx".to_string(),
+                vec![RowKind::Transcript],
+            )]));
+            let fmt_p = JsonOutputFormatter::new(opts_p, plugin_names, Some("GRCh38".into()));
+
+            let mut v_flat = make_annotated_variant();
+            v_flat
+                .plugin_data
+                .insert("CADD_PHRED".into(), "24.5".into());
+            v_flat.plugin_data.insert("LOEUF".into(), "0.12".into());
+            v_flat.plugin_data.insert("GWAS_beta".into(), String::new());
+            v_flat
+                .plugin_data
+                .insert("IntergenicOnly".into(), "ig_val".into());
+            v_flat
+                .intergenic_row_plugin_keys
+                .push("IntergenicOnly".into());
+            v_flat
+                .plugin_data
+                .insert("RestrictedTx".into(), "tx_val".into());
+            for i in 0..26 {
+                v_flat
+                    .plugin_data
+                    .insert(format!("ZPlugin_{i:02}"), format!("{i}"));
+            }
+            v_flat.transcript_consequences[0]
+                .plugin_data
+                .insert("LOEUF".into(), "-".into());
+            v_flat.transcript_consequences[0]
+                .plugin_data
+                .insert("DownstreamProtein".into(), String::new());
+            v_flat.transcript_consequences[0]
+                .plugin_data
+                .insert("AA".into(), "YES".into());
+            assert_stream_matches_value("streaming_flat_plugins_and_spill", &fmt_p, &[&v_flat]);
+
+            let mut v_ig = v_flat.clone();
+            v_ig.transcript_consequences.clear();
+            assert_stream_matches_value("streaming_intergenic_plugin_kinds", &fmt_p, &[&v_ig]);
+
+            let mut v_nested = v_flat.clone();
+            v_nested.transcript_consequences[0]
+                .plugin_data
+                .insert("am_pathogenicity".into(), "0.91".into());
+            assert_stream_matches_value("fallback_nested_alphamissense", &fmt_p, &[&v_nested]);
+
+            let mut v_span = v_flat.clone();
+            v_span.transcript_consequences[0]
+                .plugin_data
+                .insert("cdna_mid".into(), "42".into());
+            assert_stream_matches_value("fallback_coord_span_plugin_key", &fmt_p, &[&v_span]);
+
+            // Adversarial streaming vs value parity: case collisions, escaped &
+            // unicode keys, multi-key span probes (`cds_mid`, `sift_q`, `polyphen_q`,
+            // `protein_mid`), `dash_is_a_value` (`USED_REF`/`GIVEN_REF`),
+            // `plugin_value_is_a_list` (`SpliceVault_top_events`), unflagged flag
+            // fields (`TSL`, `VARIANT_CLASS`, `CHECK_REF`), `tc` overriding
+            // variant values across stack/heap spill, and Regulatory/Motif rows.
+            let mut adv_plugins: Vec<String> = vec![
+                "CADD_PHRED".into(),
+                "DupKey".into(),
+                "dupkey".into(),
+                "ExactDup".into(),
+                "ExactDup".into(),
+                "a\"b".into(),
+                "a\\b".into(),
+                "a\tb".into(),
+                "café".into(),
+                "cds_mid".into(),
+                "sift_q".into(),
+                "polyphen_q".into(),
+                "protein_mid".into(),
+                "USED_REF".into(),
+                "GIVEN_REF".into(),
+                "SpliceVault_top_events".into(),
+                "SpliceAI_pred_DS_AG".into(),
+                "5UTR_annotation".into(),
+                "TSL".into(),
+                "VARIANT_CLASS".into(),
+                "CHECK_REF".into(),
+                "GWAS_p".into(),
+                "DownstreamProtein".into(),
+                "AA".into(),
+                "TxOnly".into(),
+                "IgOnly".into(),
+            ];
+            for i in 0..26 {
+                adv_plugins.push(format!("Spill_{i:02}"));
+            }
+            let mut opts_adv = FieldOptions {
+                symbol: true,
+                biotype: true,
+                sift: true,
+                polyphen: true,
+                regulatory: true,
+                cell_type: true,
+                ..Default::default()
+            };
+            opts_adv.plugin_row_kinds = std::sync::Arc::new(std::collections::HashMap::from([(
+                "TxOnly".to_string(),
+                vec![RowKind::Transcript],
+            )]));
+            let fmt_adv = JsonOutputFormatter::new(opts_adv, adv_plugins, Some("GRCh38".into()));
+
+            // 1. Streamable flat + unicode + protein_mid + spill + tc override
+            //    on both early (stack) and late (heap) keys + GWAS/AA edge values.
+            let mut v_adv = make_annotated_variant();
+            v_adv.transcript_consequences[0].sift = Some("tolerated(0.5)".into());
+            v_adv.transcript_consequences[0].polyphen = Some("benign(0.01)".into());
+            v_adv
+                .plugin_data
+                .insert("CADD_PHRED".into(), "0 but true".into());
+            v_adv.plugin_data.insert("café".into(), " 42 ".into());
+            v_adv.plugin_data.insert("protein_mid".into(), "7".into());
+            v_adv.plugin_data.insert("GWAS_p".into(), "".into());
+            v_adv.plugin_data.insert("AA".into(), "-".into());
+            v_adv
+                .plugin_data
+                .insert("DownstreamProtein".into(), "YES".into());
+            v_adv.plugin_data.insert("TSL".into(), "1".into());
+            v_adv
+                .plugin_data
+                .insert("VARIANT_CLASS".into(), "SNV".into());
+            v_adv.plugin_data.insert("CHECK_REF".into(), "ok".into());
+            v_adv.plugin_data.insert("TxOnly".into(), "tx".into());
+            v_adv.plugin_data.insert("IgOnly".into(), "ig".into());
+            v_adv.intergenic_row_plugin_keys.push("IgOnly".into());
+            for i in 0..25 {
+                v_adv
+                    .plugin_data
+                    .insert(format!("Spill_{i:02}"), format!("{i}"));
+            }
+            v_adv.transcript_consequences[0]
+                .plugin_data
+                .insert("Spill_00".into(), "override0".into());
+            v_adv.transcript_consequences[0]
+                .plugin_data
+                .insert("Spill_24".into(), "".into());
+            v_adv.transcript_consequences[0]
+                .plugin_data
+                .insert("Spill_25".into(), "-0.0".into());
+            v_adv.transcript_consequences[0]
+                .plugin_data
+                .insert("GWAS_p".into(), "-".into());
+            v_adv.transcript_consequences[0]
+                .plugin_data
+                .insert("AA".into(), "".into());
+            assert_stream_matches_value("adv_streamable_spill_overrides", &fmt_adv, &[&v_adv]);
+
+            // 2. Regulatory & Motif rows with TxOnly/IgOnly + tc override on TxOnly.
+            let mut v_reg = v_adv.clone();
+            let mut reg_tc = make_annotated_variant().transcript_consequences.remove(0);
+            reg_tc.feature_type = FeatureType::RegulatoryFeature;
+            reg_tc.cell_type = Some(Vec::new().into());
+            reg_tc
+                .plugin_data
+                .insert("TxOnly".into(), "row_wins".into());
+            let mut motif_tc = make_annotated_variant().transcript_consequences.remove(0);
+            motif_tc.feature_type = FeatureType::MotifFeature;
+            motif_tc.motif = Some(Box::new(vep_core::consequence::MotifFields::new(
+                Arc::from("ENSM001"),
+                Some(3),
+                Some(true),
+                Some(0.123),
+                Vec::new().into(),
+            )));
+            v_reg.transcript_consequences = vec![reg_tc, motif_tc];
+            assert_stream_matches_value("adv_reg_and_motif_rows", &fmt_adv, &[&v_reg]);
+
+            // 3. Fallback triggers: escaped key, case-colliding key, exact-dup key,
+            //    span keys, dash_is_a_value, list/nested, undeclared key.
+            for (label, key, val) in [
+                ("adv_escaped_quote", "a\"b", "1"),
+                ("adv_escaped_slash", "a\\b", "1"),
+                ("adv_escaped_tab", "a\tb", "1"),
+                ("adv_case_dup", "DupKey", "1"),
+                ("adv_exact_dup", "ExactDup", "1"),
+                ("adv_cds_mid", "cds_mid", "1"),
+                ("adv_sift_q", "sift_q", "1"),
+                ("adv_polyphen_q", "polyphen_q", "1"),
+                ("adv_used_ref_dash", "USED_REF", "-"),
+                ("adv_given_ref_dash", "GIVEN_REF", "-"),
+                (
+                    "adv_splicevault_list",
+                    "SpliceVault_top_events",
+                    "1:a:b:c:d",
+                ),
+                ("adv_spliceai", "SpliceAI_pred_DS_AG", "0.5"),
+                ("adv_utr", "5UTR_annotation", "a=1"),
+                ("adv_undeclared_key", "UNDECLARED_DYNAMIC", "99"),
+            ] {
+                let mut v_case = make_annotated_variant();
+                v_case.transcript_consequences[0].sift = Some("tolerated(0.5)".into());
+                v_case.transcript_consequences[0].polyphen = Some("benign(0.01)".into());
+                v_case.transcript_consequences[0]
+                    .plugin_data
+                    .insert(key.into(), val.into());
+                assert_stream_matches_value(label, &fmt_adv, &[&v_case]);
+            }
+        }
     }
 }
