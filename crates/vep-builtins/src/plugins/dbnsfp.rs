@@ -306,8 +306,14 @@ impl DbNsfpPlugin {
             .eq(row_change.bytes())
     }
 
-    /// The selected columns of `record` for a row of transcript `transcript_id`.
-    fn fields(&self, record: &TabixRecord, transcript_id: &str) -> IndexMap<String, String> {
+    /// Iterates the selected columns of `record` for `transcript_id`, calling
+    /// `emit(output_name, value)` for each populated column (dbNSFP.pm:349-431).
+    fn for_each_field(
+        &self,
+        record: &TabixRecord,
+        transcript_id: &str,
+        mut emit: impl FnMut(&str, String),
+    ) {
         // The record's `Ensembl_transcriptid` entries and the row's place among
         // them are read under `transcript_match` alone (dbNSFP.pm:349-361).
         let transcript_ids: Vec<&str> = if self.transcript_match {
@@ -319,14 +325,13 @@ impl DbNsfpPlugin {
             Vec::new()
         };
         let transcript_index = transcript_ids.iter().position(|id| *id == transcript_id);
-        let mut fields = IndexMap::with_capacity(self.selected.len());
         // A cell past the row's last filled one is undefined and skipped
         // (dbNSFP.pm:428-431, :407); an empty cell before it is the empty
         // value, written as every value but `.` is (:408).
         let present = split_field_count(&record.columns);
         for column in &self.selected {
             let Some(column_index) = column.index else {
-                fields.insert(column.output_name.clone(), INVALID_FIELD.to_string());
+                emit(&column.output_name, INVALID_FIELD.to_string());
                 continue;
             };
             let raw = if column_index == self.chr_col {
@@ -374,8 +379,35 @@ impl DbNsfpPlugin {
                     value = Cow::Owned(value.replace(from.as_str(), to));
                 }
             }
-            fields.insert(column.output_name.clone(), value.into_owned());
+            emit(&column.output_name, value.into_owned());
         }
+    }
+
+    /// Writes the selected columns of `record` directly into `row`, avoiding a
+    /// temporary per-row `IndexMap` allocation while keeping the empty-string
+    /// marks of `Tab.pm:128` and `OutputFactory/JSON.pm:327`.
+    fn write_fields(&self, record: &TabixRecord, row: &mut TranscriptConsequence) {
+        let transcript_id = row.transcript_id().to_string();
+        let mut reserved = false;
+        self.for_each_field(record, &transcript_id, |key, value| {
+            if !reserved {
+                row.plugin_data.reserve(self.selected.len());
+                reserved = true;
+            }
+            // An empty value here is a cell the row has (dbNSFP.pm:407 skips the
+            // undefined ones), Ensembl VEP's empty string. A later plugin's value
+            // replaces an earlier one under the same key
+            // (OutputFactory.pm:2239-2240), its mark too.
+            row.set_plugin_value(key.to_string(), value, true);
+        });
+    }
+
+    /// The selected columns of `record` for a row of transcript `transcript_id`.
+    fn fields(&self, record: &TabixRecord, transcript_id: &str) -> IndexMap<String, String> {
+        let mut fields = IndexMap::with_capacity(self.selected.len());
+        self.for_each_field(record, transcript_id, |key, value| {
+            fields.insert(key.to_string(), value);
+        });
         fields
     }
 
@@ -1063,16 +1095,32 @@ impl BuiltinPlugin for DbNsfpPlugin {
         self.refseq_or_merged = refseq || merged;
     }
 
+    fn prefetch_reads_consequences(&self) -> bool {
+        true
+    }
+
     fn prefetch(&self, variants: &[InputVariant]) -> Result<Option<PrefetchData>, PluginError> {
         let Some(store) = &self.store else {
             return Ok(None);
         };
-        // Only a single-base substitution is annotated, so only those are read.
+        let eligible = |v: &&InputVariant| {
+            self.annotates_variant(v)
+                && v.start == v.end
+                && matches!(
+                    v.forward_strand_alleles().1.as_ref(),
+                    b"A" | b"C" | b"G" | b"T"
+                )
+                && v.transcript_consequences.iter().any(|row| {
+                    self.annotates_row(row)
+                        && self.filter.passes(row)
+                        && (!self.pep_match || row.amino_acids.is_some())
+                })
+        };
         if let Some(tabix) = store.as_tabix() {
             let batch = tabix.query_batch_snv_filtered(
                 variants
                     .iter()
-                    .filter(|v| self.annotates_variant(v) && v.start == v.end)
+                    .filter(eligible)
                     .map(|v| (table_contig(v, self.assembly), v.start, v.end, v)),
                 None,
                 self.alt_col,
@@ -1082,7 +1130,7 @@ impl BuiltinPlugin for DbNsfpPlugin {
         }
         let regions: Vec<(&str, u64, u64)> = variants
             .iter()
-            .filter(|v| self.annotates_variant(v) && v.start == v.end)
+            .filter(eligible)
             .map(|v| (table_contig(v, self.assembly), v.start, v.end))
             .collect();
         if regions.is_empty() {
@@ -1092,51 +1140,60 @@ impl BuiltinPlugin for DbNsfpPlugin {
         Ok(Some(PrefetchData::new(batch)))
     }
 
+    fn supports_chunk_execution(&self) -> bool {
+        true
+    }
+
+    fn annotate_chunk(
+        &self,
+        variants: &mut [InputVariant],
+        _offset: usize,
+        data: &PrefetchData,
+    ) -> Result<(), PluginError> {
+        let batch: &BatchQueryResult = data.downcast_ref()?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut records: Vec<&TabixRecord> = Vec::new();
+        for variant in variants.iter_mut() {
+            if !self.annotates_variant(variant) || variant.start != variant.end {
+                continue;
+            }
+            let (_, alt) = variant.forward_strand_alleles();
+            if !matches!(alt.as_ref(), b"A" | b"C" | b"G" | b"T") {
+                continue;
+            }
+            let alt = alt.into_owned();
+            records.clear();
+            records.extend(batch.lookup_iter(
+                table_contig(variant, self.assembly),
+                variant.start,
+                variant.end,
+            ));
+            if records.is_empty() {
+                continue;
+            }
+            for row in &mut variant.transcript_consequences {
+                if !self.annotates_row(row) || !self.filter.passes(row) {
+                    continue;
+                }
+                let Some(record) = records.iter().find(|record| {
+                    self.record_matches(record, variant.start, &alt, row.amino_acids.as_deref())
+                }) else {
+                    continue;
+                };
+                self.write_fields(record, row);
+            }
+        }
+        Ok(())
+    }
+
     fn annotate(
         &self,
         variants: &mut [InputVariant],
         data: PrefetchData,
     ) -> Result<(), PluginError> {
-        let batch: BatchQueryResult = data.downcast()?;
-        for variant in variants.iter_mut() {
-            if !self.annotates_variant(variant) || variant.start != variant.end {
-                continue;
-            }
-            let records = batch.lookup(
-                table_contig(variant, self.assembly),
-                variant.start,
-                variant.end,
-            );
-            if records.is_empty() {
-                continue;
-            }
-            for tc_idx in 0..variant.transcript_consequences.len() {
-                let consequence = &variant.transcript_consequences[tc_idx];
-                if !self.annotates_row(consequence) {
-                    continue;
-                }
-                let fields = self.annotate_row(consequence, variant, &records);
-                if !fields.is_empty() {
-                    // An empty value here is a cell the row has (:407 skips
-                    // the undefined ones), Ensembl VEP's empty string: an
-                    // empty tab cell and `""` in JSON (Tab.pm:128,
-                    // OutputFactory/JSON.pm:327), which the row's list names.
-                    // A later plugin's value replaces an earlier one under
-                    // the same key (OutputFactory.pm:2239-2240), its mark too.
-                    let row = &mut variant.transcript_consequences[tc_idx];
-                    row.plugin_empty_strings
-                        .retain(|key| !fields.contains_key(key));
-                    row.plugin_empty_strings.extend(
-                        fields
-                            .iter()
-                            .filter(|(_, value)| value.is_empty())
-                            .map(|(key, _)| key.clone()),
-                    );
-                    row.plugin_data.extend(fields);
-                }
-            }
-        }
-        Ok(())
+        crate::traits::annotate_in_chunks(self, variants, &data)
     }
 
     fn run_batch(&self, variants: &mut [InputVariant]) -> Result<(), PluginError> {
@@ -2988,5 +3045,235 @@ mod tests {
         let plugin = loaded(&named_mt, None);
         assert_eq!(sift(&plugin, "MT"), own);
         assert_eq!(sift(&plugin, "chrM"), None);
+    }
+
+    /// `prefetch_reads_consequences` is enabled so `prefetch` skips variants
+    /// whose rows cannot be annotated (intronic, missing `amino_acids` under
+    /// `pep_match`, non-SNV, or non-ACGT alt) while still annotating eligible
+    /// forward- and reverse-strand missense SNVs identically to per-row runs.
+    #[test]
+    fn prefetch_filters_by_consequences_and_matches_per_row_annotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_tabix_fixture(
+            dir.path(),
+            "dbNSFP4.9a_prefetch_filter.gz",
+            &[
+                HEADER,
+                &detection_row(),
+                &row(
+                    ("21", 100, 100),
+                    ("A", "G"),
+                    ("R", "G"),
+                    "ENST1",
+                    "0.05",
+                    ".",
+                ),
+                &row(
+                    ("21", 200, 200),
+                    ("C", "T"),
+                    ("A", "V"),
+                    "ENST2",
+                    "0.25",
+                    ".",
+                ),
+            ],
+            IndexSpec::standard(),
+        );
+        let plugin = load(
+            Some(Assembly::Grch38),
+            &[file.to_str().unwrap(), "SIFT_score", "pep_match=1"],
+        )
+        .unwrap();
+        assert!(plugin.prefetch_reads_consequences());
+
+        // Eligible forward-strand missense SNV
+        let mut v_hit = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        v_hit.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::MissenseVariant,
+            Some("R/G"),
+        ));
+        // Eligible reverse-strand missense SNV (G/A on - strand = C/T on + strand)
+        let mut v_rev = InputVariant::new("21".into(), 200, 200, b"G".to_vec(), b"A".to_vec());
+        v_rev.strand = vep_core::coordinate::Strand::Reverse;
+        v_rev.transcript_consequences.push(consequence(
+            "ENST2",
+            Consequence::MissenseVariant,
+            Some("A/V"),
+        ));
+        // Ineligible: intronic only
+        let mut v_intron = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        v_intron.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::IntronVariant,
+            None,
+        ));
+        // Ineligible under pep_match=1: missense without amino_acids
+        let mut v_no_aa = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        v_no_aa.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::MissenseVariant,
+            None,
+        ));
+        // Ineligible: 1-base non-ACGT SNV (`A -> N`)
+        let mut v_non_acgt = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"N".to_vec());
+        v_non_acgt.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::MissenseVariant,
+            Some("R/G"),
+        ));
+        // Ineligible: deletion (start != end)
+        let mut v_del = InputVariant::new("21".into(), 100, 101, b"AG".to_vec(), b"-".to_vec());
+        v_del.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::MissenseVariant,
+            Some("R/G"),
+        ));
+        // Ineligible: no transcript consequences at all
+        let v_empty = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+
+        let mut batch = vec![v_hit, v_rev, v_intron, v_no_aa, v_non_acgt, v_del, v_empty];
+        plugin.run_batch(&mut batch).unwrap();
+        assert_eq!(
+            batch[0].transcript_consequences[0]
+                .plugin_data
+                .get("SIFT_score")
+                .map(String::as_str),
+            Some("0.05")
+        );
+        assert_eq!(
+            batch[1].transcript_consequences[0]
+                .plugin_data
+                .get("SIFT_score")
+                .map(String::as_str),
+            Some("0.25")
+        );
+        assert!(batch[2].transcript_consequences[0].plugin_data.is_empty());
+        assert!(batch[3].transcript_consequences[0].plugin_data.is_empty());
+        assert!(batch[4].transcript_consequences[0].plugin_data.is_empty());
+        assert!(batch[5].transcript_consequences[0].plugin_data.is_empty());
+        assert!(batch[6].transcript_consequences.is_empty());
+
+        // With `pep_match=0,consequence=ALL`, a row without `amino_acids` is
+        // still eligible and annotated, while RegulatoryFeature and
+        // MotifFeature rows stay excluded.
+        let plugin_all = load(
+            Some(Assembly::Grch38),
+            &[
+                file.to_str().unwrap(),
+                "SIFT_score",
+                "pep_match=0",
+                "consequence=ALL",
+            ],
+        )
+        .unwrap();
+        let mut v_all = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        v_all
+            .transcript_consequences
+            .push(consequence("ENST1", Consequence::IntronVariant, None));
+        let mut v_reg_only = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        let mut reg = consequence("ENSR1", Consequence::RegulatoryRegionVariant, None);
+        reg.feature_type = FeatureType::RegulatoryFeature;
+        v_reg_only.transcript_consequences.push(reg);
+        let mut v_motif_only =
+            InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        let mut motif = consequence("ENSM1", Consequence::TfBindingSiteVariant, None);
+        motif.feature_type = FeatureType::MotifFeature;
+        v_motif_only.transcript_consequences.push(motif);
+        let mut batch_all = vec![v_all, v_reg_only, v_motif_only];
+        plugin_all.run_batch(&mut batch_all).unwrap();
+        assert_eq!(
+            batch_all[0].transcript_consequences[0]
+                .plugin_data
+                .get("SIFT_score")
+                .map(String::as_str),
+            Some("0.05")
+        );
+        assert!(batch_all[1].transcript_consequences[0]
+            .plugin_data
+            .is_empty());
+        assert!(batch_all[2].transcript_consequences[0]
+            .plugin_data
+            .is_empty());
+
+        // Also exercise the `.vpd` BinaryStore prefetch branch (both non-empty
+        // and all-filtered empty regions).
+        use crate::binary_store::{BinaryStoreWriter, ContentIdentity};
+        let header: Arc<Vec<String>> = Arc::new(
+            HEADER
+                .trim_start_matches('#')
+                .split('\t')
+                .map(str::to_string)
+                .collect(),
+        );
+        let to_rec = |line: String| {
+            let columns: Vec<String> = line.split('\t').map(str::to_string).collect();
+            let start: u64 = columns[1].parse().unwrap();
+            TabixRecord {
+                chr: columns[0].clone(),
+                start,
+                end: start,
+                columns,
+                header: Some(Arc::clone(&header)),
+            }
+        };
+        let vpd_path = file.with_extension("vpd");
+        BinaryStoreWriter::new(vpd_path)
+            .write(
+                &header,
+                &[
+                    ("1".to_string(), vec![to_rec(detection_row())]),
+                    (
+                        "21".to_string(),
+                        vec![to_rec(row(
+                            ("21", 100, 100),
+                            ("A", "G"),
+                            ("R", "G"),
+                            "ENST1",
+                            "0.05",
+                            ".",
+                        ))],
+                    ),
+                ],
+                &TabixConfig::default(),
+                &ContentIdentity::of_file(&file).unwrap(),
+            )
+            .unwrap();
+        std::fs::remove_file(format!("{}.tbi", file.display())).unwrap();
+        let vpd_plugin = load(
+            Some(Assembly::Grch38),
+            &[file.to_str().unwrap(), "SIFT_score", "pep_match=1"],
+        )
+        .unwrap();
+        let mut vpd_hit = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        vpd_hit.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::MissenseVariant,
+            Some("R/G"),
+        ));
+        let mut vpd_skip = InputVariant::new("21".into(), 100, 100, b"A".to_vec(), b"G".to_vec());
+        vpd_skip.transcript_consequences.push(consequence(
+            "ENST1",
+            Consequence::IntronVariant,
+            None,
+        ));
+        let mut vpd_batch = vec![vpd_hit, vpd_skip.clone()];
+        vpd_plugin.run_batch(&mut vpd_batch).unwrap();
+        assert_eq!(
+            vpd_batch[0].transcript_consequences[0]
+                .plugin_data
+                .get("SIFT_score")
+                .map(String::as_str),
+            Some("0.05")
+        );
+        assert!(vpd_batch[1].transcript_consequences[0]
+            .plugin_data
+            .is_empty());
+        // All-filtered batch short-circuits without querying BinaryStore.
+        let mut vpd_empty_batch = vec![vpd_skip];
+        vpd_plugin.run_batch(&mut vpd_empty_batch).unwrap();
+        assert!(vpd_empty_batch[0].transcript_consequences[0]
+            .plugin_data
+            .is_empty());
     }
 }
