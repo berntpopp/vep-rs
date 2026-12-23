@@ -1504,10 +1504,11 @@ impl LazyTranscriptIndexes {
     /// overlap. The window grows down until it holds the lowest shard of every
     /// gene it holds, as the load keeps the lowest file's copy
     /// (`json_cache::merge_shards`), whose protein features may stand in
-    /// another order than a higher copy's. `None` when the window holds a
-    /// transcript without a `dbID`, which is none of that dump's: a cache built
-    /// from a gene-model file stores a transcript once, in the file of the
-    /// megabase it starts in, so a lower file may hold one the record reaches.
+    /// another order than a higher copy's. `None` when a shard of the window
+    /// holds a record without a `dbID`, whether or not the transcript set
+    /// admits it, which is none of that dump's: a cache built from a
+    /// gene-model file stores a transcript once, in the file of the megabase
+    /// it starts in, so a lower file may hold one the record reaches.
     fn load_window(
         &self,
         chr: &str,
@@ -1549,6 +1550,9 @@ impl LazyTranscriptIndexes {
                 parsed.insert(at, shard);
             }
         }
+        if parsed.values().any(|shard| shard.lacks_db_id) {
+            return Ok(None);
+        }
         let loaded: Vec<usize> = parsed.keys().copied().collect();
         let paths: Vec<PathBuf> = loaded.iter().map(|&at| shards[at].clone()).collect();
         let LoadedTranscripts {
@@ -1556,9 +1560,6 @@ impl LazyTranscriptIndexes {
             gencode: tally,
         } = crate::json_cache::merge_shards(parsed.into_values().map(Ok).collect(), &paths)
             .map_err(|cause| ShardUnreadable::from_load(chr, cause))?;
-        if txs.iter().any(|transcript| transcript.db_id.is_none()) {
-            return Ok(None);
-        }
         if let Some(reference) = &self.reference {
             crate::json_cache::pair_completed_stop_codons(&mut txs, reference);
         }
@@ -2937,6 +2938,31 @@ mod tests {
         let batch = lazy.snapshot([("21".to_string(), reach)]).unwrap();
         assert!(batch.covers(&lazy, "21", 11_000_000, 11_000_000));
         assert_eq!(met(batch.get("21").unwrap(), 3_550_000, 3_550_000).len(), 1);
+    }
+
+    /// A record whose own shard holds models outside the transcript set alone
+    /// loads the whole chromosome too, and meets the RefSeq model a lower
+    /// shard holds.
+    #[test]
+    fn a_cache_without_db_ids_loads_whole_past_a_shard_of_models_outside_the_set() {
+        let dir = shard_cache(false);
+        let shard = |name: &str| dir.path().join("transcripts/21").join(name);
+        let low = std::fs::read_to_string(shard("2000001-3000000.json")).unwrap();
+        std::fs::write(
+            shard("2000001-3000000.json"),
+            low.replace("ENST_G", "NM_000001"),
+        )
+        .unwrap();
+        std::fs::copy(shard("4000001-5000000.json"), shard("3000001-4000000.json")).unwrap();
+        let mut lazy =
+            LazyTranscriptIndexes::new(dir.path().to_str().unwrap(), 5_000, 5_000).unwrap();
+        lazy.transcript_set.source_type = SourceType::RefSeq;
+        let reach = Reach::of(Some(lazy.reach(3_550_000, 3_550_000)));
+        let batch = lazy.snapshot([("21".to_string(), reach)]).unwrap();
+        assert_eq!(
+            met(batch.get("21").unwrap(), 3_550_000, 3_550_000),
+            ["NM_000001 0 low"]
+        );
     }
 
     /// The spans of one chromosome's records merge where they meet, as a

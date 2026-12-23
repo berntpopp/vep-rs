@@ -1679,6 +1679,9 @@ pub(crate) struct ParsedShard {
     transcripts: Vec<Transcript>,
     tally: GencodeTally,
     pub(crate) lowest_start: Option<i64>,
+    /// Whether a record of the shard, inside the transcript set or not, has no
+    /// `dbID`, as every record of a cache built from a gene-model file.
+    pub(crate) lacks_db_id: bool,
 }
 
 /// Parses `shards` in parallel on the global pool, each checked against
@@ -1712,6 +1715,7 @@ pub(crate) fn parse_shards(
                 None => GencodeTally::default(),
             };
             let lowest_start = json_transcripts.iter().map(|jt| jt.start).min();
+            let lacks_db_id = json_transcripts.iter().any(|jt| jt.db_id.is_none());
             let mut codes = AttributeCodes::default();
             let mut transcripts: Vec<Transcript> = json_transcripts
                 .into_iter()
@@ -1732,6 +1736,7 @@ pub(crate) fn parse_shards(
                 transcripts,
                 tally,
                 lowest_start,
+                lacks_db_id,
             })
         })
         .collect()
