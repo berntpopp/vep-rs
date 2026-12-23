@@ -1372,18 +1372,27 @@ fn remove_store(published: &StorePaths) -> Result<()> {
     index_removed.and(data_removed)
 }
 
-/// Run the full cache conversion.
-fn convert_cache(json_dir: &Path, output_dir: &str) -> Result<()> {
-    let output_path = Path::new(output_dir);
-    // Copying a file onto itself truncates it, so a conversion into its own
-    // source would empty every file it copies.
+/// Refuses an `--output-dir` that resolves to the `--json-dir`.
+fn refuse_own_source(json_dir: &Path, output_path: &Path) -> Result<()> {
     if is_same_file(json_dir, output_path) {
         bail!(
             "--output-dir {} is the --json-dir: the conversion would overwrite its own source",
             output_path.display()
         );
     }
+    Ok(())
+}
+
+/// Run the full cache conversion.
+fn convert_cache(json_dir: &Path, output_dir: &str) -> Result<()> {
+    let output_path = Path::new(output_dir);
+    // Copying a file onto itself truncates it, so a conversion into its own
+    // source would empty every file it copies.
+    refuse_own_source(json_dir, output_path)?;
     fs::create_dir_all(output_path).context("Failed to create output directory")?;
+    // A path through a directory that did not exist, such as `<source>/new/..`,
+    // resolves once it is created.
+    refuse_own_source(json_dir, output_path)?;
     // The list replaces this mark as the last write. A conversion that ends
     // before it, even with every file of the cache written, leaves a
     // directory the runtime refuses, where one without a manifest is read
@@ -4484,5 +4493,31 @@ mod tests {
             verified as f64 / more_rows as f64,
             kept as f64 / more_rows as f64
         );
+    }
+
+    /// An `--output-dir` that reaches the `--json-dir` through a directory that
+    /// does not exist yet is refused, and the source keeps every file as it was.
+    #[test]
+    fn a_conversion_onto_its_source_through_a_new_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir_all(source.join("transcripts")).unwrap();
+        let info = r#"{"species":"homo_sapiens","assembly":"GRCh38"}"#;
+        fs::write(source.join("info.json"), info).unwrap();
+        fs::write(source.join("transcripts/21_1-1000000.json"), "[]\n").unwrap();
+
+        let output = source.join("new").join("..");
+        let error = convert_cache(&source, output.to_str().unwrap()).unwrap_err();
+        assert!(
+            error.to_string().contains("overwrite its own source"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(source.join("info.json")).unwrap(), info);
+        assert_eq!(
+            fs::read_to_string(source.join("transcripts/21_1-1000000.json")).unwrap(),
+            "[]\n"
+        );
+        assert!(!source.join("CHECKSUMS.sha256").exists());
+        assert!(!source.join("transcripts/21").exists());
     }
 }
