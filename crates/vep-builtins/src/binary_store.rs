@@ -1731,6 +1731,7 @@ impl<'a> DataWindow<'a> {
             if self.buf.len() < want {
                 self.buf.resize(want, 0);
             }
+            self.len = 0;
             let mut filled = 0usize;
             while filled < want {
                 match self

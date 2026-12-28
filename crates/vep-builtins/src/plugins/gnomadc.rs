@@ -22,7 +22,6 @@
 //!
 //! **Usage:** `--plugin gnomADc,/path/to/gnomad.coverage.tsv.gz`
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use indexmap::IndexMap;
@@ -280,7 +279,7 @@ impl BuiltinPlugin for GnomadcPlugin {
             return Ok(None);
         }
 
-        let mut by_chr: HashMap<&str, Vec<(u64, u64, usize)>> = HashMap::new();
+        let mut by_chr: IndexMap<&str, Vec<(u64, u64, usize)>> = IndexMap::new();
         for (idx, variant) in variants.iter().enumerate() {
             if !self.annotates_variant(variant) {
                 continue;
@@ -388,8 +387,12 @@ impl BuiltinPlugin for GnomadcPlugin {
                 }
             }
             GnomadcPrefetch::Store(per_variant) => {
-                let len = variants.len();
-                for (variant, hit) in variants.iter_mut().zip(&per_variant[offset..offset + len]) {
+                let slice = per_variant
+                    .get(offset..offset + variants.len())
+                    .ok_or_else(|| {
+                        PluginError::Run("gnomADc: prefetch batch length mismatch".into())
+                    })?;
+                for (variant, hit) in variants.iter_mut().zip(slice) {
                     if let Some((sums, count)) = *hit {
                         self.write_sum_means(&sums[..self.keys.len()], count, variant);
                     }
@@ -903,5 +906,33 @@ mod tests {
         plugin.run_batch(&mut variants).unwrap();
         assert!(variants[0].plugin_data.is_empty());
         assert_eq!(variants[1].plugin_data["gnomAD_mean_cov"], "30.0000");
+    }
+
+    #[test]
+    fn annotate_chunk_respects_offset_and_rejects_out_of_bounds_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_tabix_fixture(
+            dir.path(),
+            "coverage.tsv.gz",
+            &[
+                "#chrom\tpos\tmean\tmedian\tover_1\tover_5\tover_10\tover_15\tover_20\tover_25\tover_30\tover_50\tover_100",
+                "21\t100\t12\t12\t1\t1\t1\t0\t0\t0\t0\t0\t0",
+                "21\t200\t45.5\t45\t1\t1\t1\t1\t1\t1\t1\t0\t0",
+            ],
+            IndexSpec::standard(),
+        );
+        let mut plugin = GnomadcPlugin::new();
+        plugin.init(&[file.display().to_string()]).unwrap();
+
+        let mut variants = vec![variant(100, 100), variant(200, 200)];
+        let prefetched = plugin.prefetch(&variants).unwrap().unwrap();
+        plugin
+            .annotate_chunk(&mut variants[1..2], 1, &prefetched)
+            .unwrap();
+        assert!(variants[0].plugin_data.is_empty());
+        assert_eq!(variants[1].plugin_data["gnomAD_mean_cov"], "45.5000");
+        assert!(plugin
+            .annotate_chunk(&mut variants[0..2], 1, &prefetched)
+            .is_err());
     }
 }

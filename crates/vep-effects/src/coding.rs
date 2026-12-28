@@ -8489,12 +8489,6 @@ mod tests {
         }
     }
 
-    /// `hgvsp_del_peptides` reads the alternate sequence under the transcript's
-    /// table: coding sequence `ATG GCT AAA TAA` with 3' UTR `TGA GCA AGA CCC TAA`
-    /// and the stop codon deleted translates on from residue 4 through `TGA`
-    /// (Trp under code 2) and `GCA` to the code-2 stop `AGA`, so the alternate
-    /// peptide is `TrpAla`; the standard code stops at the `TGA` at once and
-    /// leaves it empty. The reference peptide ends before residue 4 either way.
     /// The alternate translation is read once for each span: asked again at
     /// the same span it is the translation of the alternate CDS, and once the
     /// span moves it is that of the new span's alternate CDS.
@@ -8514,6 +8508,12 @@ mod tests {
         assert_ne!(ev.alternate_translation(), first);
     }
 
+    /// `hgvsp_del_peptides` reads the alternate sequence under the transcript's
+    /// table: coding sequence `ATG GCT AAA TAA` with 3' UTR `TGA GCA AGA CCC TAA`
+    /// and the stop codon deleted translates on from residue 4 through `TGA`
+    /// (Trp under code 2) and `GCA` to the code-2 stop `AGA`, so the alternate
+    /// peptide is `TrpAla`; the standard code stops at the `TGA` at once and
+    /// leaves it empty. The reference peptide ends before residue 4 either way.
     #[test]
     fn del_peptides_follow_the_transcripts_table() {
         for (table, alt) in [(2u8, &b"TrpAla"[..]), (1, &b""[..])] {
