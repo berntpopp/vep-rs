@@ -1537,6 +1537,9 @@ impl LazyTranscriptIndexes {
             let results = crate::json_cache::parse_shards(chr, &paths, &self.manifest, options);
             for (at, result) in todo.into_iter().zip(results) {
                 let shard = result.map_err(|cause| ShardUnreadable::from_load(chr, cause))?;
+                if shard.lacks_db_id {
+                    return Ok(None);
+                }
                 // Every lower shard that ends at or past the lowest start this
                 // shard holds holds a gene of it.
                 if let Some(lowest) = shard.lowest_start {
@@ -1549,9 +1552,6 @@ impl LazyTranscriptIndexes {
                 }
                 parsed.insert(at, shard);
             }
-        }
-        if parsed.values().any(|shard| shard.lacks_db_id) {
-            return Ok(None);
         }
         let loaded: Vec<usize> = parsed.keys().copied().collect();
         let paths: Vec<PathBuf> = loaded.iter().map(|&at| shards[at].clone()).collect();
