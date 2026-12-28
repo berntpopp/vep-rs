@@ -10598,6 +10598,18 @@ mod tests {
                         .push((at, SkipReport::Warning(format!("held-at-{i}"))));
                 }
             }
+            // Exercise boundary ties: same index as a malformed-line skip (37),
+            // exact chunk boundary (128), and trailing report after the last item.
+            for (at, tag) in [
+                (37usize, "held-at-skip"),
+                (128usize, "held-at-chunk-end"),
+                (batch.items.len(), "held-at-end"),
+            ] {
+                batch
+                    .reports
+                    .push((at, SkipReport::Warning(tag.to_string())));
+            }
+            batch.reports.sort_by_key(|(at, _)| *at);
             batch
         };
         let pool1 = crate::annotator::build_thread_pool(1).unwrap();
