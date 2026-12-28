@@ -2447,9 +2447,10 @@ const BATCH_BYTES_PER_VARIANT: u64 = 400_000;
 
 impl Config {
     /// The records a batch holds on `threads` annotation threads: `--buffer_size`
-    /// where given, otherwise [`batch_size_for`] on the memory this run may use.
+    /// where given (or changed directly on `Config`), otherwise
+    /// [`batch_size_for`] on the memory this run may use.
     pub(crate) fn batch_size(&self, threads: usize) -> usize {
-        if self.buffer_size_given {
+        if self.buffer_size_given || self.buffer_size != DEFAULT_BUFFER_SIZE {
             self.buffer_size
         } else {
             batch_size_for(threads, available_memory_bytes())
@@ -3115,12 +3116,10 @@ mod tests {
         }
     }
 
-    /// `0` on each numeric runtime knob is the built-in value; any other value
-    /// passes through.
     /// Without `--buffer_size` a batch holds 500 variants per thread between
     /// 5000 and 50000, as many as an eighth of the available memory holds at
     /// 400 kB a variant, and 5000 where the memory is unknown; a given value,
-    /// zero included, is kept.
+    /// zero included, or one assigned directly on `Config`, is kept.
     #[test]
     fn a_batch_is_sized_from_the_threads_and_the_memory_without_buffer_size() {
         let plenty = Some(512 * 1024 * 1024 * 1024);
@@ -3138,6 +3137,11 @@ mod tests {
         let mut config = Config::default();
         assert!(!config.buffer_size_given);
         assert_eq!(config.buffer_size, 5000);
+        // Library callers setting `buffer_size` directly without CLI parsing keep it.
+        for direct in [0, 100, 200_000] {
+            config.buffer_size = direct;
+            assert_eq!(config.batch_size(48), direct);
+        }
         config.buffer_size_given = true;
         for given in [0, 7, 5000, 200_000] {
             config.buffer_size = given;
@@ -3145,6 +3149,8 @@ mod tests {
         }
     }
 
+    /// `0` on each numeric runtime knob is the built-in value; any other value
+    /// passes through.
     #[test]
     fn zero_resolves_to_the_built_in_runtime_values() {
         assert_eq!(resolve_pipeline_depth(0), crate::pipeline::PIPELINE_DEPTH);
