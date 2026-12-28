@@ -32,7 +32,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -282,24 +282,66 @@ type GroupedRecords = (
     ContentIdentity,
 );
 
+/// Resolves `path` as far as the filesystem holds it: the longest existing
+/// prefix is canonicalized and the remaining components are normalized so a
+/// path through a directory that does not exist yet (such as `<dir>/new/..`)
+/// lands on the path it denotes without creating it.
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut base = None;
+    let mut tail = path;
+    for ancestor in path.ancestors().skip(1) {
+        let candidate = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        if let Ok(canonical) = fs::canonicalize(candidate) {
+            base = Some(canonical);
+            tail = path.strip_prefix(ancestor).ok()?;
+            break;
+        }
+    }
+    let mut resolved = base?;
+    let mut missing = 0usize;
+    for component in tail.components() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(Component::RootDir),
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                resolved.push(name);
+                if missing == 0 {
+                    match fs::canonicalize(&resolved) {
+                        Ok(canonical) => resolved = canonical,
+                        Err(_) => missing = 1,
+                    }
+                } else {
+                    missing += 1;
+                }
+            }
+            Component::ParentDir => {
+                resolved.pop();
+                missing = missing.saturating_sub(1);
+            }
+        }
+    }
+    Some(resolved)
+}
+
 /// Whether `a` and `b` name one file: the same path, or paths that resolve to
-/// the same one, as a relative spelling or a symbolic link of it does. A path
-/// at which no file lies resolves to its name in its resolved directory, so
-/// two spellings of an unused name are one file too.
+/// the same one, as a relative spelling, a symbolic link, or a path through a
+/// directory that does not exist yet does.
 fn is_same_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    let resolved = |path: &Path| {
-        fs::canonicalize(path).ok().or_else(|| {
-            let directory = match path.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent,
-                _ => Path::new("."),
-            };
-            Some(fs::canonicalize(directory).ok()?.join(path.file_name()?))
-        })
-    };
-    match (resolved(a), resolved(b)) {
+    match (resolve_path(a), resolve_path(b)) {
         (Some(resolved_a), Some(resolved_b)) => resolved_a == resolved_b,
         _ => false,
     }
@@ -1372,27 +1414,18 @@ fn remove_store(published: &StorePaths) -> Result<()> {
     index_removed.and(data_removed)
 }
 
-/// Refuses an `--output-dir` that resolves to the `--json-dir`.
-fn refuse_own_source(json_dir: &Path, output_path: &Path) -> Result<()> {
+/// Run the full cache conversion.
+fn convert_cache(json_dir: &Path, output_dir: &str) -> Result<()> {
+    let output_path = Path::new(output_dir);
+    // Copying a file onto itself truncates it, so a conversion into its own
+    // source would empty every file it copies.
     if is_same_file(json_dir, output_path) {
         bail!(
             "--output-dir {} is the --json-dir: the conversion would overwrite its own source",
             output_path.display()
         );
     }
-    Ok(())
-}
-
-/// Run the full cache conversion.
-fn convert_cache(json_dir: &Path, output_dir: &str) -> Result<()> {
-    let output_path = Path::new(output_dir);
-    // Copying a file onto itself truncates it, so a conversion into its own
-    // source would empty every file it copies.
-    refuse_own_source(json_dir, output_path)?;
     fs::create_dir_all(output_path).context("Failed to create output directory")?;
-    // A path through a directory that did not exist, such as `<source>/new/..`,
-    // resolves once it is created.
-    refuse_own_source(json_dir, output_path)?;
     // The list replaces this mark as the last write. A conversion that ends
     // before it, even with every file of the cache written, leaves a
     // directory the runtime refuses, where one without a manifest is read
@@ -4496,7 +4529,8 @@ mod tests {
     }
 
     /// An `--output-dir` that reaches the `--json-dir` through a directory that
-    /// does not exist yet is refused, and the source keeps every file as it was.
+    /// does not exist yet is refused before creating anything, and the source
+    /// keeps every file as it was.
     #[test]
     fn a_conversion_onto_its_source_through_a_new_directory_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -4506,12 +4540,20 @@ mod tests {
         fs::write(source.join("info.json"), info).unwrap();
         fs::write(source.join("transcripts/21_1-1000000.json"), "[]\n").unwrap();
 
-        let output = source.join("new").join("..");
-        let error = convert_cache(&source, output.to_str().unwrap()).unwrap_err();
-        assert!(
-            error.to_string().contains("overwrite its own source"),
-            "{error}"
-        );
+        for output in [
+            source.join("new").join(".."),
+            source.join("a").join("b").join("..").join(".."),
+            source.join("new").join("..").join("..").join("source"),
+        ] {
+            let error = convert_cache(&source, output.to_str().unwrap()).unwrap_err();
+            assert!(
+                error.to_string().contains("overwrite its own source"),
+                "{}: {error}",
+                output.display()
+            );
+        }
+        assert!(!source.join("new").exists());
+        assert!(!source.join("a").exists());
         assert_eq!(fs::read_to_string(source.join("info.json")).unwrap(), info);
         assert_eq!(
             fs::read_to_string(source.join("transcripts/21_1-1000000.json")).unwrap(),
@@ -4519,5 +4561,24 @@ mod tests {
         );
         assert!(!source.join("CHECKSUMS.sha256").exists());
         assert!(!source.join("transcripts/21").exists());
+        assert!(is_same_file(
+            &source.join("info.json"),
+            &source.join("new").join("..").join("info.json"),
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o555)).unwrap();
+            let output = source.join("new").join("..");
+            let result = convert_cache(&source, output.to_str().unwrap());
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("overwrite its own source"),
+                "{error}"
+            );
+            assert!(!source.join("new").exists());
+        }
     }
 }
