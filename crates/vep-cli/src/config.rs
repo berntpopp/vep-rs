@@ -2495,34 +2495,50 @@ fn available_memory_bytes() -> Option<u64> {
 
 /// The least headroom of the memory limits set on this process under the cgroup
 /// mount `root`, or `None` where none is set. `own` is `/proc/self/cgroup`: its
-/// `0::<path>` line names the process's cgroup v2 directory, whose limit may
-/// stand on any directory above it, as a Slurm job's does.
+/// `0::<path>` line names the process's cgroup v2 directory and its `memory`
+/// controller line names the cgroup v1 directory, whose limit may stand on any
+/// directory above it, as a Slurm job's does.
 fn cgroup_headroom(root: &std::path::Path, own: &str) -> Option<u64> {
     let read = |path: std::path::PathBuf| -> Option<u64> {
         std::fs::read_to_string(path).ok()?.trim().parse().ok()
     };
     // cgroup v2 names no limit with `max`, which does not parse; v1 writes a
     // limit near `i64::MAX` instead, which the caller's minimum leaves alone.
-    let headroom = |directory: &std::path::Path, limit: &str, usage: &str| -> Option<u64> {
-        let limit = read(directory.join(limit))?;
-        Some(limit.saturating_sub(read(directory.join(usage))?))
+    let walk = |base: &std::path::Path, path: &str, limit: &str, usage: &str| -> Option<u64> {
+        base.join(path.trim_start_matches('/'))
+            .ancestors()
+            .take_while(|directory| directory.starts_with(base))
+            .filter_map(|directory| {
+                let limit = read(directory.join(limit))?;
+                Some(limit.saturating_sub(read(directory.join(usage))?))
+            })
+            .min()
     };
-    let path = own
+    let v2_path = own
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
         .unwrap_or_default();
-    root.join(path.trim_start_matches('/'))
-        .ancestors()
-        .take_while(|directory| directory.starts_with(root))
-        .filter_map(|directory| headroom(directory, "memory.max", "memory.current"))
-        .min()
-        .or_else(|| {
-            headroom(
-                &root.join("memory"),
-                "memory.limit_in_bytes",
-                "memory.usage_in_bytes",
-            )
-        })
+    walk(root, v2_path, "memory.max", "memory.current").or_else(|| {
+        let v1_path = own
+            .lines()
+            .find_map(|line| {
+                let mut parts = line.splitn(3, ':');
+                let _id = parts.next()?;
+                let controllers = parts.next()?;
+                let path = parts.next()?;
+                controllers
+                    .split(',')
+                    .any(|controller| controller == "memory")
+                    .then_some(path)
+            })
+            .unwrap_or_default();
+        walk(
+            &root.join("memory"),
+            v1_path,
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+        )
+    })
 }
 
 /// Resolve the `--pipeline_depth` value: `0` is `crate::pipeline::PIPELINE_DEPTH`.
@@ -5820,16 +5836,27 @@ mod tests {
         assert_eq!(cgroup_headroom(root, "0::/host/only\n"), Some(0));
     }
 
-    /// The limit of a cgroup v1 mount is read where no v2 directory sets one.
+    /// The headroom of a cgroup v1 mount is the least of the limits set on its
+    /// `memory` directory and those above it where no v2 directory sets one,
+    /// falling back to the mount's top when the mount lacks the nested path.
     #[test]
     fn a_cgroup_v1_limit_is_read_where_v2_sets_none() {
         let dir = tempfile::tempdir().unwrap();
         let memory = dir.path().join("memory");
-        std::fs::create_dir_all(&memory).unwrap();
-        std::fs::write(memory.join("memory.limit_in_bytes"), "5000\n").unwrap();
-        std::fs::write(memory.join("memory.usage_in_bytes"), "1500\n").unwrap();
+        let set = |at: &str, limit: &str, usage: &str| {
+            let path = memory.join(at);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("memory.limit_in_bytes"), limit).unwrap();
+            std::fs::write(path.join("memory.usage_in_bytes"), usage).unwrap();
+        };
+        set("", "5000\n", "1500\n");
+        set("slurm/job_42", "2000\n", "400\n");
         assert_eq!(
-            cgroup_headroom(dir.path(), "4:memory:/job\n0::/\n"),
+            cgroup_headroom(dir.path(), "4:cpu,memory:/slurm/job_42/step_0\n0::/\n"),
+            Some(1600)
+        );
+        assert_eq!(
+            cgroup_headroom(dir.path(), "4:memory:/host/only\n0::/\n"),
             Some(3500)
         );
     }
