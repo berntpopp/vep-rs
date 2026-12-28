@@ -471,9 +471,9 @@ pub struct Args {
     pub is_multispecies: Option<String>,
 
     /// Number of variants to process per batch. Without the flag a batch holds
-    /// 500 variants per annotation thread, at least 5000 and at most 50000, and
-    /// fewer where 1/8 of the memory available to the run could not hold them;
-    /// the output is the same at every size
+    /// 500 variants per annotation thread, at least 5000 and at most 50000,
+    /// lowered where 1/8 of available memory cannot hold them. Output is the
+    /// same at every size except under --minimal with --check_frequency
     #[arg(help_heading = "Runtime", long = "buffer_size")]
     pub buffer_size: Option<usize>,
 
