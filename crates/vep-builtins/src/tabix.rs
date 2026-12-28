@@ -860,6 +860,7 @@ impl TabixAnnotator {
             .as_ref()
             .is_some_and(|line| !line.starts_with('#'));
         let header = header_line.map(|line| Arc::new(header_names(&line)));
+        #[cfg(unix)]
         let data_file = std::fs::File::open(&file_path).map_err(|e| {
             PluginError::Init(format!(
                 "failed to open tabix data file {}: {e}",
@@ -1633,7 +1634,7 @@ impl TabixAnnotator {
         &self,
         sub_span: SubSpan,
         slice_bytes: usize,
-        always_seq: bool,
+        #[cfg_attr(not(unix), allow(unused_variables))] always_seq: bool,
         mut on_slice: impl FnMut(&mut Slice, bool, bool, bool) -> Result<bool, PluginError>,
     ) -> Result<Option<()>, PluginError> {
         let not_a_block = |offset: u64| {
@@ -2222,7 +2223,7 @@ impl TabixAnnotator {
             let line = &body[from..line_end];
             if !line.is_empty() && !line.starts_with(b"#") {
                 if let Some(start) = self.line_start_bytes(line).filter(|&s| s <= last_held) {
-                    if let Some(chr) = self.line_chr_bytes(line) {
+                    if let Some(chr) = self.line_chr_bytes_with_start(line) {
                         return Some((from, next, chr, start));
                     }
                 }
@@ -2247,7 +2248,7 @@ impl TabixAnnotator {
             let line = &body[start_off..end];
             if !line.is_empty() && !line.starts_with(b"#") {
                 if let Some(start) = self.line_start_bytes(line).filter(|&s| s <= last_held) {
-                    if let Some(chr) = self.line_chr_bytes(line) {
+                    if let Some(chr) = self.line_chr_bytes_with_start(line) {
                         return Some((chr, start));
                     }
                 }
