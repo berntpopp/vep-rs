@@ -4611,4 +4611,61 @@ mod tests {
             .is_none());
         assert!(reader.read_at(u64::MAX, &mut tail).is_none());
     }
+
+    #[test]
+    fn block_cache_promotes_hits_for_lru_eviction() {
+        let storage = 0xdead_beef_u64;
+        let mut inflates = 0usize;
+        let mut out = [0u8; 4];
+        for i in 0..BLOCKS_PER_THREAD as u64 {
+            assert!(matches!(
+                copy_from_block(storage, i * 100, 0, &mut out, || {
+                    inflates += 1;
+                    Some(vec![i as u8; 8])
+                }),
+                Fetch::Copied(4)
+            ));
+        }
+        assert_eq!(inflates, BLOCKS_PER_THREAD);
+        // Re-read block 0 so it moves to MRU; inserting a new block must evict block 1, not 0.
+        assert!(matches!(
+            copy_from_block(storage, 0, 0, &mut out, || {
+                inflates += 1;
+                Some(vec![0; 8])
+            }),
+            Fetch::Copied(4)
+        ));
+        assert_eq!(inflates, BLOCKS_PER_THREAD);
+        assert!(matches!(
+            copy_from_block(
+                storage,
+                (BLOCKS_PER_THREAD as u64) * 100,
+                0,
+                &mut out,
+                || {
+                    inflates += 1;
+                    Some(vec![99; 8])
+                }
+            ),
+            Fetch::Copied(4)
+        ));
+        assert_eq!(inflates, BLOCKS_PER_THREAD + 1);
+        // Block 0 must still be cached (no inflate), whereas block 1 was evicted.
+        assert!(matches!(
+            copy_from_block(storage, 0, 0, &mut out, || {
+                inflates += 1;
+                Some(vec![0; 8])
+            }),
+            Fetch::Copied(4)
+        ));
+        assert_eq!(inflates, BLOCKS_PER_THREAD + 1);
+        assert!(matches!(
+            copy_from_block(storage, 100, 0, &mut out, || {
+                inflates += 1;
+                Some(vec![1; 8])
+            }),
+            Fetch::Copied(4)
+        ));
+        assert_eq!(inflates, BLOCKS_PER_THREAD + 2);
+    }
 }

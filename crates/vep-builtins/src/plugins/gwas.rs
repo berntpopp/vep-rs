@@ -584,10 +584,13 @@ impl GwasPlugin {
         let header_line = String::from_utf8_lossy(header_slice);
         let cols_idx = Self::parse_curated_header(path, &header_line)?;
 
+        const MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
         let body_len = len - header_end;
         let n_chunks = rayon::current_num_threads().clamp(1, 16);
-        let step = body_len.div_ceil(n_chunks as u64).max(64 * 1024);
-        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(n_chunks);
+        let step = body_len
+            .div_ceil(n_chunks as u64)
+            .clamp(64 * 1024, MAX_CHUNK_BYTES);
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(body_len.div_ceil(step) as usize);
         let mut start = header_end;
         while start < len {
             let target = (start + step).min(len);
