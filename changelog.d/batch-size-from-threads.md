@@ -1,4 +1,4 @@
-kind: Changed
+kind: Added
 area: Command line, configuration and errors
 
-Without `--buffer_size` a batch holds 500 variants per annotation thread, 5000 to 50000, as memory allows; output is the same at every size except under `--minimal` with `--check_frequency`.
+`--auto_buffer_size` sizes a batch at 500 variants per annotation thread, 5000 to 50000, as memory allows; it can be faster on many threads and uses more memory.
