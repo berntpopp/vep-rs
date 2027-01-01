@@ -152,6 +152,30 @@
    ]
   },
   {
+   "name": "auto-buffer-size",
+   "flags": [
+    "--protein",
+    "--protein_version",
+    "--mask_header_cache_path",
+    "--max_sv_size",
+    "-1",
+    "--auto_buffer_size"
+   ],
+   "input": "variants.vcf",
+   "stdin": false,
+   "unordered": false,
+   "formats": [
+    "default",
+    "tab",
+    "vcf",
+    "json"
+   ],
+   "expected_dir": "expected",
+   "covers": [
+    "auto_buffer_size"
+   ]
+  },
+  {
    "name": "pipeline-knobs",
    "flags": [
     "--protein",
