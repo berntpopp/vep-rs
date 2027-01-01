@@ -1414,18 +1414,27 @@ fn remove_store(published: &StorePaths) -> Result<()> {
     index_removed.and(data_removed)
 }
 
-/// Run the full cache conversion.
-fn convert_cache(json_dir: &Path, output_dir: &str) -> Result<()> {
-    let output_path = Path::new(output_dir);
-    // Copying a file onto itself truncates it, so a conversion into its own
-    // source would empty every file it copies.
+/// Refuses an `--output-dir` that resolves to the `--json-dir`.
+fn refuse_own_source(json_dir: &Path, output_path: &Path) -> Result<()> {
     if is_same_file(json_dir, output_path) {
         bail!(
             "--output-dir {} is the --json-dir: the conversion would overwrite its own source",
             output_path.display()
         );
     }
+    Ok(())
+}
+
+/// Run the full cache conversion.
+fn convert_cache(json_dir: &Path, output_dir: &str) -> Result<()> {
+    let output_path = Path::new(output_dir);
+    // Copying a file onto itself truncates it, so a conversion into its own
+    // source would empty every file it copies.
+    refuse_own_source(json_dir, output_path)?;
     fs::create_dir_all(output_path).context("Failed to create output directory")?;
+    // The created directory resolves through the filesystem alone, so the
+    // refusal holds before the first write however its path is spelled.
+    refuse_own_source(json_dir, output_path)?;
     // The list replaces this mark as the last write. A conversion that ends
     // before it, even with every file of the cache written, leaves a
     // directory the runtime refuses, where one without a manifest is read
