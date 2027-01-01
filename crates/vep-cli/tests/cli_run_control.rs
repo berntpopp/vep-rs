@@ -3998,10 +3998,8 @@ fn a_line_written_after_a_progress_line_opens_a_line_of_its_own() {
         chromosome Z does not overlap any features";
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out.txt");
-    // The lines are counted at batches of 5,000, the size these inputs are cut to.
     let run = |args: &[String], extra: &[&str]| {
-        let extra = [extra, &["--buffer_size", "5000"]].concat();
-        let output = run_with(args, &extra, &out);
+        let output = run_with(args, extra, &out);
         (output.status.code(), text(&output.stderr))
     };
     let last_line = |stderr: &str| stderr.lines().last().unwrap_or("").to_string();
@@ -4729,6 +4727,27 @@ fn buffer_size_changes_no_output() {
         outputs[1], outputs[2],
         "--buffer_size 7 against the default"
     );
+}
+
+/// `--auto_buffer_size` changes no row, alone or beside `--buffer_size`.
+#[test]
+fn auto_buffer_size_changes_no_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = |name: &str, extra: &[&str]| {
+        let out = dir.path().join(name);
+        let flags = [&["-o", out.to_str().unwrap()], extra].concat();
+        let output = run_control(&flags, dir.path());
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        data_lines(&std::fs::read_to_string(&out).unwrap())
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let default = rows("default.txt", &[]);
+    assert!(default.len() > 30, "the run annotates");
+    assert_eq!(rows("auto.txt", &["--auto_buffer_size"]), default);
+    let both = ["--auto_buffer_size", "--buffer_size", "7"];
+    assert_eq!(rows("both.txt", &both), default);
 }
 
 /// `--decompression_threads` sets the BGZF block reader's worker count and
